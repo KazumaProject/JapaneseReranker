@@ -3,9 +3,11 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -146,7 +148,9 @@ FimReranker::FimReranker(FimReranker && other) noexcept
       ctx_(std::exchange(other.ctx_, nullptr)),
       batch_(std::exchange(other.batch_, nullptr)),
       options_(other.options_),
-      pre_token_id_(other.pre_token_id_) {}
+      pre_token_id_(other.pre_token_id_),
+      unk_token_id_(other.unk_token_id_),
+      byte_token_ids_(std::move(other.byte_token_ids_)) {}
 
 FimReranker & FimReranker::operator=(FimReranker && other) noexcept {
     if (this != &other) {
@@ -156,6 +160,8 @@ FimReranker & FimReranker::operator=(FimReranker && other) noexcept {
         batch_ = std::exchange(other.batch_, nullptr);
         options_ = other.options_;
         pre_token_id_ = other.pre_token_id_;
+        unk_token_id_ = other.unk_token_id_;
+        byte_token_ids_ = std::move(other.byte_token_ids_);
     }
     return *this;
 }
@@ -174,6 +180,8 @@ void FimReranker::unload() {
         model_ = nullptr;
     }
     pre_token_id_ = -1;
+    unk_token_id_ = -1;
+    byte_token_ids_.clear();
 }
 
 bool FimReranker::load(const std::string & gguf_path, int32_t n_threads, int32_t n_gpu_layers) {
@@ -224,6 +232,39 @@ bool FimReranker::load(const std::string & gguf_path, const RerankerOptions & op
         return false;
     }
 
+    const llama_vocab * vocab = llama_model_get_vocab(model_);
+    unk_token_id_ = -1;
+
+    // Index unknown token and SentencePiece byte-fallback tokens (<0x00>..<0xFF>) so UGM
+    // tokenization performs exact UTF-8 byte fallback matching HF Unigram(byte_fallback=True).
+    byte_token_ids_.assign(256, -1);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    int32_t found_bytes = 0;
+    for (int32_t tid = 0; tid < n_vocab; ++tid) {
+        if (unk_token_id_ < 0 &&
+            (static_cast<int32_t>(llama_vocab_get_attr(vocab, tid)) & LLAMA_TOKEN_ATTR_UNKNOWN) != 0) {
+            unk_token_id_ = tid;
+        }
+        const char * text = llama_vocab_get_text(vocab, tid);
+        if (text == nullptr) {
+            continue;
+        }
+        if (unk_token_id_ < 0 && std::string(text) == "<unk>") {
+            unk_token_id_ = tid;
+        }
+        if (text[0] == '<' && text[1] == '0' && text[2] == 'x' &&
+            text[5] == '>' && text[6] == '\0') {
+            unsigned int byte_val = 0;
+            if (std::sscanf(text + 3, "%2x", &byte_val) == 1 && byte_val < 256) {
+                byte_token_ids_[byte_val] = tid;
+                ++found_bytes;
+            }
+        }
+    }
+    if (found_bytes < 256) {
+        byte_token_ids_.clear();
+    }
+
     const auto pre_toks = tokenize("<PRE>");
     pre_token_id_ = (pre_toks.size() == 1) ? pre_toks[0] : -1;
     return true;
@@ -237,14 +278,12 @@ int32_t FimReranker::vocab_size() const {
     return llama_vocab_n_tokens(vocab);
 }
 
-std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
-    if (model_ == nullptr) {
-        throw std::runtime_error("FimReranker is not loaded.");
-    }
+namespace {
+
+std::vector<llama_token> raw_llama_tokenize(const llama_vocab * vocab, const std::string & text) {
     if (text.empty()) {
         return {};
     }
-    const llama_vocab * vocab = llama_model_get_vocab(model_);
     int32_t cap = static_cast<int32_t>(text.size()) + 16;
     std::vector<llama_token> buf(static_cast<size_t>(cap));
 
@@ -274,6 +313,81 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
     }
     buf.resize(static_cast<size_t>(n));
     return buf;
+}
+
+}  // namespace
+
+std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
+    if (model_ == nullptr) {
+        throw std::runtime_error("FimReranker is not loaded.");
+    }
+    if (text.empty()) {
+        return {};
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model_);
+    std::vector<llama_token> buf = raw_llama_tokenize(vocab, text);
+
+    // Fast path: no unknown tokens or no byte-fallback table available.
+    if (unk_token_id_ < 0 || byte_token_ids_.size() != 256 ||
+        std::find(buf.begin(), buf.end(), unk_token_id_) == buf.end()) {
+        return buf;
+    }
+
+    // Slow path (only when UGM emitted <unk>): split around out-of-vocab codepoints and
+    // emit exact UTF-8 byte tokens matching SentencePiece Unigram(byte_fallback=True).
+    static const std::array<std::string, 5> kSpecials = {
+        "<PRE>", "<SUF>", "<READ>", "<MID>", "<END>"};
+
+    std::vector<llama_token> out;
+    out.reserve(buf.size() + 16);
+    std::string chunk;
+
+    auto flush_chunk = [&]() {
+        if (!chunk.empty()) {
+            const auto part = raw_llama_tokenize(vocab, chunk);
+            out.insert(out.end(), part.begin(), part.end());
+            chunk.clear();
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        // Preserve FIM special tokens verbatim inside chunks.
+        bool matched_special = false;
+        for (const auto & sp : kSpecials) {
+            if (text.compare(pos, sp.size(), sp) == 0) {
+                flush_chunk();
+                const auto sp_toks = raw_llama_tokenize(vocab, sp);
+                out.insert(out.end(), sp_toks.begin(), sp_toks.end());
+                pos += sp.size();
+                matched_special = true;
+                break;
+            }
+        }
+        if (matched_special) {
+            continue;
+        }
+
+        const size_t start = pos;
+        uint32_t cp = 0;
+        decode_utf8_next(text, pos, cp);
+        const std::string ch = text.substr(start, pos - start);
+
+        const auto probe = raw_llama_tokenize(vocab, ch);
+        const bool is_oov =
+            probe.empty() || std::find(probe.begin(), probe.end(), unk_token_id_) != probe.end();
+        if (is_oov) {
+            flush_chunk();
+            for (size_t b = start; b < pos; ++b) {
+                const unsigned char byte_val = static_cast<unsigned char>(text[b]);
+                out.push_back(byte_token_ids_[byte_val]);
+            }
+        } else {
+            chunk.append(ch);
+        }
+    }
+    flush_chunk();
+    return out;
 }
 
 std::string FimReranker::normalize_reading(const std::string & utf8_text) {

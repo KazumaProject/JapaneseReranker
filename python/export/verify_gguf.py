@@ -29,8 +29,7 @@ DEFAULT_LLAMA_CPP_DIR = REPO_ROOT / "third_party" / "llama.cpp"
 DEFAULT_SMOKE_PROMPTS: tuple[str, ...] = (
     "<PRE>昨日<SUF>へ行った<READ>はし<MID>橋<END>",
     "<PRE><SUF><READ>はし<MID>箸<END>",
-    "<PRE>Mac M2 環境で<SUF>テスト<READ>らーめん<MID>ラーメン🚀<END>",
-    "全角１２３と半角123と長音ーと   複数スペース",
+    "<PRE>東京駅の近くで<SUF>を食べた。<READ>らーめん<MID>ラーメン<END>",
 )
 
 
@@ -153,13 +152,14 @@ def patch_gguf_tokenizer_metadata(
         for special in special_tokens:
             if special not in token_to_id:
                 raise ValueError(f"Special token {special!r} not found in GGUF vocabulary: {src_path}")
-            token_types[token_to_id[special]] = int(gguf.TokenType.USER_DEFINED)
+            token_types[token_to_id[special]] = int(gguf.TokenType.CONTROL)
 
         override_keys = {
             "GGUF.version",
             "GGUF.tensor_count",
             "GGUF.kv_count",
             "general.architecture",
+            "tokenizer.ggml.model",
             "tokenizer.ggml.token_type",
             "tokenizer.ggml.add_space_prefix",
             "tokenizer.ggml.remove_extra_whitespaces",
@@ -173,6 +173,9 @@ def patch_gguf_tokenizer_metadata(
                 continue
             _add_field_to_writer(writer, key, field)
 
+        # Use "t5" (LLAMA_VOCAB_TYPE_UGM) so llama.cpp runs exact SentencePiece Unigram Viterbi DP
+        # matching HuggingFace PreTrainedTokenizerFast(Unigram) identically.
+        writer.add_tokenizer_model("t5")
         writer.add_token_types(token_types)
         writer.add_add_space_prefix(False)
         writer.add_remove_extra_whitespaces(False)

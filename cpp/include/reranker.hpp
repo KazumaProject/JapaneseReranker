@@ -90,6 +90,8 @@ private:
     llama_batch_ext * batch_ = nullptr;
     RerankerOptions options_{};
     int32_t pre_token_id_ = -1;
+    int32_t unk_token_id_ = -1;
+    std::vector<int32_t> byte_token_ids_;  // size 256 when byte fallback tokens exist
 };
 
 }  // namespace ime
