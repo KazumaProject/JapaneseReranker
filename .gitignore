@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Artifacts, datasets, benchmarks, checkpoints, models (root-level only so python/data/ is tracked)
+/artifacts/
+/benchmarks/
+/data/
+/checkpoints/
+/outputs/
+*.model
+*.vocab
+*.gguf
+*.safetensors
+*.bin
+*.pt
+
+# C++ / CMake / vendored dependencies
+/cpp/build*
+cmake-build-*/
+/third_party/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

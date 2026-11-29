@@ -1,0 +1,28 @@
+# SentencePiece Unigram tokenizer configuration for IME FIM Reranker
+vocab_size: 12000
+model_type: unigram
+character_coverage: 0.9995
+byte_fallback: true
+split_by_unicode_script: true
+split_by_number: true
+split_by_whitespace: true
+add_dummy_prefix: false
+remove_extra_whitespaces: false
+normalization_rule_name: identity
+hard_vocab_limit: true
+max_sentence_length: 4192
+input_sentence_size: 2000000
+shuffle_input_sentence: true
+
+base_special_tokens:
+  unk_token: "<unk>"
+  bos_token: "<s>"
+  eos_token: "</s>"
+  pad_token: "<pad>"
+
+fim_special_tokens:
+  - "<PRE>"
+  - "<SUF>"
+  - "<READ>"
+  - "<MID>"
+  - "<END>"

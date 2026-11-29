@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct llama_model;
+struct llama_context;
+struct llama_batch_ext;
+
+namespace ime {
+
+struct RerankerOptions {
+    int32_t n_threads = 4;
+    int32_t n_gpu_layers = 0;
+    int32_t n_ctx = 512;
+    int32_t n_batch = 512;
+    int32_t n_seq_max = 16;
+    int32_t max_seq_len = 192;
+    int32_t max_left_chars = 64;
+    int32_t max_right_chars = 32;
+    bool quiet_logs = true;
+};
+
+struct ScoreResult {
+    std::vector<float> scores;
+    double elapsed_ms = 0.0;
+    bool timed_out = false;
+};
+
+class FimReranker {
+public:
+    FimReranker();
+    ~FimReranker();
+
+    FimReranker(const FimReranker &) = delete;
+    FimReranker & operator=(const FimReranker &) = delete;
+
+    FimReranker(FimReranker && other) noexcept;
+    FimReranker & operator=(FimReranker && other) noexcept;
+
+    /// Load a GGUF model with default options overridden by n_threads and n_gpu_layers.
+    bool load(const std::string & gguf_path, int32_t n_threads = 4, int32_t n_gpu_layers = 0);
+
+    /// Load a GGUF model with explicit RerankerOptions.
+    bool load(const std::string & gguf_path, const RerankerOptions & options);
+
+    /// Release model, context, and batch resources.
+    void unload();
+
+    bool is_loaded() const { return model_ != nullptr && ctx_ != nullptr; }
+
+    /// Score all candidates using shared-prefix KV cache (seq_id=0 -> seq_id=1..K) and
+    /// return length-normalized log-likelihoods: (1 / |c_k|^alpha) * sum log P(c_k).
+    std::vector<float> score(
+        const std::string & left,
+        const std::string & right,
+        const std::string & reading,
+        const std::vector<std::string> & candidates,
+        float length_penalty = 0.7f);
+
+    /// Score candidates with timing metadata and optional timeout_ms (> 0 enables deadline abort).
+    /// When timed out, returns timed_out=true and falls back to monotonic baseline order scores.
+    ScoreResult score_with_metrics(
+        const std::string & left,
+        const std::string & right,
+        const std::string & reading,
+        const std::vector<std::string> & candidates,
+        float length_penalty = 0.7f,
+        double timeout_ms = 0.0);
+
+    /// Tokenize text using the loaded GGUF vocabulary (add_special=false, parse_special=true).
+    std::vector<int32_t> tokenize(const std::string & text) const;
+
+    int32_t vocab_size() const;
+    int32_t n_threads() const { return options_.n_threads; }
+
+    /// Normalize Katakana readings to Hiragana while preserving prolonged sound mark 'ー'.
+    static std::string normalize_reading(const std::string & utf8_text);
+
+    /// Clip UTF-8 text to the rightmost max_chars Unicode codepoints.
+    static std::string clip_left_utf8(const std::string & utf8_text, int32_t max_chars);
+
+    /// Clip UTF-8 text to the leftmost max_chars Unicode codepoints.
+    static std::string clip_right_utf8(const std::string & utf8_text, int32_t max_chars);
+
+private:
+    llama_model * model_ = nullptr;
+    llama_context * ctx_ = nullptr;
+    llama_batch_ext * batch_ = nullptr;
+    RerankerOptions options_{};
+    int32_t pre_token_id_ = -1;
+};
+
+}  // namespace ime
