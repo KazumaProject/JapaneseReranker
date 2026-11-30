@@ -13,7 +13,7 @@ namespace ime {
 struct RerankerOptions {
     int32_t n_threads = 4;
     int32_t n_gpu_layers = 0;
-    int32_t n_ctx = 512;
+    int32_t n_ctx = 1024;
     int32_t n_batch = 512;
     int32_t n_seq_max = 16;
     int32_t max_seq_len = 192;

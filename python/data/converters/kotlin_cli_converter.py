@@ -41,10 +41,12 @@ def load_nbest_cache(cache_path: str | Path) -> dict[str, list[str]]:
             if not isinstance(record, Mapping):
                 raise TypeError(f"Invalid JSON object at {path}:{line_no}")
             reading = record.get("reading")
+            if reading is None:
+                reading = record.get("input")
             raw_candidates = record.get("candidates")
             if not isinstance(reading, str) or not isinstance(raw_candidates, Sequence):
                 raise TypeError(
-                    f"Expected 'reading' (str) and 'candidates' (list) at {path}:{line_no}"
+                    f"Expected 'reading'/'input' (str) and 'candidates' (list) at {path}:{line_no}"
                 )
             norm = normalize_reading(reading)
             if not norm:

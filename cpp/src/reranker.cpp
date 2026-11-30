@@ -589,6 +589,9 @@ ScoreResult FimReranker::score_with_metrics(
     const size_t max_seqs_per_chunk =
         static_cast<size_t>(std::max<uint32_t>(1, llama_n_seq_max(ctx_) - 1));
     const int32_t batch_cap = options_.n_batch;
+    const int32_t kv_tail_cap =
+        std::max<int32_t>(1, static_cast<int32_t>(llama_n_ctx(ctx_)) - p_len);
+    const int32_t effective_token_cap = std::min(batch_cap, kv_tail_cap);
 
     struct TailRef {
         size_t cand_idx;
@@ -612,7 +615,8 @@ ScoreResult FimReranker::score_with_metrics(
             }
             const int32_t tail_len = static_cast<int32_t>(ctoks.size() - 1);
             if (!used_seqs.empty() &&
-                (used_seqs.size() >= max_seqs_per_chunk || tokens_in_batch + tail_len > batch_cap)) {
+                (used_seqs.size() >= max_seqs_per_chunk ||
+                 tokens_in_batch + tail_len > effective_token_cap)) {
                 break;
             }
 

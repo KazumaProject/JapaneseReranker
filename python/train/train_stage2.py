@@ -150,7 +150,7 @@ def _truncate_prefix_for_candidate(
 
 
 class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
-    """Tokenized Stage 2 dataset storing per-candidate sequences and gold index."""
+    """Lazy-tokenizing Stage 2 dataset storing compact candidate records and gold index."""
 
     def __init__(
         self,
@@ -170,9 +170,14 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             raise ValueError(f"Tokenizer is missing special token {MID_TOKEN!r}.")
         pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
 
-        self._items: list[dict[str, Any]] = []
+        self._tokenizer = tokenizer
+        self._seq_len = seq_len
+        self._mid_id = int(mid_id)
+        self._pre_id = int(pre_id) if pre_id is not None else None
+
+        self._records: list[tuple[str, str, str, tuple[str, ...], int]] = []
         for rec in records:
-            candidates = list(rec.get("candidates", []))
+            candidates = [str(c) for c in rec.get("candidates", []) if str(c)]
             label = int(rec.get("label", -1))
             if not candidates or not (0 <= label < len(candidates)):
                 continue
@@ -185,52 +190,48 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             if len(candidates) < 2:
                 continue
 
-            prefix_text = format_fim_prefix(
-                str(rec.get("left", "")),
-                str(rec.get("right", "")),
-                str(rec.get("reading", "")),
+            self._records.append(
+                (
+                    str(rec.get("left", "")),
+                    str(rec.get("right", "")),
+                    str(rec.get("reading", "")),
+                    tuple(candidates),
+                    label,
+                )
             )
-            prefix_ids = tokenizer.encode(prefix_text, add_special_tokens=False)
-            if int(mid_id) not in prefix_ids:
-                continue
 
-            cand_sequences: list[list[int]] = []
-            cand_prefix_lens: list[int] = []
-            valid = True
-            for cand in candidates:
-                suffix_ids = tokenizer.encode(f"{cand}{END_TOKEN}", add_special_tokens=False)
-                if not suffix_ids or len(suffix_ids) >= seq_len - 1:
-                    valid = False
-                    break
-                trimmed_prefix = _truncate_prefix_for_candidate(
-                    prefix_ids,
-                    cand_len=len(suffix_ids),
-                    seq_len=seq_len,
-                    pre_id=int(pre_id) if pre_id is not None else None,
-                )
-                if int(mid_id) not in trimmed_prefix:
-                    valid = False
-                    break
-                cand_sequences.append(trimmed_prefix + suffix_ids)
-                cand_prefix_lens.append(len(trimmed_prefix))
-
-            if valid and len(cand_sequences) >= 2:
-                self._items.append(
-                    {
-                        "sequences": cand_sequences,
-                        "prefix_lens": cand_prefix_lens,
-                        "label": label,
-                    }
-                )
-
-        if not self._items:
-            raise ValueError("No valid Stage 2 N-best examples remained after tokenization.")
+        if not self._records:
+            raise ValueError("No valid Stage 2 N-best examples remained after filtering.")
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._records)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        return self._items[index]
+        left, right, reading, candidates, label = self._records[index]
+        prefix_text = format_fim_prefix(left, right, reading)
+        prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
+
+        cand_sequences: list[list[int]] = []
+        cand_prefix_lens: list[int] = []
+        max_suffix_len = self._seq_len - 2
+        for cand in candidates:
+            suffix_ids = self._tokenizer.encode(f"{cand}{END_TOKEN}", add_special_tokens=False)
+            if len(suffix_ids) > max_suffix_len:
+                suffix_ids = suffix_ids[: max_suffix_len - 1] + suffix_ids[-1:]
+            trimmed_prefix = _truncate_prefix_for_candidate(
+                prefix_ids,
+                cand_len=len(suffix_ids),
+                seq_len=self._seq_len,
+                pre_id=self._pre_id,
+            )
+            cand_sequences.append(trimmed_prefix + suffix_ids)
+            cand_prefix_lens.append(len(trimmed_prefix))
+
+        return {
+            "sequences": cand_sequences,
+            "prefix_lens": cand_prefix_lens,
+            "label": label,
+        }
 
 
 class Stage2ListwiseCollator:

@@ -83,13 +83,12 @@ class NbestGenerationStats:
     output_samples: int = 0
 
 
-def load_fim_jsonl(fim_jsonl_path: str | Path) -> list[dict[str, Any]]:
-    """Load Stage 1 FIM records from a JSONL file."""
+def iter_fim_jsonl(fim_jsonl_path: str | Path) -> Iterable[dict[str, Any]]:
+    """Stream Stage 1 FIM records lazily from a JSONL file."""
     path = Path(fim_jsonl_path)
     if not path.is_file():
         raise FileNotFoundError(f"FIM JSONL file not found: {path}")
 
-    records: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as f:
         for line_no, raw_line in enumerate(f, start=1):
             line = raw_line.strip()
@@ -98,8 +97,12 @@ def load_fim_jsonl(fim_jsonl_path: str | Path) -> list[dict[str, Any]]:
             record = json.loads(line)
             if not isinstance(record, dict):
                 raise TypeError(f"Invalid JSON object at {path}:{line_no}")
-            records.append(record)
-    return records
+            yield record
+
+
+def load_fim_jsonl(fim_jsonl_path: str | Path) -> list[dict[str, Any]]:
+    """Load Stage 1 FIM records from a JSONL file."""
+    return list(iter_fim_jsonl(fim_jsonl_path))
 
 
 def _extract_fields(item: FimSample | Mapping[str, Any]) -> tuple[str, str, str, str]:
@@ -120,7 +123,7 @@ def extract_unique_readings(
     """Step 1: Extract sorted unique normalized readings to ``unique_readings.txt``."""
     items: Iterable[FimSample | Mapping[str, Any]]
     if isinstance(fim_input, (str, Path)):
-        items = load_fim_jsonl(fim_input)
+        items = iter_fim_jsonl(fim_input)
     else:
         items = fim_input
 
@@ -306,8 +309,16 @@ def generate_nbest_samples(
             candidates=list(candidates),
             label=label,
         )
-        pools[category].append(sample)
         stats.pool_counts[category] += 1
+        seen_in_cat = stats.pool_counts[category]
+        cap = cfg.max_samples if (cfg.max_samples is not None and cfg.max_samples > 0) else None
+        if cap is None or len(pools[category]) < cap:
+            pools[category].append(sample)
+        else:
+            # Uniform reservoir sampling bounded by max_samples per category (O(max_samples) RAM).
+            replace_idx = rng.randrange(seen_in_cat)
+            if replace_idx < cap:
+                pools[category][replace_idx] = sample
 
     selected, selected_counts = _select_by_ratio(
         pools=pools,
@@ -338,7 +349,7 @@ def generate_nbest_jsonl(
     config: NbestGenerationConfig | None = None,
 ) -> NbestGenerationStats:
     """Generate Stage 2 JSONL from a Stage 1 FIM JSONL and a ``reading_to_nbest.jsonl`` cache."""
-    fim_records = load_fim_jsonl(fim_jsonl_path)
+    fim_records = iter_fim_jsonl(fim_jsonl_path)
     converter = KotlinCLIConverter.from_cache(cache_path)
     samples, stats = generate_nbest_samples(fim_records, converter=converter, config=config)
     write_nbest_jsonl(samples, output_path)
