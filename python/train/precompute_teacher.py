@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,8 +50,8 @@ def score_candidates_with_teacher_model(
 
     Uses exact causal chain-rule log-probability:
     ``log P_teacher(c_k + right | left) = log P(c_k | left) + log P(right | left, c_k)``
-    so both left-context plausibility and right-context grammatical/semantic continuity
-    contribute to each candidate's teacher score.
+    and applies ``lm_head`` strictly to active target positions to avoid materializing
+    ``[N, T, V]`` logits over prefix and padding tokens.
     """
     if not records:
         return []
@@ -100,33 +101,57 @@ def score_candidates_with_teacher_model(
 
     max_len = max(len(s) for s in flat_seqs)
     n_total = len(flat_seqs)
-    input_ids = torch.full((n_total, max_len), pad_id, dtype=torch.long, device=device)
-    attention_mask = torch.zeros((n_total, max_len), dtype=torch.long, device=device)
-    score_mask = torch.zeros((n_total, max_len - 1), dtype=torch.float32, device=device)
+
+    # Build contiguous tensors on CPU first, then transfer once to GPU.
+    input_ids_cpu = torch.full((n_total, max_len), pad_id, dtype=torch.long)
+    attention_mask_cpu = torch.zeros((n_total, max_len), dtype=torch.long)
+    active_mask_cpu = torch.zeros((n_total, max_len - 1), dtype=torch.bool)
 
     for idx, (seq, pref_len) in enumerate(zip(flat_seqs, flat_prefix_lens, strict=True)):
         seq_len_i = len(seq)
-        input_ids[idx, :seq_len_i] = torch.tensor(seq, dtype=torch.long, device=device)
-        attention_mask[idx, :seq_len_i] = 1
-        score_mask[idx, pref_len - 1 : seq_len_i - 1] = 1.0
+        input_ids_cpu[idx, :seq_len_i] = torch.tensor(seq, dtype=torch.long)
+        attention_mask_cpu[idx, :seq_len_i] = 1
+        active_mask_cpu[idx, pref_len - 1 : seq_len_i - 1] = True
 
-    with torch.no_grad():
+    input_ids = input_ids_cpu.to(device, non_blocking=True)
+    attention_mask = attention_mask_cpu.to(device, non_blocking=True)
+    active_mask = active_mask_cpu.to(device, non_blocking=True)
+    shift_targets = input_ids[:, 1:]
+
+    lm_head = model.get_output_embeddings()
+    base_model = getattr(model, "model", None)
+
+    with torch.inference_mode():
         with autocast_context(device, dtype):
-            logits = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                use_cache=False,
-            ).logits
+            if base_model is not None and lm_head is not None:
+                hidden = base_model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                ).last_hidden_state
+                active_hidden = hidden[:, :-1, :][active_mask]
+                active_logits = lm_head(active_hidden)
+            else:
+                logits = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                ).logits
+                active_logits = logits[:, :-1, :][active_mask]
 
-        shift_logits = logits[:, :-1, :].float()
-        shift_targets = input_ids[:, 1:]
-        vocab_size = shift_logits.size(-1)
-        token_nll = F.cross_entropy(
-            shift_logits.reshape(-1, vocab_size),
-            shift_targets.reshape(-1),
+        active_targets = shift_targets[active_mask]
+        active_nll = F.cross_entropy(
+            active_logits.float(),
+            active_targets,
             reduction="none",
-        ).view_as(shift_targets)
-        flat_scores = ((-token_nll) * score_mask).sum(dim=-1).tolist()
+        )
+        token_logp = torch.zeros(
+            (n_total, max_len - 1),
+            dtype=torch.float32,
+            device=device,
+        )
+        token_logp[active_mask] = -active_nll
+        flat_scores = token_logp.sum(dim=-1).tolist()
 
     grouped: list[list[float]] = []
     cursor = 0
@@ -169,7 +194,7 @@ def precompute_teacher_jsonl(
     output_path: str | Path,
     *,
     teacher_model_name: str = DEFAULT_TEACHER_MODEL,
-    batch_size: int = 16,
+    batch_size: int = 32,
     max_seq_len: int = 192,
     device_spec: str | None = None,
     resume: bool = True,
@@ -180,10 +205,17 @@ def precompute_teacher_jsonl(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    total_input = _count_existing_lines(in_path)
+    target_total = min(total_input, max_records) if max_records is not None else total_input
     already_done = _count_existing_lines(out_path) if resume else 0
     device = select_device(device_spec)
     dtype = get_default_dtype(device)
 
+    print(
+        f"[teacher] Loading {teacher_model_name} on {device} ({dtype}) | "
+        f"resume={already_done:,}/{target_total:,}",
+        flush=True,
+    )
     tokenizer = AutoTokenizer.from_pretrained(teacher_model_name)
     model = AutoModelForCausalLM.from_pretrained(
         teacher_model_name,
@@ -192,32 +224,62 @@ def precompute_teacher_jsonl(
     model.eval()
 
     written = already_done
+    newly_done = 0
+    t_start = time.monotonic()
+    super_batch_size = max(batch_size * 8, batch_size)
     open_mode = "a" if (resume and already_done > 0) else "w"
     with out_path.open(open_mode, encoding="utf-8") as f_out:
-        for batch in _iter_jsonl_batches(in_path, batch_size=batch_size, skip_records=already_done):
+        for super_batch in _iter_jsonl_batches(
+            in_path, batch_size=super_batch_size, skip_records=already_done
+        ):
             if max_records is not None:
                 remaining = max_records - written
                 if remaining <= 0:
                     break
-                batch = batch[:remaining]
+                super_batch = super_batch[:remaining]
 
-            scores_list = score_candidates_with_teacher_model(
-                model=model,
-                tokenizer=tokenizer,
-                records=batch,
-                device=device,
-                dtype=dtype,
-                max_seq_len=max_seq_len,
+            # Length-sort within super-batch to minimize padding waste, then restore original order.
+            indexed = list(enumerate(super_batch))
+            indexed.sort(
+                key=lambda pair: (
+                    len(str(pair[1].get("left", "")))
+                    + len(str(pair[1].get("right", "")))
+                    + max((len(str(c)) for c in pair[1].get("candidates", [])), default=0)
+                )
             )
-            for rec, t_scores in zip(batch, scores_list, strict=True):
+            scores_by_idx: list[list[float] | None] = [None] * len(super_batch)
+
+            for offset in range(0, len(indexed), batch_size):
+                chunk = indexed[offset : offset + batch_size]
+                chunk_records = [rec for _, rec in chunk]
+                chunk_scores = score_candidates_with_teacher_model(
+                    model=model,
+                    tokenizer=tokenizer,
+                    records=chunk_records,
+                    device=device,
+                    dtype=dtype,
+                    max_seq_len=max_seq_len,
+                )
+                for (orig_idx, _), t_scores in zip(chunk, chunk_scores, strict=True):
+                    scores_by_idx[orig_idx] = t_scores
+
+            for rec, t_scores in zip(super_batch, scores_by_idx, strict=True):
+                assert t_scores is not None
                 updated = dict(rec)
                 updated["teacher_scores"] = t_scores
                 f_out.write(json.dumps(updated, ensure_ascii=False) + "\n")
                 written += 1
+                newly_done += 1
 
-            if written % (batch_size * 50) == 0:
-                f_out.flush()
-                print(f"[teacher] processed {written:,} records -> {out_path}", flush=True)
+            f_out.flush()
+            elapsed = max(time.monotonic() - t_start, 1e-6)
+            rate = newly_done / elapsed
+            eta_min = max(0, target_total - written) / max(rate, 1e-6) / 60.0
+            print(
+                f"[teacher] {written:,}/{target_total:,} ({written / max(1, target_total) * 100:.1f}%) | "
+                f"{rate:.1f} rec/s | ETA {eta_min:.1f} min",
+                flush=True,
+            )
 
     return written
 
@@ -229,7 +291,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--input", "-i", required=True, help="Input stage2_nbest.jsonl")
     parser.add_argument("--output", "-o", required=True, help="Output JSONL with teacher_scores")
     parser.add_argument("--teacher-model", default=DEFAULT_TEACHER_MODEL)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-seq-len", type=int, default=192)
     parser.add_argument("--device", default=None)
     parser.add_argument("--no-resume", action="store_true")
