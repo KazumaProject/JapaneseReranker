@@ -1,0 +1,29 @@
+# Stage 2 v2: Fusion-Aware Listwise + Teacher Distillation + KL-Anchored fine-tuning
+seq_len: 192
+max_candidates: 10
+length_penalty_alpha: 0.0
+temperature_tau: 1.0
+lm_loss_lambda: 0.05
+
+# Fusion-aware residual training (aligns training objective with inference prior)
+use_viterbi_fusion: true
+fusion_cost_weight: 0.5
+fusion_cost_scale: 1000.0
+fusion_rank_weight: 0.3
+
+# Teacher Listwise KL distillation + Stage 1-B Reference KL anchor
+teacher_kd_lambda: 0.5
+teacher_tau: 1.0
+ref_kl_lambda: 0.05
+
+batch_size: 4
+gradient_accumulation_steps: 4
+max_lr: 2.0e-5
+min_lr_ratio: 0.1
+weight_decay: 0.01
+warmup_steps: 200
+epochs: 1
+max_steps: null
+max_grad_norm: 1.0
+save_every_steps: 500
+seed: 42

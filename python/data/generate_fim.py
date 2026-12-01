@@ -25,12 +25,20 @@ DEFAULT_MIN_LEAK_MATCH_CHARS = 15
 
 GRANULARITY_SINGLE = "single_morpheme"
 GRANULARITY_MULTI = "multi_morpheme"
+GRANULARITY_LONG_MULTI = "long_multi_morpheme"
 GRANULARITY_KANA = "kana_only"
 
 DEFAULT_GRANULARITY_WEIGHTS: dict[str, float] = {
     GRANULARITY_SINGLE: 0.50,
     GRANULARITY_MULTI: 0.35,
     GRANULARITY_KANA: 0.15,
+}
+
+V2_GRANULARITY_WEIGHTS: dict[str, float] = {
+    GRANULARITY_SINGLE: 0.35,
+    GRANULARITY_MULTI: 0.32,
+    GRANULARITY_LONG_MULTI: 0.23,
+    GRANULARITY_KANA: 0.10,
 }
 
 CONTEXT_BOTH = "both"
@@ -247,6 +255,7 @@ class FimGenerationStats:
         default_factory=lambda: {
             GRANULARITY_SINGLE: 0,
             GRANULARITY_MULTI: 0,
+            GRANULARITY_LONG_MULTI: 0,
             GRANULARITY_KANA: 0,
         }
     )
@@ -278,6 +287,7 @@ class SudachiSpanExtractor:
         buckets: dict[str, list[CandidateSpan]] = {
             GRANULARITY_SINGLE: [],
             GRANULARITY_MULTI: [],
+            GRANULARITY_LONG_MULTI: [],
             GRANULARITY_KANA: [],
         }
         if not sentence.strip():
@@ -329,19 +339,19 @@ class SudachiSpanExtractor:
                         )
                     )
 
-        # 2. Contiguous 2-3 morpheme bunsetsu spans
+        # 2. Contiguous 2-3 morpheme bunsetsu spans & 4-12 morpheme long multi-clause spans
         n = len(morph_info)
         for i in range(n):
             first = morph_info[i]
             if first is None or first[4] not in _CONTENT_POS_TOP:
                 continue
-            for span_len in (2, 3):
+            for span_len in range(2, 13):
                 j = i + span_len
                 if j > n:
-                    continue
+                    break
                 window = morph_info[i:j]
                 if any(w is None for w in window):
-                    continue
+                    break
                 # Verify character contiguity
                 contiguous = True
                 for k in range(span_len - 1):
@@ -352,7 +362,7 @@ class SudachiSpanExtractor:
                         contiguous = False
                         break
                 if not contiguous:
-                    continue
+                    break
 
                 start = window[0][0]  # type: ignore[index]
                 end = window[-1][1]  # type: ignore[index]
@@ -360,15 +370,26 @@ class SudachiSpanExtractor:
                 reading = "".join(w[3] for w in window if w is not None)
                 if not is_valid_hiragana_reading(reading):
                     continue
-                buckets[GRANULARITY_MULTI].append(
-                    CandidateSpan(
-                        start=start,
-                        end=end,
-                        surface=surface,
-                        reading=reading,
-                        granularity=GRANULARITY_MULTI,
+                if span_len <= 3:
+                    buckets[GRANULARITY_MULTI].append(
+                        CandidateSpan(
+                            start=start,
+                            end=end,
+                            surface=surface,
+                            reading=reading,
+                            granularity=GRANULARITY_MULTI,
+                        )
                     )
-                )
+                elif 10 <= len(reading) <= 45 and _KANJI_RE.search(surface):
+                    buckets[GRANULARITY_LONG_MULTI].append(
+                        CandidateSpan(
+                            start=start,
+                            end=end,
+                            surface=surface,
+                            reading=reading,
+                            granularity=GRANULARITY_LONG_MULTI,
+                        )
+                    )
 
         return buckets
 
@@ -439,6 +460,7 @@ def iter_fim_samples(
             available_buckets = {
                 gran: [s for s in spans if (s.start, s.end) not in used_spans]
                 for gran, spans in buckets.items()
+                if cfg.granularity_weights.get(gran, 0.0) > 0.0
             }
             non_empty = {gran: spans for gran, spans in available_buckets.items() if spans}
             if not non_empty:
@@ -449,7 +471,7 @@ def iter_fim_samples(
                 chosen_gran = desired_gran
             else:
                 fallback_weights = {
-                    gran: cfg.granularity_weights.get(gran, 1.0) for gran in non_empty
+                    gran: cfg.granularity_weights.get(gran, 0.0) for gran in non_empty
                 }
                 chosen_gran = _weighted_choice(rng, fallback_weights)
 
@@ -604,6 +626,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=42,
         help="Random seed (default: 42).",
     )
+    parser.add_argument(
+        "--profile",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Granularity sampling preset: v1 (default) or v2 (includes long 4-12 morpheme spans).",
+    )
     return parser.parse_args(argv)
 
 
@@ -614,9 +642,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.benchmark_files
         else None
     )
+    gran_weights = (
+        dict(V2_GRANULARITY_WEIGHTS)
+        if args.profile == "v2"
+        else dict(DEFAULT_GRANULARITY_WEIGHTS)
+    )
     config = FimGenerationConfig(
         max_left_chars=args.max_left_chars,
         max_right_chars=args.max_right_chars,
+        granularity_weights=gran_weights,
         samples_per_sentence=args.samples_per_sentence,
         max_samples=args.max_samples,
         seed=args.seed,

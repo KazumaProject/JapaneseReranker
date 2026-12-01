@@ -59,6 +59,13 @@ class Stage2Config:
     length_penalty_alpha: float = 0.7
     temperature_tau: float = 1.0
     lm_loss_lambda: float = 0.1
+    use_viterbi_fusion: bool = False
+    fusion_cost_weight: float = 0.0
+    fusion_cost_scale: float = 1000.0
+    fusion_rank_weight: float = 0.0
+    teacher_kd_lambda: float = 0.0
+    teacher_tau: float = 1.0
+    ref_kl_lambda: float = 0.0
     batch_size: int = 4
     gradient_accumulation_steps: int = 4
     max_lr: float = 5e-5
@@ -96,6 +103,13 @@ class Stage2Config:
             length_penalty_alpha=float(raw.get("length_penalty_alpha", cls.length_penalty_alpha)),
             temperature_tau=float(raw.get("temperature_tau", cls.temperature_tau)),
             lm_loss_lambda=float(raw.get("lm_loss_lambda", cls.lm_loss_lambda)),
+            use_viterbi_fusion=bool(raw.get("use_viterbi_fusion", cls.use_viterbi_fusion)),
+            fusion_cost_weight=float(raw.get("fusion_cost_weight", cls.fusion_cost_weight)),
+            fusion_cost_scale=float(raw.get("fusion_cost_scale", cls.fusion_cost_scale)),
+            fusion_rank_weight=float(raw.get("fusion_rank_weight", cls.fusion_rank_weight)),
+            teacher_kd_lambda=float(raw.get("teacher_kd_lambda", cls.teacher_kd_lambda)),
+            teacher_tau=float(raw.get("teacher_tau", cls.teacher_tau)),
+            ref_kl_lambda=float(raw.get("ref_kl_lambda", cls.ref_kl_lambda)),
             batch_size=int(raw.get("batch_size", cls.batch_size)),
             gradient_accumulation_steps=int(
                 raw.get("gradient_accumulation_steps", cls.gradient_accumulation_steps)
@@ -175,9 +189,21 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
         self._mid_id = int(mid_id)
         self._pre_id = int(pre_id) if pre_id is not None else None
 
-        self._records: list[tuple[str, str, str, tuple[str, ...], int]] = []
+        self._records: list[
+            tuple[
+                str,
+                str,
+                str,
+                tuple[str, ...],
+                int,
+                tuple[float, ...] | None,
+                tuple[float, ...] | None,
+            ]
+        ] = []
         for rec in records:
-            candidates = [str(c) for c in rec.get("candidates", []) if str(c)]
+            raw_cands = [str(c) for c in rec.get("candidates", [])]
+            kept_indices = [idx for idx, c in enumerate(raw_cands) if c]
+            candidates = [raw_cands[idx] for idx in kept_indices]
             label = int(rec.get("label", -1))
             if not candidates or not (0 <= label < len(candidates)):
                 continue
@@ -186,9 +212,28 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             if len(candidates) > max_candidates:
                 if label >= max_candidates:
                     continue
+                kept_indices = kept_indices[:max_candidates]
                 candidates = candidates[:max_candidates]
             if len(candidates) < 2:
                 continue
+
+            raw_vit = rec.get("viterbi_scores")
+            vit_tuple: tuple[float, ...] | None = None
+            if (
+                isinstance(raw_vit, Sequence)
+                and not isinstance(raw_vit, (str, bytes))
+                and len(raw_vit) >= len(raw_cands)
+            ):
+                vit_tuple = tuple(float(raw_vit[idx]) for idx in kept_indices)
+
+            raw_tch = rec.get("teacher_scores")
+            tch_tuple: tuple[float, ...] | None = None
+            if (
+                isinstance(raw_tch, Sequence)
+                and not isinstance(raw_tch, (str, bytes))
+                and len(raw_tch) >= len(raw_cands)
+            ):
+                tch_tuple = tuple(float(raw_tch[idx]) for idx in kept_indices)
 
             self._records.append(
                 (
@@ -197,6 +242,8 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     str(rec.get("reading", "")),
                     tuple(candidates),
                     label,
+                    vit_tuple,
+                    tch_tuple,
                 )
             )
 
@@ -207,7 +254,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
         return len(self._records)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        left, right, reading, candidates, label = self._records[index]
+        left, right, reading, candidates, label, vit_tuple, tch_tuple = self._records[index]
         prefix_text = format_fim_prefix(left, right, reading)
         prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
 
@@ -227,11 +274,16 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             cand_sequences.append(trimmed_prefix + suffix_ids)
             cand_prefix_lens.append(len(trimmed_prefix))
 
-        return {
+        item: dict[str, Any] = {
             "sequences": cand_sequences,
             "prefix_lens": cand_prefix_lens,
             "label": label,
         }
+        if vit_tuple is not None:
+            item["viterbi_scores"] = list(vit_tuple)
+        if tch_tuple is not None:
+            item["teacher_scores"] = list(tch_tuple)
+        return item
 
 
 class Stage2ListwiseCollator:
@@ -283,7 +335,7 @@ class Stage2ListwiseCollator:
                 raise ValueError("Candidate suffix must contain at least one token.")
             cand_mask[row_idx, cand_start:cand_end] = 1.0
 
-        return {
+        batch_dict: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "cand_mask": cand_mask,
@@ -292,6 +344,43 @@ class Stage2ListwiseCollator:
             "labels": torch.tensor(labels, dtype=torch.long),
             "num_candidates": torch.tensor(num_candidates, dtype=torch.long),
         }
+
+        batch_size = len(features)
+        k_max = max(num_candidates)
+        if any("viterbi_scores" in feat for feat in features):
+            vit_mat = torch.zeros((batch_size, k_max), dtype=torch.float32)
+            vit_mask = torch.zeros((batch_size,), dtype=torch.bool)
+            for s_idx, feat in enumerate(features):
+                vs = feat.get("viterbi_scores")
+                if isinstance(vs, Sequence) and len(vs) == num_candidates[s_idx]:
+                    vit_mat[s_idx, : len(vs)] = torch.tensor(vs, dtype=torch.float32)
+                    vit_mask[s_idx] = True
+            batch_dict["viterbi_scores"] = vit_mat
+            batch_dict["viterbi_mask"] = vit_mask
+
+        if any("teacher_scores" in feat for feat in features):
+            tch_mat = torch.full((batch_size, k_max), PAD_SCORE_MASK, dtype=torch.float32)
+            tch_mask = torch.zeros((batch_size,), dtype=torch.bool)
+            for s_idx, feat in enumerate(features):
+                ts = feat.get("teacher_scores")
+                if isinstance(ts, Sequence) and len(ts) == num_candidates[s_idx]:
+                    tch_mat[s_idx, : len(ts)] = torch.tensor(ts, dtype=torch.float32)
+                    tch_mask[s_idx] = True
+            batch_dict["teacher_scores"] = tch_mat
+            batch_dict["teacher_mask"] = tch_mask
+
+        return batch_dict
+
+
+def _masked_row_zscore(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    counts = valid_mask.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+    masked_vals = torch.where(valid_mask, values, 0.0)
+    mean = masked_vals.sum(dim=-1, keepdim=True) / counts
+    diff = torch.where(valid_mask, values - mean, 0.0)
+    var = (diff * diff).sum(dim=-1, keepdim=True) / counts
+    std = torch.sqrt(var)
+    z = torch.where((std > 1e-6) & valid_mask, diff / std.clamp(min=1e-6), 0.0)
+    return z
 
 
 def compute_stage2_loss(
@@ -306,25 +395,19 @@ def compute_stage2_loss(
     tau: float = 1.0,
     lm_lambda: float = 0.1,
     pad_mask_value: float = PAD_SCORE_MASK,
+    viterbi_scores: torch.Tensor | None = None,
+    viterbi_mask: torch.Tensor | None = None,
+    fusion_cost_weight: float = 0.0,
+    fusion_cost_scale: float = 1000.0,
+    fusion_rank_weight: float = 0.0,
+    teacher_scores: torch.Tensor | None = None,
+    teacher_mask: torch.Tensor | None = None,
+    teacher_kd_lambda: float = 0.0,
+    teacher_tau: float = 1.0,
+    ref_logits: torch.Tensor | None = None,
+    ref_kl_lambda: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute Stage 2 Listwise CE + auxiliary positive-candidate LM loss.
-
-    Args:
-        logits: Model logits ``[N_total, T, V]`` across flattened candidates.
-        input_ids: Token IDs ``[N_total, T]``.
-        cand_mask: Binary float mask ``[N_total, T - 1]`` selecting shifted ``{candidate}<END>`` tokens.
-        sample_indices: Batch item index ``[N_total]`` in ``[0, B)``.
-        cand_indices: Candidate slot index ``[N_total]`` in ``[0, K_max)``.
-        labels: Gold candidate index per batch item ``[B]``.
-        alpha: Length normalization exponent ``|c_i|^alpha`` (default ``0.7``).
-        tau: Softmax temperature (default ``1.0``).
-        lm_lambda: Weight on positive candidate LM loss ``lambda`` (default ``0.1``).
-        pad_mask_value: Mask value for padded candidate slots (default ``-1e9``).
-
-    Returns:
-        Tuple of ``(total_loss, listwise_loss, lm_loss, score_matrix)`` where ``score_matrix``
-        has shape ``[B, K_max]`` with ``pad_mask_value`` in invalid candidate slots.
-    """
+    """Compute Stage 2 Listwise CE (+ optional Viterbi fusion, Teacher KD, Ref KL) + positive LM loss."""
     if tau <= 0.0:
         raise ValueError(f"temperature_tau must be > 0, got {tau}.")
 
@@ -356,8 +439,27 @@ def compute_stage2_loss(
         device=logits.device,
     )
     score_matrix[sample_indices, cand_indices] = flat_scores
+    valid_slots = score_matrix > (pad_mask_value * 0.5)
 
-    listwise_loss = F.cross_entropy(score_matrix / tau, labels)
+    fused_scores = score_matrix
+    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0:
+        prior = torch.zeros_like(score_matrix)
+        if fusion_rank_weight != 0.0:
+            ranks = torch.arange(k_max, device=logits.device, dtype=torch.float32).unsqueeze(0)
+            inv_rank = 1.0 / (ranks + 1.0)
+            prior = prior + fusion_rank_weight * _masked_row_zscore(
+                inv_rank.expand(batch_size, k_max), valid_slots
+            )
+        if fusion_cost_weight != 0.0 and viterbi_scores is not None:
+            scale = max(float(fusion_cost_scale), 1.0)
+            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
+            if viterbi_mask is not None:
+                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
+            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
+            prior = prior + fusion_cost_weight * delta_cost
+        fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
+
+    listwise_loss = F.cross_entropy(fused_scores / tau, labels)
 
     # Auxiliary mean NLL LM loss strictly over positive candidates c^+:
     # L_LM(c^+) = - (1 / |c^+|) * sum log P(c^+)
@@ -366,6 +468,28 @@ def compute_stage2_loss(
     lm_loss = pos_nll.mean()
 
     total_loss = listwise_loss + lm_lambda * lm_loss
+
+    if (
+        teacher_kd_lambda > 0.0
+        and teacher_scores is not None
+        and teacher_mask is not None
+        and bool(teacher_mask.any())
+    ):
+        t_sel = teacher_scores[teacher_mask]
+        s_sel = score_matrix[teacher_mask]
+        t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
+        s_logp = F.log_softmax(s_sel / tau, dim=-1)
+        kd_loss = F.kl_div(s_logp, t_probs, reduction="batchmean")
+        total_loss = total_loss + teacher_kd_lambda * kd_loss
+
+    if ref_kl_lambda > 0.0 and ref_logits is not None:
+        active = cand_mask > 0.5
+        if bool(active.any()):
+            s_tok_lp = F.log_softmax(shift_logits[active], dim=-1)
+            r_tok_lp = F.log_softmax(ref_logits[:, :-1, :].float()[active], dim=-1)
+            ref_kl = F.kl_div(s_tok_lp, r_tok_lp, log_target=True, reduction="batchmean")
+            total_loss = total_loss + ref_kl_lambda * ref_kl
+
     return total_loss, listwise_loss, lm_loss, score_matrix
 
 
@@ -403,6 +527,18 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     model.to(device)
     model.train()
     num_params = count_parameters(model)
+
+    ref_model: LlamaForCausalLM | None = None
+    if config.ref_kl_lambda > 0.0:
+        ref_model = load_or_init_model(
+            config.model_path_or_config,
+            tokenizer=tokenizer,
+            overrides=config.model_overrides,
+        )
+        ref_model.to(device)
+        ref_model.eval()
+        for param in ref_model.parameters():
+            param.requires_grad_(False)
 
     steps_per_epoch = max(
         1,
@@ -470,6 +606,27 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
             sample_indices = batch["sample_indices"].to(device)
             cand_indices = batch["cand_indices"].to(device)
             labels = batch["labels"].to(device)
+            viterbi_scores = (
+                batch["viterbi_scores"].to(device) if "viterbi_scores" in batch else None
+            )
+            viterbi_mask = (
+                batch["viterbi_mask"].to(device) if "viterbi_mask" in batch else None
+            )
+            teacher_scores = (
+                batch["teacher_scores"].to(device) if "teacher_scores" in batch else None
+            )
+            teacher_mask = (
+                batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
+            )
+
+            ref_logits: torch.Tensor | None = None
+            if ref_model is not None:
+                with torch.no_grad(), autocast_context(device, dtype):
+                    ref_logits = ref_model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    ).logits
 
             with autocast_context(device, dtype):
                 outputs = model(
@@ -487,6 +644,21 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     alpha=config.length_penalty_alpha,
                     tau=config.temperature_tau,
                     lm_lambda=config.lm_loss_lambda,
+                    viterbi_scores=viterbi_scores,
+                    viterbi_mask=viterbi_mask,
+                    fusion_cost_weight=(
+                        config.fusion_cost_weight if config.use_viterbi_fusion else 0.0
+                    ),
+                    fusion_cost_scale=config.fusion_cost_scale,
+                    fusion_rank_weight=(
+                        config.fusion_rank_weight if config.use_viterbi_fusion else 0.0
+                    ),
+                    teacher_scores=teacher_scores,
+                    teacher_mask=teacher_mask,
+                    teacher_kd_lambda=config.teacher_kd_lambda,
+                    teacher_tau=config.teacher_tau,
+                    ref_logits=ref_logits,
+                    ref_kl_lambda=config.ref_kl_lambda,
                 )
 
             if not torch.isfinite(total_loss):
@@ -527,6 +699,15 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                 accum_total = 0.0
                 accum_list = 0.0
                 accum_lm = 0.0
+
+                if global_step % 200 == 0 or global_step == total_steps:
+                    print(
+                        f"[stage2] step={global_step}/{total_steps} | "
+                        f"loss={loss_history[-1]:.4f} | "
+                        f"listwise={listwise_history[-1]:.4f} | "
+                        f"lm={lm_history[-1]:.4f}",
+                        flush=True,
+                    )
 
                 if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
                     ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
@@ -604,6 +785,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--tau", type=float, default=None)
     parser.add_argument("--lm-lambda", type=float, default=None)
+    parser.add_argument("--teacher-kd-lambda", type=float, default=None)
+    parser.add_argument("--ref-kl-lambda", type=float, default=None)
+    parser.add_argument("--use-viterbi-fusion", action="store_true", default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--max-lr", type=float, default=None)
@@ -637,6 +821,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         overrides["temperature_tau"] = args.tau
     if args.lm_lambda is not None:
         overrides["lm_loss_lambda"] = args.lm_lambda
+    if args.teacher_kd_lambda is not None:
+        overrides["teacher_kd_lambda"] = args.teacher_kd_lambda
+    if args.ref_kl_lambda is not None:
+        overrides["ref_kl_lambda"] = args.ref_kl_lambda
+    if args.use_viterbi_fusion is not None:
+        overrides["use_viterbi_fusion"] = args.use_viterbi_fusion
     if args.batch_size is not None:
         overrides["batch_size"] = args.batch_size
     if args.grad_accum is not None:

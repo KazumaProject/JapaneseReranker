@@ -7,7 +7,7 @@ import json
 import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +38,22 @@ class NbestSample:
     reading: str
     candidates: list[str]
     label: int
+    viterbi_scores: list[float] | None = None
+    dict_flags: list[int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload: dict[str, Any] = {
+            "left": self.left,
+            "right": self.right,
+            "reading": self.reading,
+            "candidates": self.candidates,
+            "label": self.label,
+        }
+        if self.viterbi_scores is not None:
+            payload["viterbi_scores"] = self.viterbi_scores
+        if self.dict_flags is not None:
+            payload["dict_flags"] = self.dict_flags
+        return payload
 
 
 @dataclass(frozen=True)
@@ -57,6 +70,9 @@ class NbestGenerationConfig:
     enforce_ratio: bool = True
     max_samples: int | None = None
     seed: int = 42
+    max_trivial_hiragana_ratio: float | None = None
+    min_long_ratio: float | None = None
+    long_reading_min_chars: int = 10
 
 
 @dataclass
@@ -259,6 +275,21 @@ def _select_by_ratio(
     return selected, selected_counts
 
 
+def _reservoir_push(
+    bucket: list[NbestSample],
+    seen_count: int,
+    sample: NbestSample,
+    cap: int | None,
+    rng: random.Random,
+) -> None:
+    if cap is None or len(bucket) < cap:
+        bucket.append(sample)
+    else:
+        replace_idx = rng.randrange(seen_count)
+        if replace_idx < cap:
+            bucket[replace_idx] = sample
+
+
 def generate_nbest_samples(
     fim_samples: Iterable[FimSample | Mapping[str, Any]],
     converter: BaseIMEConverter,
@@ -274,6 +305,22 @@ def generate_nbest_samples(
         CATEGORY_AMBIGUOUS_CORRECT: [],
         CATEGORY_KANA_TARGET: [],
     }
+    # Optional stratified sub-reservoirs for v2 (long-reading preservation & trivial-kana capping).
+    long_pools: dict[str, list[NbestSample]] = {
+        CATEGORY_MISCONVERSION: [],
+        CATEGORY_AMBIGUOUS_CORRECT: [],
+    }
+    long_seen: dict[str, int] = {
+        CATEGORY_MISCONVERSION: 0,
+        CATEGORY_AMBIGUOUS_CORRECT: 0,
+    }
+    kana_nontrivial: list[NbestSample] = []
+    kana_nontrivial_seen = 0
+    kana_trivial: list[NbestSample] = []
+    kana_trivial_seen = 0
+
+    cap = cfg.max_samples if (cfg.max_samples is not None and cfg.max_samples > 0) else None
+    has_scored_api = hasattr(converter, "convert_nbest_with_scores")
 
     for item in fim_samples:
         left_raw, right_raw, reading_raw, target = _extract_fields(item)
@@ -284,7 +331,15 @@ def generate_nbest_samples(
             stats.excluded_missing_from_topk += 1
             continue
 
-        candidates = converter.convert_nbest(reading, n=cfg.top_k)
+        viterbi_scores: list[float] | None = None
+        dict_flags: list[int] | None = None
+        if has_scored_api:
+            candidates, viterbi_scores, dict_flags = converter.convert_nbest_with_scores(  # type: ignore[attr-defined]
+                reading, n=cfg.top_k
+            )
+        else:
+            candidates = converter.convert_nbest(reading, n=cfg.top_k)
+
         if target not in candidates:
             stats.excluded_missing_from_topk += 1
             continue
@@ -308,17 +363,63 @@ def generate_nbest_samples(
             reading=reading,
             candidates=list(candidates),
             label=label,
+            viterbi_scores=viterbi_scores,
+            dict_flags=dict_flags,
         )
         stats.pool_counts[category] += 1
-        seen_in_cat = stats.pool_counts[category]
-        cap = cfg.max_samples if (cfg.max_samples is not None and cfg.max_samples > 0) else None
-        if cap is None or len(pools[category]) < cap:
-            pools[category].append(sample)
-        else:
-            # Uniform reservoir sampling bounded by max_samples per category (O(max_samples) RAM).
-            replace_idx = rng.randrange(seen_in_cat)
-            if replace_idx < cap:
-                pools[category][replace_idx] = sample
+
+        if category == CATEGORY_KANA_TARGET and cfg.max_trivial_hiragana_ratio is not None:
+            is_trivial_hira = target == reading and label == 0
+            if is_trivial_hira:
+                kana_trivial_seen += 1
+                _reservoir_push(kana_trivial, kana_trivial_seen, sample, cap, rng)
+            else:
+                kana_nontrivial_seen += 1
+                _reservoir_push(kana_nontrivial, kana_nontrivial_seen, sample, cap, rng)
+            continue
+
+        if (
+            category in long_pools
+            and cfg.min_long_ratio is not None
+            and len(reading) >= cfg.long_reading_min_chars
+        ):
+            long_seen[category] += 1
+            _reservoir_push(long_pools[category], long_seen[category], sample, cap, rng)
+            continue
+
+        _reservoir_push(pools[category], stats.pool_counts[category], sample, cap, rng)
+
+    if cfg.max_trivial_hiragana_ratio is not None:
+        # Fill kana_target prioritizing katakana & hard label>0 hiragana, capping trivial copies.
+        max_total = cap if cap is not None else stats.total_input_samples
+        trivial_limit = max(0, int(max_total * cfg.max_trivial_hiragana_ratio))
+        rng.shuffle(kana_nontrivial)
+        rng.shuffle(kana_trivial)
+        pools[CATEGORY_KANA_TARGET] = kana_nontrivial + kana_trivial[:trivial_limit]
+
+    if cfg.min_long_ratio is not None:
+        for cat in (CATEGORY_MISCONVERSION, CATEGORY_AMBIGUOUS_CORRECT):
+            l_items = long_pools[cat]
+            s_items = pools[cat]
+            if not l_items:
+                continue
+            rng.shuffle(l_items)
+            rng.shuffle(s_items)
+            if not s_items:
+                pools[cat] = l_items
+                continue
+            # Preserve all long items up to max(min_long_ratio share, actual) and merge cleanly.
+            target_total = min(
+                cap if cap is not None else len(l_items) + len(s_items),
+                int(len(l_items) / max(cfg.min_long_ratio, 1e-6))
+                if len(l_items) < (len(s_items) * cfg.min_long_ratio)
+                else len(l_items) + len(s_items),
+            )
+            take_long = min(len(l_items), max(int(target_total * cfg.min_long_ratio), len(l_items)))
+            take_short = min(len(s_items), max(0, (cap or len(l_items) + len(s_items)) - take_long))
+            merged = l_items[:take_long] + s_items[:take_short]
+            rng.shuffle(merged)
+            pools[cat] = merged
 
     selected, selected_counts = _select_by_ratio(
         pools=pools,
@@ -439,16 +540,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-enforce-ratio", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--profile",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Sampling profile: v1 (default) or v2 (cap trivial hiragana copies <=2%, ensure >=20% long readings).",
+    )
+    parser.add_argument("--max-trivial-hiragana-ratio", type=float, default=None)
+    parser.add_argument("--min-long-ratio", type=float, default=None)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    max_trivial = (
+        args.max_trivial_hiragana_ratio
+        if args.max_trivial_hiragana_ratio is not None
+        else (0.02 if args.profile == "v2" else None)
+    )
+    min_long = (
+        args.min_long_ratio
+        if args.min_long_ratio is not None
+        else (0.20 if args.profile == "v2" else None)
+    )
     config = NbestGenerationConfig(
         top_k=args.top_k,
         enforce_ratio=not args.no_enforce_ratio,
         max_samples=args.max_samples,
         seed=args.seed,
+        max_trivial_hiragana_ratio=max_trivial,
+        min_long_ratio=min_long,
     )
 
     if args.mode == "extract-readings":

@@ -108,6 +108,9 @@ def _parse_candidates_and_scores(
         return surfaces, None
 
     if converter is not None:
+        if hasattr(converter, "convert_nbest_with_scores"):
+            cands, scores, _ = converter.convert_nbest_with_scores(reading, n=top_k)
+            return cands, scores
         return converter.convert_nbest(reading, n=top_k), None
     return [], None
 

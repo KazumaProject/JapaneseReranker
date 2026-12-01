@@ -2,6 +2,7 @@ import com.kazumaproject.engine.KanaKanjiEngine;
 import com.kazumaproject.ngram.PackedStandaloneUnigramDictionary;
 import com.kazumaproject.ngram.PackedSystemNgramDictionary;
 import com.kazumaproject.ngram.PackedSystemUnigramDictionary;
+import com.kazumaproject.viterbi.ScoredCandidate;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -47,6 +48,7 @@ public final class KotlinBatchConverter {
         String category = "all";
         int topK = 10;
         int threads = Math.min(Runtime.getRuntime().availableProcessors(), 6);
+        boolean withScores = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -68,6 +70,9 @@ public final class KotlinBatchConverter {
                     break;
                 case "--threads":
                     threads = Math.max(1, Integer.parseInt(args[++i]));
+                    break;
+                case "--with-scores":
+                    withScores = true;
                     break;
                 default:
                     throw new IllegalArgumentException("Unknown argument: " + args[i]);
@@ -119,6 +124,7 @@ public final class KotlinBatchConverter {
             long convStart = System.nanoTime();
             int errorCount = 0;
             final int finalTopK = topK;
+            final boolean finalWithScores = withScores;
 
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             try (BufferedWriter writer = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
@@ -129,7 +135,7 @@ public final class KotlinBatchConverter {
                     List<Callable<String>> tasks = new ArrayList<>(end - offset);
                     for (int idx = offset; idx < end; idx++) {
                         final String reading = readings.get(idx);
-                        tasks.add(() -> formatReadingJson(engine, reading, finalTopK));
+                        tasks.add(() -> formatReadingJson(engine, reading, finalTopK, finalWithScores));
                     }
                     List<Future<String>> futures = pool.invokeAll(tasks);
                     for (Future<String> future : futures) {
@@ -163,18 +169,53 @@ public final class KotlinBatchConverter {
         }
     }
 
-    private static String formatReadingJson(KanaKanjiEngine engine, String reading, int topK) {
+    private static String formatReadingJson(
+        KanaKanjiEngine engine,
+        String reading,
+        int topK,
+        boolean withScores
+    ) {
         try {
-            List<String> candidates = engine.nBestPath(reading, topK);
-            StringBuilder sb = new StringBuilder(128);
+            if (!withScores) {
+                List<String> candidates = engine.nBestPath(reading, topK);
+                StringBuilder sb = new StringBuilder(128);
+                sb.append("{\"reading\":");
+                appendJsonString(sb, reading);
+                sb.append(",\"candidates\":[");
+                for (int i = 0; i < candidates.size(); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    appendJsonString(sb, candidates.get(i));
+                }
+                sb.append("]}");
+                return sb.toString();
+            }
+
+            List<ScoredCandidate> scored = engine.nBestScoredPaths(reading, topK);
+            StringBuilder sb = new StringBuilder(192);
             sb.append("{\"reading\":");
             appendJsonString(sb, reading);
             sb.append(",\"candidates\":[");
-            for (int i = 0; i < candidates.size(); i++) {
+            for (int i = 0; i < scored.size(); i++) {
                 if (i > 0) {
                     sb.append(',');
                 }
-                appendJsonString(sb, candidates.get(i));
+                appendJsonString(sb, scored.get(i).getText());
+            }
+            sb.append("],\"costs\":[");
+            for (int i = 0; i < scored.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(scored.get(i).getCost());
+            }
+            sb.append("],\"dict_flags\":[");
+            for (int i = 0; i < scored.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(scored.get(i).getMatchedBySystemDictionary() ? '1' : '0');
             }
             sb.append("]}");
             return sb.toString();
