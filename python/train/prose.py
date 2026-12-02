@@ -1,0 +1,133 @@
+"""Bidirectional prose tokenization utilities for shared-prefix causal reranking.
+
+Implements exact conditional log-likelihood inputs for:
+    log P(c_k + right | left) = log P(c_k | left) + log P(right | left, c_k)
+
+For SentencePiece Unigram tokenizers (such as ``llm-jp-3`` and its pruned variants),
+prefix tokens are encoded with a leading ``▁`` (matching ``llama.cpp`` UGM ``t5``
+with ``add_space_prefix=False`` on ``" " + left``), while candidate continuations
+following a non-empty ``left`` are encoded WITHOUT a leading ``▁`` (matching
+``llama.cpp`` UGM ``t5`` on ``candidate + right``). This guarantees 100% token-ID
+parity between PyTorch training and C++ ``llama.cpp`` shared-KV-cache inference.
+"""
+
+from __future__ import annotations
+
+from transformers import PreTrainedTokenizerBase
+
+DEFAULT_PROSE_MAX_LEFT_CHARS = 64
+DEFAULT_PROSE_MAX_RIGHT_CHARS = 24
+
+
+def clip_prose_left(text: str, max_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS) -> str:
+    """Keep the rightmost ``max_chars`` codepoints of ``left`` context."""
+    if max_chars <= 0 or not text:
+        return ""
+    return text[-max_chars:] if len(text) > max_chars else text
+
+
+def clip_prose_right(text: str, max_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS) -> str:
+    """Keep the leftmost ``max_chars`` codepoints of ``right`` context."""
+    if max_chars <= 0 or not text:
+        return ""
+    return text[:max_chars] if len(text) > max_chars else text
+
+
+def resolve_prose_bos_id(tokenizer: PreTrainedTokenizerBase) -> int:
+    """Resolve the BOS anchor token ID for prose sequences."""
+    if tokenizer.bos_token_id is not None:
+        return int(tokenizer.bos_token_id)
+    if tokenizer.eos_token_id is not None:
+        return int(tokenizer.eos_token_id)
+    if tokenizer.pad_token_id is not None:
+        return int(tokenizer.pad_token_id)
+    raise ValueError("Tokenizer must define bos_token_id, eos_token_id, or pad_token_id.")
+
+
+def _has_unigram_backend(tokenizer: PreTrainedTokenizerBase) -> bool:
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        return False
+    model = getattr(backend, "model", None)
+    if model is None or not hasattr(model, "tokenize"):
+        return False
+    return type(model).__name__ == "Unigram"
+
+
+def encode_prose_segment(
+    tokenizer: PreTrainedTokenizerBase,
+    text: str,
+    *,
+    with_dummy_prefix: bool,
+) -> list[int]:
+    """Encode a prose segment with exact control over leading SentencePiece ``▁``.
+
+    When ``tokenizer`` is a Hugging Face ``PreTrainedTokenizerFast`` backed by a
+    SentencePiece ``Unigram`` model, this invokes the Unigram Viterbi DP directly on
+    ``("▁" if with_dummy_prefix else "") + text.replace(" ", "▁")``, matching
+    ``llama.cpp`` ``t5`` tokenization with ``add_space_prefix=False`` identically.
+    """
+    if not text:
+        return []
+    if _has_unigram_backend(tokenizer):
+        escaped = text.replace(" ", "▁")
+        if with_dummy_prefix:
+            escaped = "▁" + escaped
+        return [int(tok.id) for tok in tokenizer.backend_tokenizer.model.tokenize(escaped)]
+
+    # Generic fallback for non-Unigram tokenizers (e.g., BPE or synthetic unit-test tokenizers).
+    return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+
+
+def build_prose_prefix_ids(
+    tokenizer: PreTrainedTokenizerBase,
+    left: str,
+    *,
+    max_left_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS,
+) -> tuple[list[int], bool]:
+    """Build ``[BOS] + encode(clipped_left)`` and return ``(prefix_ids, has_left)``."""
+    bos_id = resolve_prose_bos_id(tokenizer)
+    clipped_left = clip_prose_left(left, max_left_chars)
+    if not clipped_left:
+        return [bos_id], False
+    left_ids = encode_prose_segment(tokenizer, clipped_left, with_dummy_prefix=True)
+    return [bos_id, *left_ids], True
+
+
+def build_prose_candidate_ids(
+    tokenizer: PreTrainedTokenizerBase,
+    candidate: str,
+    right: str,
+    *,
+    has_left: bool,
+    max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
+) -> list[int]:
+    """Encode ``candidate + clipped_right`` as continuation (if ``has_left``) or sentence start."""
+    clipped_right = clip_prose_right(right, max_right_chars)
+    text = f"{candidate}{clipped_right}"
+    ids = encode_prose_segment(tokenizer, text, with_dummy_prefix=not has_left)
+    if not ids:
+        unk_id = tokenizer.unk_token_id if tokenizer.unk_token_id is not None else 0
+        return [int(unk_id)]
+    return ids
+
+
+def truncate_prose_prefix_for_candidate(
+    prefix_ids: list[int],
+    cand_len: int,
+    seq_len: int,
+    bos_id: int,
+) -> list[int]:
+    """Keep BOS at index 0 and rightmost left-context tokens to fit within ``seq_len``."""
+    if len(prefix_ids) + cand_len <= seq_len:
+        return prefix_ids
+    budget = seq_len - cand_len
+    if budget < 1:
+        raise ValueError(
+            f"Candidate token length {cand_len} leaves insufficient room within seq_len={seq_len}."
+        )
+    if budget == 1:
+        return [bos_id]
+    if prefix_ids and prefix_ids[0] == bos_id:
+        return [bos_id, *prefix_ids[-(budget - 1) :]]
+    return prefix_ids[-budget:]

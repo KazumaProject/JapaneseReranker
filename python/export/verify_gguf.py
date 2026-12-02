@@ -22,6 +22,7 @@ from python.tokenizer.train_tokenizer import (
     FIM_SPECIAL_TOKENS,
     load_tokenizer,
 )
+from python.train.prose import encode_prose_segment
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LLAMA_CPP_DIR = REPO_ROOT / "third_party" / "llama.cpp"
@@ -30,6 +31,12 @@ DEFAULT_SMOKE_PROMPTS: tuple[str, ...] = (
     "<PRE>昨日<SUF>へ行った<READ>はし<MID>橋<END>",
     "<PRE><SUF><READ>はし<MID>箸<END>",
     "<PRE>東京駅の近くで<SUF>を食べた。<READ>らーめん<MID>ラーメン<END>",
+)
+
+DEFAULT_PROSE_SMOKE_PROMPTS: tuple[str, ...] = (
+    "昨日は橋を渡って帰った。",
+    "「おはようございます」、と言った。",
+    "縦五十メートル、横三十メートルのプール",
 )
 
 
@@ -121,13 +128,14 @@ def patch_gguf_tokenizer_metadata(
     src_gguf: str | Path,
     dst_gguf: str | Path | None = None,
     *,
-    special_tokens: Sequence[str] = FIM_SPECIAL_TOKENS,
+    special_tokens: Sequence[str] | None = FIM_SPECIAL_TOKENS,
 ) -> Path:
     """Patch GGUF tokenizer metadata for exact SentencePiece/HF parity in ``llama.cpp``.
 
-    ``convert_hf_to_gguf.py`` leaves SentencePiece ``user_defined_symbols`` as ``NORMAL``
-    and omits ``add_space_prefix=False``. This step marks the 5 FIM special tokens as
-    ``USER_DEFINED`` and disables dummy space prefixing and automatic BOS/EOS insertion.
+    Sets ``tokenizer.ggml.model="t5"`` (UGM Viterbi DP) and disables automatic dummy
+    space prefixing and BOS/EOS insertion. When ``special_tokens`` is provided (or
+    auto-detected for FIM models when ``special_tokens=None``), marks those tokens as
+    ``CONTROL``.
     """
     src_path = Path(src_gguf)
     if not src_path.is_file():
@@ -149,7 +157,14 @@ def patch_gguf_tokenizer_metadata(
         token_types: list[int] = [int(x) for x in reader.fields["tokenizer.ggml.token_type"].contents()]
 
         token_to_id = {tok: idx for idx, tok in enumerate(tokens)}
-        for special in special_tokens:
+        resolved_specials: Sequence[str]
+        if special_tokens is None:
+            resolved_specials = (
+                FIM_SPECIAL_TOKENS if all(s in token_to_id for s in FIM_SPECIAL_TOKENS) else ()
+            )
+        else:
+            resolved_specials = special_tokens
+        for special in resolved_specials:
             if special not in token_to_id:
                 raise ValueError(f"Special token {special!r} not found in GGUF vocabulary: {src_path}")
             token_types[token_to_id[special]] = int(gguf.TokenType.CONTROL)
@@ -255,9 +270,9 @@ def verify_gguf_file(
     gguf_path: str | Path,
     hf_tokenizer_dir: str | Path | None = None,
     *,
-    expected_special_tokens: Sequence[str] = FIM_SPECIAL_TOKENS,
+    expected_special_tokens: Sequence[str] | None = FIM_SPECIAL_TOKENS,
     llama_tokenize_bin: str | Path | None = None,
-    smoke_prompts: Sequence[str] = DEFAULT_SMOKE_PROMPTS,
+    smoke_prompts: Sequence[str] | None = None,
 ) -> GgufVerificationReport:
     """Verify GGUF header, special token strings/IDs/types, HF parity, and optional llama-tokenize parity."""
     path = Path(gguf_path)
@@ -279,11 +294,18 @@ def verify_gguf_file(
         )
 
     token_to_id = {tok: idx for idx, tok in enumerate(tokens)}
+    is_fim = all(s in token_to_id for s in FIM_SPECIAL_TOKENS)
+    resolved_specials: Sequence[str]
+    if expected_special_tokens is None:
+        resolved_specials = FIM_SPECIAL_TOKENS if is_fim else ()
+    else:
+        resolved_specials = expected_special_tokens
+
     special_ids: dict[str, int] = {}
     special_types: dict[str, int] = {}
     allowed_special_types = {int(gguf.TokenType.USER_DEFINED), int(gguf.TokenType.CONTROL)}
 
-    for special in expected_special_tokens:
+    for special in resolved_specials:
         if special not in token_to_id:
             raise ValueError(f"Missing FIM special token {special!r} in {path}")
         tid = token_to_id[special]
@@ -328,13 +350,17 @@ def verify_gguf_file(
                 f"Vocab size mismatch: GGUF={len(tokens)} vs HF={len(hf_tok)} ({path})"
             )
 
-        check_tokens = (
-            DEFAULT_UNK_TOKEN,
-            DEFAULT_BOS_TOKEN,
-            DEFAULT_EOS_TOKEN,
-            DEFAULT_PAD_TOKEN,
-            *expected_special_tokens,
-        )
+        base_specials = [
+            tok_str
+            for tok_str in (
+                hf_tok.unk_token or DEFAULT_UNK_TOKEN,
+                hf_tok.bos_token or DEFAULT_BOS_TOKEN,
+                hf_tok.eos_token or DEFAULT_EOS_TOKEN,
+                hf_tok.pad_token or DEFAULT_PAD_TOKEN,
+            )
+            if tok_str is not None and tok_str in token_to_id
+        ]
+        check_tokens = (*base_specials, *resolved_specials)
         for tok_str in check_tokens:
             hf_id = hf_tok.convert_tokens_to_ids(tok_str)
             gguf_id = token_to_id.get(tok_str)
@@ -354,15 +380,32 @@ def verify_gguf_file(
             raise FileNotFoundError(f"llama-tokenize binary not found: {tok_bin}")
         if hf_tok is None:
             raise ValueError("hf_tokenizer_dir is required when llama_tokenize_bin is provided.")
-        for prompt in smoke_prompts:
-            cpp_ids = _run_llama_tokenize(tok_bin, path, prompt)
-            hf_ids = hf_tok.encode(prompt, add_special_tokens=False)
-            if cpp_ids != hf_ids:
-                raise ValueError(
-                    f"llama-tokenize parity mismatch for {prompt!r}:\n"
-                    f"  GGUF/llama.cpp: {cpp_ids}\n"
-                    f"  HF tokenizer  : {hf_ids}"
-                )
+        resolved_prompts = (
+            smoke_prompts
+            if smoke_prompts is not None
+            else (DEFAULT_SMOKE_PROMPTS if is_fim else DEFAULT_PROSE_SMOKE_PROMPTS)
+        )
+        for prompt in resolved_prompts:
+            if is_fim:
+                cpp_ids = _run_llama_tokenize(tok_bin, path, prompt)
+                hf_ids = hf_tok.encode(prompt, add_special_tokens=False)
+                if cpp_ids != hf_ids:
+                    raise ValueError(
+                        f"llama-tokenize parity mismatch for {prompt!r}:\n"
+                        f"  GGUF/llama.cpp: {cpp_ids}\n"
+                        f"  HF tokenizer  : {hf_ids}"
+                    )
+            else:
+                cpp_pref = _run_llama_tokenize(tok_bin, path, " " + prompt)
+                hf_pref = encode_prose_segment(hf_tok, prompt, with_dummy_prefix=True)
+                cpp_cont = _run_llama_tokenize(tok_bin, path, prompt)
+                hf_cont = encode_prose_segment(hf_tok, prompt, with_dummy_prefix=False)
+                if cpp_pref != hf_pref or cpp_cont != hf_cont:
+                    raise ValueError(
+                        f"llama-tokenize prose parity mismatch for {prompt!r}:\n"
+                        f"  prefix GGUF={cpp_pref} vs HF={hf_pref}\n"
+                        f"  cont   GGUF={cpp_cont} vs HF={hf_cont}"
+                    )
         tokenize_parity_checked = True
 
     return GgufVerificationReport(
@@ -442,7 +485,7 @@ def export_hf_to_gguf(
             f"{conv.stderr.strip() or conv.stdout.strip()}"
         )
 
-    patch_gguf_tokenizer_metadata(base_gguf)
+    patch_gguf_tokenizer_metadata(base_gguf, special_tokens=None)
 
     quantized: dict[str, Path] = {}
     for qtype in quant_types:
@@ -466,12 +509,14 @@ def export_hf_to_gguf(
         reports[outtype.upper()] = verify_gguf_file(
             base_gguf,
             hf_tokenizer_dir=hf_dir,
+            expected_special_tokens=None,
             llama_tokenize_bin=tok_bin,
         )
         for qtype, q_path in quantized.items():
             reports[qtype] = verify_gguf_file(
                 q_path,
                 hf_tokenizer_dir=hf_dir,
+                expected_special_tokens=None,
                 llama_tokenize_bin=tok_bin,
             )
 

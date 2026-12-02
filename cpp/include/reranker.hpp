@@ -10,6 +10,12 @@ struct llama_batch_ext;
 
 namespace ime {
 
+enum class RerankMode : int32_t {
+    AUTO = 0,
+    FIM = 1,
+    PROSE = 2,
+};
+
 struct RerankerOptions {
     int32_t n_threads = 4;
     int32_t n_gpu_layers = 0;
@@ -19,6 +25,8 @@ struct RerankerOptions {
     int32_t max_seq_len = 192;
     int32_t max_left_chars = 64;
     int32_t max_right_chars = 32;
+    int32_t max_prose_right_chars = 24;
+    RerankMode mode = RerankMode::AUTO;
     bool quiet_logs = true;
 };
 
@@ -74,6 +82,7 @@ public:
 
     int32_t vocab_size() const;
     int32_t n_threads() const { return options_.n_threads; }
+    RerankMode effective_mode() const { return effective_mode_; }
 
     /// Normalize Katakana readings to Hiragana while preserving prolonged sound mark 'ー'.
     static std::string normalize_reading(const std::string & utf8_text);
@@ -89,7 +98,9 @@ private:
     llama_context * ctx_ = nullptr;
     llama_batch_ext * batch_ = nullptr;
     RerankerOptions options_{};
+    RerankMode effective_mode_ = RerankMode::FIM;
     int32_t pre_token_id_ = -1;
+    int32_t bos_token_id_ = -1;
     int32_t unk_token_id_ = -1;
     std::vector<int32_t> byte_token_ids_;  // size 256 when byte fallback tokens exist
 };

@@ -24,10 +24,18 @@ from typing_extensions import Self
 from python.data.converters.base import normalize_reading
 from python.data.generate_fim import MAX_LEFT_CHARS, MAX_RIGHT_CHARS, format_fim_prefix
 from python.tokenizer.train_tokenizer import load_tokenizer
+from python.train.prose import (
+    DEFAULT_PROSE_MAX_RIGHT_CHARS,
+    build_prose_candidate_ids,
+    build_prose_prefix_ids,
+    resolve_prose_bos_id,
+    truncate_prose_prefix_for_candidate,
+)
 from python.utils.device import select_device
 
 END_TOKEN = "<END>"
 PRE_TOKEN = "<PRE>"
+MID_TOKEN = "<MID>"
 
 
 def zscore_normalize(scores: Sequence[float], eps: float = 1e-8) -> list[float]:
@@ -148,7 +156,11 @@ class PyTorchFimScorer(BaseRerankScorer):
         seq_len: int = 192,
         max_left_chars: int = MAX_LEFT_CHARS,
         max_right_chars: int = MAX_RIGHT_CHARS,
+        max_prose_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
+        mode: str = "auto",
     ) -> None:
+        if mode not in ("auto", "fim", "prose"):
+            raise ValueError(f"mode must be 'auto', 'fim', or 'prose', got {mode!r}.")
         self.device = select_device(device)
         self.model = model.to(self.device)
         self.model.eval()
@@ -157,9 +169,20 @@ class PyTorchFimScorer(BaseRerankScorer):
         self.seq_len = seq_len
         self.max_left_chars = max_left_chars
         self.max_right_chars = max_right_chars
+        self.max_prose_right_chars = max_prose_right_chars
         self.pad_token_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
         pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
-        self.pre_token_id = int(pre_id) if pre_id is not None else None
+        mid_id = tokenizer.convert_tokens_to_ids(MID_TOKEN)
+        unk_id = tokenizer.unk_token_id
+        has_fim = (
+            pre_id is not None
+            and mid_id is not None
+            and pre_id != unk_id
+            and mid_id != unk_id
+        )
+        self.pre_token_id = int(pre_id) if (pre_id is not None and pre_id != unk_id) else None
+        self.mode = ("fim" if has_fim else "prose") if mode == "auto" else mode
+        self.bos_token_id = resolve_prose_bos_id(tokenizer) if self.mode == "prose" else None
 
         # Transformers 5.x uses `cache` parameter instead of `past_key_values`.
         forward_params = inspect.signature(self.model.forward).parameters
@@ -174,12 +197,20 @@ class PyTorchFimScorer(BaseRerankScorer):
         device: str | torch.device | None = None,
         alpha: float = 0.7,
         seq_len: int = 192,
+        mode: str = "auto",
     ) -> PyTorchFimScorer:
         model_path = Path(model_dir)
         tok_path = Path(tokenizer_dir) if tokenizer_dir is not None else model_path
         tokenizer = load_tokenizer(tok_path)
         model = AutoModelForCausalLM.from_pretrained(str(model_path))
-        return cls(model=model, tokenizer=tokenizer, device=device, alpha=alpha, seq_len=seq_len)
+        return cls(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            alpha=alpha,
+            seq_len=seq_len,
+            mode=mode,
+        )
 
     def _prepare_prefix_and_candidates(
         self,
@@ -188,6 +219,35 @@ class PyTorchFimScorer(BaseRerankScorer):
         reading: str,
         candidates: Sequence[str],
     ) -> tuple[list[int], list[list[int]]]:
+        if self.mode == "prose":
+            assert self.bos_token_id is not None
+            prefix_ids, has_left = build_prose_prefix_ids(
+                self.tokenizer,
+                left,
+                max_left_chars=self.max_left_chars,
+            )
+            max_cand_budget = self.seq_len - 1
+            cand_id_lists = []
+            for cand in candidates:
+                c_ids = build_prose_candidate_ids(
+                    self.tokenizer,
+                    cand,
+                    right,
+                    has_left=has_left,
+                    max_right_chars=self.max_prose_right_chars,
+                )
+                if len(c_ids) > max_cand_budget:
+                    c_ids = c_ids[:max_cand_budget]
+                cand_id_lists.append(c_ids)
+            max_cand_len = max((len(c) for c in cand_id_lists), default=0)
+            prefix_ids = truncate_prose_prefix_for_candidate(
+                prefix_ids,
+                cand_len=max_cand_len,
+                seq_len=self.seq_len,
+                bos_id=self.bos_token_id,
+            )
+            return prefix_ids, cand_id_lists
+
         clipped_left = left[-self.max_left_chars :] if self.max_left_chars > 0 else ""
         clipped_right = right[: self.max_right_chars] if self.max_right_chars > 0 else ""
         norm_reading = normalize_reading(reading)

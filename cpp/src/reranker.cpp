@@ -148,7 +148,9 @@ FimReranker::FimReranker(FimReranker && other) noexcept
       ctx_(std::exchange(other.ctx_, nullptr)),
       batch_(std::exchange(other.batch_, nullptr)),
       options_(other.options_),
+      effective_mode_(other.effective_mode_),
       pre_token_id_(other.pre_token_id_),
+      bos_token_id_(other.bos_token_id_),
       unk_token_id_(other.unk_token_id_),
       byte_token_ids_(std::move(other.byte_token_ids_)) {}
 
@@ -159,7 +161,9 @@ FimReranker & FimReranker::operator=(FimReranker && other) noexcept {
         ctx_ = std::exchange(other.ctx_, nullptr);
         batch_ = std::exchange(other.batch_, nullptr);
         options_ = other.options_;
+        effective_mode_ = other.effective_mode_;
         pre_token_id_ = other.pre_token_id_;
+        bos_token_id_ = other.bos_token_id_;
         unk_token_id_ = other.unk_token_id_;
         byte_token_ids_ = std::move(other.byte_token_ids_);
     }
@@ -179,7 +183,9 @@ void FimReranker::unload() {
         llama_model_free(model_);
         model_ = nullptr;
     }
+    effective_mode_ = RerankMode::FIM;
     pre_token_id_ = -1;
+    bos_token_id_ = -1;
     unk_token_id_ = -1;
     byte_token_ids_.clear();
 }
@@ -265,8 +271,28 @@ bool FimReranker::load(const std::string & gguf_path, const RerankerOptions & op
         byte_token_ids_.clear();
     }
 
+    bos_token_id_ = llama_vocab_bos(vocab);
+    if (bos_token_id_ < 0) {
+        bos_token_id_ = llama_vocab_eos(vocab);
+    }
+    if (bos_token_id_ < 0) {
+        bos_token_id_ = 1;
+    }
+
+    pre_token_id_ = -1;
     const auto pre_toks = tokenize("<PRE>");
-    pre_token_id_ = (pre_toks.size() == 1) ? pre_toks[0] : -1;
+    if (pre_toks.size() == 1) {
+        const char * pre_txt = llama_vocab_get_text(vocab, pre_toks[0]);
+        if (pre_txt != nullptr && std::string(pre_txt) == "<PRE>") {
+            pre_token_id_ = pre_toks[0];
+        }
+    }
+
+    if (options_.mode == RerankMode::AUTO) {
+        effective_mode_ = (pre_token_id_ >= 0) ? RerankMode::FIM : RerankMode::PROSE;
+    } else {
+        effective_mode_ = options_.mode;
+    }
     return true;
 }
 
@@ -352,16 +378,18 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
 
     size_t pos = 0;
     while (pos < text.size()) {
-        // Preserve FIM special tokens verbatim inside chunks.
+        // Preserve FIM special tokens verbatim inside chunks (FIM mode only).
         bool matched_special = false;
-        for (const auto & sp : kSpecials) {
-            if (text.compare(pos, sp.size(), sp) == 0) {
-                flush_chunk();
-                const auto sp_toks = raw_llama_tokenize(vocab, sp);
-                out.insert(out.end(), sp_toks.begin(), sp_toks.end());
-                pos += sp.size();
-                matched_special = true;
-                break;
+        if (effective_mode_ == RerankMode::FIM) {
+            for (const auto & sp : kSpecials) {
+                if (text.compare(pos, sp.size(), sp) == 0) {
+                    flush_chunk();
+                    const auto sp_toks = raw_llama_tokenize(vocab, sp);
+                    out.insert(out.end(), sp_toks.begin(), sp_toks.end());
+                    pos += sp.size();
+                    matched_special = true;
+                    break;
+                }
             }
         }
         if (matched_special) {
@@ -492,57 +520,106 @@ ScoreResult FimReranker::score_with_metrics(
     llama_memory_t mem = llama_get_memory(ctx_);
     AbortGuard guard{ctx_, mem};
 
-    // 1. Prepare normalized/clipped FIM prefix and candidate suffixes matching PyTorchFimScorer.
+    // 1. Prepare prefix & candidate token sequences matching PyTorchFimScorer (FIM or PROSE).
     const std::string clipped_left = clip_left_utf8(left, options_.max_left_chars);
-    const std::string clipped_right = clip_right_utf8(right, options_.max_right_chars);
-    const std::string norm_reading = normalize_reading(reading);
-
-    std::string prefix_text;
-    prefix_text.reserve(clipped_left.size() + clipped_right.size() + norm_reading.size() + 32);
-    prefix_text += "<PRE>";
-    prefix_text += clipped_left;
-    prefix_text += "<SUF>";
-    prefix_text += clipped_right;
-    prefix_text += "<READ>";
-    prefix_text += norm_reading;
-    prefix_text += "<MID>";
-
-    std::vector<llama_token> prefix_tokens = tokenize(prefix_text);
-    if (prefix_tokens.empty()) {
-        throw std::runtime_error("FIM prefix tokenized to empty sequence.");
-    }
-
     const size_t k_total = candidates.size();
+    std::vector<llama_token> prefix_tokens;
     std::vector<std::vector<llama_token>> cand_tokens(k_total);
     size_t max_cand_len = 0;
-    for (size_t k = 0; k < k_total; ++k) {
-        std::string suffix = candidates[k] + "<END>";
-        cand_tokens[k] = tokenize(suffix);
-        if (cand_tokens[k].empty()) {
-            throw std::runtime_error("Candidate tokenized to empty sequence.");
-        }
-        max_cand_len = std::max(max_cand_len, cand_tokens[k].size());
-    }
 
-    if (static_cast<int32_t>(prefix_tokens.size() + max_cand_len) > options_.max_seq_len) {
-        const int32_t budget =
-            std::max<int32_t>(2, options_.max_seq_len - static_cast<int32_t>(max_cand_len));
-        std::vector<llama_token> trimmed;
-        trimmed.reserve(static_cast<size_t>(budget));
-        if (pre_token_id_ >= 0 && prefix_tokens[0] == pre_token_id_) {
-            trimmed.push_back(pre_token_id_);
-            const size_t tail_count = static_cast<size_t>(budget - 1);
-            trimmed.insert(
-                trimmed.end(),
-                prefix_tokens.end() - static_cast<std::ptrdiff_t>(tail_count),
-                prefix_tokens.end());
-        } else {
-            trimmed.insert(
-                trimmed.end(),
-                prefix_tokens.end() - static_cast<std::ptrdiff_t>(budget),
-                prefix_tokens.end());
+    if (effective_mode_ == RerankMode::PROSE) {
+        const std::string clipped_right = clip_right_utf8(right, options_.max_prose_right_chars);
+        const bool has_left = !clipped_left.empty();
+
+        prefix_tokens.push_back(bos_token_id_);
+        if (has_left) {
+            const auto left_toks = tokenize(" " + clipped_left);
+            prefix_tokens.insert(prefix_tokens.end(), left_toks.begin(), left_toks.end());
         }
-        prefix_tokens = std::move(trimmed);
+
+        const size_t max_cand_budget = static_cast<size_t>(std::max<int32_t>(1, options_.max_seq_len - 1));
+        for (size_t k = 0; k < k_total; ++k) {
+            const std::string target = candidates[k] + clipped_right;
+            cand_tokens[k] = has_left ? tokenize(target) : tokenize(" " + target);
+            if (cand_tokens[k].empty()) {
+                cand_tokens[k].push_back(unk_token_id_ >= 0 ? unk_token_id_ : 0);
+            }
+            if (cand_tokens[k].size() > max_cand_budget) {
+                cand_tokens[k].resize(max_cand_budget);
+            }
+            max_cand_len = std::max(max_cand_len, cand_tokens[k].size());
+        }
+
+        if (static_cast<int32_t>(prefix_tokens.size() + max_cand_len) > options_.max_seq_len) {
+            const int32_t budget =
+                std::max<int32_t>(1, options_.max_seq_len - static_cast<int32_t>(max_cand_len));
+            std::vector<llama_token> trimmed;
+            trimmed.reserve(static_cast<size_t>(budget));
+            if (budget == 1) {
+                trimmed.push_back(bos_token_id_);
+            } else if (!prefix_tokens.empty() && prefix_tokens[0] == bos_token_id_) {
+                trimmed.push_back(bos_token_id_);
+                const size_t tail_count = static_cast<size_t>(budget - 1);
+                trimmed.insert(
+                    trimmed.end(),
+                    prefix_tokens.end() - static_cast<std::ptrdiff_t>(tail_count),
+                    prefix_tokens.end());
+            } else {
+                trimmed.insert(
+                    trimmed.end(),
+                    prefix_tokens.end() - static_cast<std::ptrdiff_t>(budget),
+                    prefix_tokens.end());
+            }
+            prefix_tokens = std::move(trimmed);
+        }
+    } else {
+        const std::string clipped_right = clip_right_utf8(right, options_.max_right_chars);
+        const std::string norm_reading = normalize_reading(reading);
+
+        std::string prefix_text;
+        prefix_text.reserve(clipped_left.size() + clipped_right.size() + norm_reading.size() + 32);
+        prefix_text += "<PRE>";
+        prefix_text += clipped_left;
+        prefix_text += "<SUF>";
+        prefix_text += clipped_right;
+        prefix_text += "<READ>";
+        prefix_text += norm_reading;
+        prefix_text += "<MID>";
+
+        prefix_tokens = tokenize(prefix_text);
+        if (prefix_tokens.empty()) {
+            throw std::runtime_error("FIM prefix tokenized to empty sequence.");
+        }
+
+        for (size_t k = 0; k < k_total; ++k) {
+            std::string suffix = candidates[k] + "<END>";
+            cand_tokens[k] = tokenize(suffix);
+            if (cand_tokens[k].empty()) {
+                throw std::runtime_error("Candidate tokenized to empty sequence.");
+            }
+            max_cand_len = std::max(max_cand_len, cand_tokens[k].size());
+        }
+
+        if (static_cast<int32_t>(prefix_tokens.size() + max_cand_len) > options_.max_seq_len) {
+            const int32_t budget =
+                std::max<int32_t>(2, options_.max_seq_len - static_cast<int32_t>(max_cand_len));
+            std::vector<llama_token> trimmed;
+            trimmed.reserve(static_cast<size_t>(budget));
+            if (pre_token_id_ >= 0 && prefix_tokens[0] == pre_token_id_) {
+                trimmed.push_back(pre_token_id_);
+                const size_t tail_count = static_cast<size_t>(budget - 1);
+                trimmed.insert(
+                    trimmed.end(),
+                    prefix_tokens.end() - static_cast<std::ptrdiff_t>(tail_count),
+                    prefix_tokens.end());
+            } else {
+                trimmed.insert(
+                    trimmed.end(),
+                    prefix_tokens.end() - static_cast<std::ptrdiff_t>(budget),
+                    prefix_tokens.end());
+            }
+            prefix_tokens = std::move(trimmed);
+        }
     }
 
     const int32_t p_len = static_cast<int32_t>(prefix_tokens.size());

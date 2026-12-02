@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,6 +29,14 @@ from python.train.modeling import (
     load_training_state,
     save_hf_checkpoint,
     set_seed,
+)
+from python.train.prose import (
+    DEFAULT_PROSE_MAX_LEFT_CHARS,
+    DEFAULT_PROSE_MAX_RIGHT_CHARS,
+    build_prose_candidate_ids,
+    build_prose_prefix_ids,
+    resolve_prose_bos_id,
+    truncate_prose_prefix_for_candidate,
 )
 from python.utils.device import get_default_dtype, select_device
 
@@ -54,7 +63,10 @@ class Stage2Config:
     tokenizer_dir: Path
     output_dir: Path
     model_path_or_config: Path = DEFAULT_MODEL_CONFIG_PATH
+    mode: str = "fim"
     seq_len: int = 192
+    max_left_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS
+    max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS
     max_candidates: int = 10
     length_penalty_alpha: float = 0.7
     temperature_tau: float = 1.0
@@ -98,7 +110,10 @@ class Stage2Config:
             tokenizer_dir=Path(tokenizer_dir),
             output_dir=Path(output_dir),
             model_path_or_config=Path(model_path_or_config),
+            mode=str(raw.get("mode", cls.mode)),
             seq_len=int(raw.get("seq_len", cls.seq_len)),
+            max_left_chars=int(raw.get("max_left_chars", cls.max_left_chars)),
+            max_right_chars=int(raw.get("max_right_chars", cls.max_right_chars)),
             max_candidates=int(raw.get("max_candidates", cls.max_candidates)),
             length_penalty_alpha=float(raw.get("length_penalty_alpha", cls.length_penalty_alpha)),
             temperature_tau=float(raw.get("temperature_tau", cls.temperature_tau)),
@@ -171,23 +186,37 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
         records: Sequence[Mapping[str, Any]],
         tokenizer: PreTrainedTokenizerBase,
         *,
+        mode: str = "fim",
         seq_len: int = 192,
         max_candidates: int = 10,
+        max_left_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS,
+        max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
     ) -> None:
         if seq_len < 4:
             raise ValueError(f"seq_len must be >= 4, got {seq_len}.")
         if max_candidates < 2:
             raise ValueError(f"max_candidates must be >= 2, got {max_candidates}.")
-
-        mid_id = tokenizer.convert_tokens_to_ids(MID_TOKEN)
-        if mid_id is None or mid_id == tokenizer.unk_token_id:
-            raise ValueError(f"Tokenizer is missing special token {MID_TOKEN!r}.")
-        pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
+        if mode not in ("fim", "prose"):
+            raise ValueError(f"mode must be 'fim' or 'prose', got {mode!r}.")
 
         self._tokenizer = tokenizer
+        self._mode = mode
         self._seq_len = seq_len
-        self._mid_id = int(mid_id)
-        self._pre_id = int(pre_id) if pre_id is not None else None
+        self._max_left_chars = max_left_chars
+        self._max_right_chars = max_right_chars
+        self._mid_id: int | None = None
+        self._pre_id: int | None = None
+        self._bos_id: int | None = None
+
+        if mode == "fim":
+            mid_id = tokenizer.convert_tokens_to_ids(MID_TOKEN)
+            if mid_id is None or mid_id == tokenizer.unk_token_id:
+                raise ValueError(f"Tokenizer is missing special token {MID_TOKEN!r}.")
+            pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
+            self._mid_id = int(mid_id)
+            self._pre_id = int(pre_id) if pre_id is not None else None
+        else:
+            self._bos_id = resolve_prose_bos_id(tokenizer)
 
         self._records: list[
             tuple[
@@ -255,24 +284,51 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         left, right, reading, candidates, label, vit_tuple, tch_tuple = self._records[index]
-        prefix_text = format_fim_prefix(left, right, reading)
-        prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
-
         cand_sequences: list[list[int]] = []
         cand_prefix_lens: list[int] = []
-        max_suffix_len = self._seq_len - 2
-        for cand in candidates:
-            suffix_ids = self._tokenizer.encode(f"{cand}{END_TOKEN}", add_special_tokens=False)
-            if len(suffix_ids) > max_suffix_len:
-                suffix_ids = suffix_ids[: max_suffix_len - 1] + suffix_ids[-1:]
-            trimmed_prefix = _truncate_prefix_for_candidate(
-                prefix_ids,
-                cand_len=len(suffix_ids),
-                seq_len=self._seq_len,
-                pre_id=self._pre_id,
+
+        if self._mode == "prose":
+            assert self._bos_id is not None
+            prefix_ids, has_left = build_prose_prefix_ids(
+                self._tokenizer,
+                left,
+                max_left_chars=self._max_left_chars,
             )
-            cand_sequences.append(trimmed_prefix + suffix_ids)
-            cand_prefix_lens.append(len(trimmed_prefix))
+            max_suffix_len = self._seq_len - 1
+            for cand in candidates:
+                suffix_ids = build_prose_candidate_ids(
+                    self._tokenizer,
+                    cand,
+                    right,
+                    has_left=has_left,
+                    max_right_chars=self._max_right_chars,
+                )
+                if len(suffix_ids) > max_suffix_len:
+                    suffix_ids = suffix_ids[:max_suffix_len]
+                trimmed_prefix = truncate_prose_prefix_for_candidate(
+                    prefix_ids,
+                    cand_len=len(suffix_ids),
+                    seq_len=self._seq_len,
+                    bos_id=self._bos_id,
+                )
+                cand_sequences.append(trimmed_prefix + suffix_ids)
+                cand_prefix_lens.append(len(trimmed_prefix))
+        else:
+            prefix_text = format_fim_prefix(left, right, reading)
+            prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
+            max_suffix_len = self._seq_len - 2
+            for cand in candidates:
+                suffix_ids = self._tokenizer.encode(f"{cand}{END_TOKEN}", add_special_tokens=False)
+                if len(suffix_ids) > max_suffix_len:
+                    suffix_ids = suffix_ids[: max_suffix_len - 1] + suffix_ids[-1:]
+                trimmed_prefix = _truncate_prefix_for_candidate(
+                    prefix_ids,
+                    cand_len=len(suffix_ids),
+                    seq_len=self._seq_len,
+                    pre_id=self._pre_id,
+                )
+                cand_sequences.append(trimmed_prefix + suffix_ids)
+                cand_prefix_lens.append(len(trimmed_prefix))
 
         item: dict[str, Any] = {
             "sequences": cand_sequences,
@@ -509,8 +565,11 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     dataset = Stage2ListwiseDataset(
         records=records,
         tokenizer=tokenizer,
+        mode=config.mode,
         seq_len=config.seq_len,
         max_candidates=config.max_candidates,
+        max_left_chars=config.max_left_chars,
+        max_right_chars=config.max_right_chars,
     )
     collator = Stage2ListwiseCollator(tokenizer=tokenizer, seq_len=config.seq_len)
 
@@ -597,6 +656,15 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     accum_total = 0.0
     accum_list = 0.0
     accum_lm = 0.0
+    train_start_time = time.perf_counter()
+    start_step = global_step
+    print(
+        f"[stage2] starting ({config.mode}) on {device} ({dtype}) | "
+        f"records={len(dataset):,} | params={num_params:,} | "
+        f"batch={config.batch_size}x{config.gradient_accumulation_steps} | "
+        f"total_steps={total_steps:,}",
+        flush=True,
+    )
 
     while global_step < total_steps:
         for batch in dataloader:
@@ -700,12 +768,17 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                 accum_list = 0.0
                 accum_lm = 0.0
 
-                if global_step % 200 == 0 or global_step == total_steps:
+                if global_step % 100 == 0 or global_step == total_steps:
+                    elapsed = max(time.perf_counter() - train_start_time, 1e-6)
+                    done_steps = max(global_step - start_step, 1)
+                    steps_per_sec = done_steps / elapsed
+                    eta_min = max(total_steps - global_step, 0) / max(steps_per_sec, 1e-6) / 60.0
+                    cur_lr = scheduler.get_last_lr()[0]
                     print(
-                        f"[stage2] step={global_step}/{total_steps} | "
-                        f"loss={loss_history[-1]:.4f} | "
-                        f"listwise={listwise_history[-1]:.4f} | "
-                        f"lm={lm_history[-1]:.4f}",
+                        f"[stage2] step={global_step}/{total_steps} ({global_step/total_steps*100:.1f}%) | "
+                        f"loss={loss_history[-1]:.4f} | list={listwise_history[-1]:.4f} | "
+                        f"lm={lm_history[-1]:.4f} | lr={cur_lr:.2e} | "
+                        f"{steps_per_sec:.2f} step/s | eta={eta_min:.1f}m",
                         flush=True,
                     )
 
@@ -780,7 +853,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=str(DEFAULT_STAGE2_CONFIG_PATH),
         help="YAML config file (default: configs/train_stage2.yaml).",
     )
+    parser.add_argument("--mode", choices=("fim", "prose"), default=None)
     parser.add_argument("--seq-len", type=int, default=None)
+    parser.add_argument("--max-left-chars", type=int, default=None)
+    parser.add_argument("--max-right-chars", type=int, default=None)
     parser.add_argument("--max-candidates", type=int, default=None)
     parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--tau", type=float, default=None)
@@ -811,8 +887,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         model_path_or_config=args.model_path,
     )
     overrides: dict[str, Any] = {}
+    if args.mode is not None:
+        overrides["mode"] = args.mode
     if args.seq_len is not None:
         overrides["seq_len"] = args.seq_len
+    if args.max_left_chars is not None:
+        overrides["max_left_chars"] = args.max_left_chars
+    if args.max_right_chars is not None:
+        overrides["max_right_chars"] = args.max_right_chars
     if args.max_candidates is not None:
         overrides["max_candidates"] = args.max_candidates
     if args.alpha is not None:
