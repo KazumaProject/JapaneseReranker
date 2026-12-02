@@ -1,0 +1,35 @@
+# Stage 2 v4 XSmall: Bidirectional Prose Reranker (~19.25 MiB Q4_K_M / 31.3M params)
+# Initialized from Stage 1 healed 6-layer 12k-vocab tied llm-jp-3-150m (v4_xsmall_stage1)
+# Distilled from llm-jp-3-1.8b teacher + Fusion-Aware Viterbi cost/rank + Ref-KL
+
+mode: prose
+seq_len: 192
+max_left_chars: 64
+max_right_chars: 24
+max_candidates: 10
+
+length_penalty_alpha: 0.0
+temperature_tau: 1.0
+lm_loss_lambda: 0.15
+
+use_viterbi_fusion: true
+fusion_cost_weight: 0.9
+fusion_cost_scale: 1000.0
+fusion_rank_weight: 0.45
+
+teacher_kd_lambda: 0.5
+teacher_tau: 1.2
+
+ref_kl_lambda: 0.02
+
+batch_size: 8
+gradient_accumulation_steps: 2
+max_lr: 6.0e-5
+min_lr_ratio: 0.1
+weight_decay: 0.01
+warmup_steps: 300
+max_steps: 15000
+epochs: 1
+max_grad_norm: 1.0
+save_every_steps: 5000
+seed: 42

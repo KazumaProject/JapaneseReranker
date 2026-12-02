@@ -187,6 +187,8 @@ def prune_model_vocab(
     *,
     target_vocab_size: int = 32_000,
     max_lines_per_file: int = 1_000_000,
+    keep_layers: list[int] | None = None,
+    tie_embeddings: bool = False,
 ) -> dict[str, object]:
     """Prune an HF Unigram CausalLM vocabulary and save the pruned HF model + tokenizer.model."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -287,9 +289,9 @@ def prune_model_vocab(
     )
     (output_dir / "tokenizer.model").write_bytes(mp.SerializeToString())
 
-    # 3. Slice model embeddings and lm_head weights.
+    # 3. Slice model embeddings, lm_head weights, and optional structured layer pruning.
     LOGGER.info("Loading model %s to slice embed_tokens & lm_head...", model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16)
     keep_idx = torch.tensor(kept_ids, dtype=torch.long)
 
     with torch.no_grad():
@@ -310,6 +312,26 @@ def prune_model_vocab(
             new_head.bias.data.copy_(model.get_output_embeddings().bias.data[keep_idx])
         model.set_output_embeddings(new_head)
 
+        if keep_layers is not None:
+            orig_n = len(model.model.layers)
+            for li in keep_layers:
+                if not (0 <= li < orig_n):
+                    raise ValueError(f"Layer index {li} out of range [0, {orig_n}).")
+            kept_modules = torch.nn.ModuleList([model.model.layers[li] for li in keep_layers])
+            for new_idx, layer in enumerate(kept_modules):
+                if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "layer_idx"):
+                    layer.self_attn.layer_idx = new_idx
+            model.model.layers = kept_modules
+            model.config.num_hidden_layers = len(keep_layers)
+            LOGGER.info("Pruned Transformer layers: %d -> %d (%s)", orig_n, len(keep_layers), keep_layers)
+
+        if tie_embeddings:
+            # Blend normalized scales cleanly by keeping lm_head as the shared weight
+            # (or tying directly via tie_weights after initializing embed from lm_head/embed).
+            model.config.tie_word_embeddings = True
+            model.tie_weights()
+            LOGGER.info("Enabled tie_word_embeddings=True.")
+
     model.config.vocab_size = len(kept_ids)
     model.config.bos_token_id = bos_id
     model.config.eos_token_id = eos_id
@@ -318,9 +340,11 @@ def prune_model_vocab(
 
     total_params = sum(p.numel() for p in model.parameters())
     LOGGER.info(
-        "Saving pruned model to %s (vocab=%d, total_params=%.2fM)...",
+        "Saving pruned model to %s (vocab=%d, layers=%d, tied=%s, total_params=%.2fM)...",
         output_dir,
         len(kept_ids),
+        model.config.num_hidden_layers,
+        model.config.tie_word_embeddings,
         total_params / 1e6,
     )
     model.save_pretrained(output_dir)
@@ -329,6 +353,9 @@ def prune_model_vocab(
         "source_model": model_id,
         "orig_vocab_size": len(orig_vocab),
         "pruned_vocab_size": len(kept_ids),
+        "num_hidden_layers": int(model.config.num_hidden_layers),
+        "keep_layers": keep_layers,
+        "tie_word_embeddings": bool(model.config.tie_word_embeddings),
         "total_params": total_params,
         "corpus_tokens_counted": total_tokens,
         "corpus_token_coverage": coverage,
@@ -352,17 +379,35 @@ def main() -> None:
     parser.add_argument("--target-vocab-size", type=int, default=32_000)
     parser.add_argument("--max-lines-per-file", type=int, default=1_000_000)
     parser.add_argument(
+        "--keep-layers",
+        type=str,
+        default=None,
+        help="Optional comma-separated layer indices to keep (e.g. '0,2,4,6,8,11').",
+    )
+    parser.add_argument(
+        "--tie-embeddings",
+        action="store_true",
+        help="Tie embed_tokens and lm_head weights to shrink compact models.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("artifacts/models/llm_jp_150m_ja32k"),
     )
     args = parser.parse_args()
+    keep_layers = (
+        [int(x.strip()) for x in args.keep_layers.split(",") if x.strip()]
+        if args.keep_layers
+        else None
+    )
     stats = prune_model_vocab(
         model_id=args.model_id,
         corpus_paths=args.corpus,
         output_dir=args.output_dir,
         target_vocab_size=args.target_vocab_size,
         max_lines_per_file=args.max_lines_per_file,
+        keep_layers=keep_layers,
+        tie_embeddings=args.tie_embeddings,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
 
