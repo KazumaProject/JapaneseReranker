@@ -1,4 +1,5 @@
 import com.kazumaproject.engine.KanaKanjiEngine;
+import com.kazumaproject.engine.LatticeSegment;
 import com.kazumaproject.ngram.PackedStandaloneUnigramDictionary;
 import com.kazumaproject.ngram.PackedSystemNgramDictionary;
 import com.kazumaproject.ngram.PackedSystemUnigramDictionary;
@@ -49,6 +50,8 @@ public final class KotlinBatchConverter {
         int topK = 10;
         int threads = Math.min(Runtime.getRuntime().availableProcessors(), 6);
         boolean withScores = false;
+        boolean latticeSegments = false;
+        int maxSegLen = 14;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -73,6 +76,12 @@ public final class KotlinBatchConverter {
                     break;
                 case "--with-scores":
                     withScores = true;
+                    break;
+                case "--lattice-segments":
+                    latticeSegments = true;
+                    break;
+                case "--max-seg-len":
+                    maxSegLen = Math.max(6, Integer.parseInt(args[++i]));
                     break;
                 default:
                     throw new IllegalArgumentException("Unknown argument: " + args[i]);
@@ -125,6 +134,8 @@ public final class KotlinBatchConverter {
             int errorCount = 0;
             final int finalTopK = topK;
             final boolean finalWithScores = withScores;
+            final boolean finalLatticeSegments = latticeSegments;
+            final int finalMaxSegLen = maxSegLen;
 
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             try (BufferedWriter writer = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
@@ -135,7 +146,9 @@ public final class KotlinBatchConverter {
                     List<Callable<String>> tasks = new ArrayList<>(end - offset);
                     for (int idx = offset; idx < end; idx++) {
                         final String reading = readings.get(idx);
-                        tasks.add(() -> formatReadingJson(engine, reading, finalTopK, finalWithScores));
+                        tasks.add(() -> formatReadingJson(
+                            engine, reading, finalTopK, finalWithScores, finalLatticeSegments, finalMaxSegLen
+                        ));
                     }
                     List<Future<String>> futures = pool.invokeAll(tasks);
                     for (Future<String> future : futures) {
@@ -173,9 +186,41 @@ public final class KotlinBatchConverter {
         KanaKanjiEngine engine,
         String reading,
         int topK,
-        boolean withScores
+        boolean withScores,
+        boolean latticeSegments,
+        int maxSegLen
     ) {
         try {
+            if (latticeSegments) {
+                List<LatticeSegment> segs = engine.latticeSegmentedNBest(reading, topK, maxSegLen);
+                StringBuilder sb = new StringBuilder(512);
+                sb.append("{\"reading\":");
+                appendJsonString(sb, reading);
+                sb.append(",\"segments\":[");
+                for (int s = 0; s < segs.size(); s++) {
+                    if (s > 0) sb.append(',');
+                    LatticeSegment seg = segs.get(s);
+                    sb.append("{\"reading\":");
+                    appendJsonString(sb, seg.getReading());
+                    sb.append(",\"top1\":");
+                    appendJsonString(sb, seg.getTop1());
+                    sb.append(",\"candidates\":[");
+                    List<ScoredCandidate> scs = seg.getCandidates();
+                    for (int i = 0; i < scs.size(); i++) {
+                        if (i > 0) sb.append(',');
+                        appendJsonString(sb, scs.get(i).getText());
+                    }
+                    sb.append("],\"costs\":[");
+                    for (int i = 0; i < scs.size(); i++) {
+                        if (i > 0) sb.append(',');
+                        sb.append(scs.get(i).getCost());
+                    }
+                    sb.append("]}");
+                }
+                sb.append("]}");
+                return sb.toString();
+            }
+
             if (!withScores) {
                 List<String> candidates = engine.nBestPath(reading, topK);
                 StringBuilder sb = new StringBuilder(128);
