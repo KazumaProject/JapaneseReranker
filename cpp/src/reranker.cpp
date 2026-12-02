@@ -469,13 +469,64 @@ std::string FimReranker::clip_right_utf8(const std::string & utf8_text, int32_t 
     return utf8_text.substr(0, pos);
 }
 
+std::string FimReranker::normalize_style_prefix(const std::string & style) {
+    size_t start = 0;
+    while (start < style.size() &&
+           (style[start] == ' ' || style[start] == '\t' || style[start] == '\r' || style[start] == '\n')) {
+        ++start;
+    }
+    size_t end = style.size();
+    while (end > start &&
+           (style[end - 1] == ' ' || style[end - 1] == '\t' || style[end - 1] == '\r' || style[end - 1] == '\n')) {
+        --end;
+    }
+    if (start >= end) {
+        return "";
+    }
+    const std::string cleaned = style.substr(start, end - start);
+    std::string lowered = cleaned;
+    for (char & ch : lowered) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+
+    if (lowered == "none" || lowered == "default" || lowered == "neutral" || cleaned == "なし") {
+        return "";
+    }
+    if (lowered == "standard" || lowered == "std" || lowered == "modern" ||
+        cleaned == "標準" || cleaned == "表記:標準" || cleaned == "[表記:標準]") {
+        return "[表記:標準]";
+    }
+    if (lowered == "kana" || lowered == "soft" || lowered == "casual" ||
+        cleaned == "かな" || cleaned == "ひらがな" || cleaned == "表記:かな" || cleaned == "[表記:かな]") {
+        return "[表記:かな]";
+    }
+    if (lowered == "formal" || lowered == "kanji" || lowered == "hard" ||
+        cleaned == "硬め" || cleaned == "漢字" || cleaned == "表記:硬め" || cleaned == "[表記:硬め]") {
+        return "[表記:硬め]";
+    }
+
+    const bool starts_bracket =
+        cleaned.front() == '[' || cleaned.front() == '<' ||
+        (cleaned.size() >= 3 && cleaned.compare(0, 3, "\xE3\x80\x90") == 0);
+    const bool ends_bracket =
+        cleaned.back() == ']' || cleaned.back() == '>' ||
+        (cleaned.size() >= 3 && cleaned.compare(cleaned.size() - 3, 3, "\xE3\x80\x91") == 0);
+    if (starts_bracket && ends_bracket) {
+        return cleaned;
+    }
+    return "[" + cleaned + "]";
+}
+
 std::vector<float> FimReranker::score(
     const std::string & left,
     const std::string & right,
     const std::string & reading,
     const std::vector<std::string> & candidates,
-    float length_penalty) {
-    return score_with_metrics(left, right, reading, candidates, length_penalty, 0.0).scores;
+    float length_penalty,
+    const std::string & style) {
+    return score_with_metrics(left, right, reading, candidates, length_penalty, 0.0, style).scores;
 }
 
 ScoreResult FimReranker::score_with_metrics(
@@ -484,7 +535,8 @@ ScoreResult FimReranker::score_with_metrics(
     const std::string & reading,
     const std::vector<std::string> & candidates,
     float length_penalty,
-    double timeout_ms) {
+    double timeout_ms,
+    const std::string & style) {
     if (!is_loaded()) {
         throw std::runtime_error("FimReranker::score called before load().");
     }
@@ -522,6 +574,9 @@ ScoreResult FimReranker::score_with_metrics(
 
     // 1. Prepare prefix & candidate token sequences matching PyTorchFimScorer (FIM or PROSE).
     const std::string clipped_left = clip_left_utf8(left, options_.max_left_chars);
+    const std::string effective_style =
+        style.empty() ? normalize_style_prefix(options_.default_style)
+                      : normalize_style_prefix(style);
     const size_t k_total = candidates.size();
     std::vector<llama_token> prefix_tokens;
     std::vector<std::vector<llama_token>> cand_tokens(k_total);
@@ -531,13 +586,19 @@ ScoreResult FimReranker::score_with_metrics(
         const std::string clipped_right = clip_right_utf8(right, options_.max_prose_right_chars);
         const bool has_left = !clipped_left.empty();
 
+        const std::vector<llama_token> style_toks =
+            effective_style.empty() ? std::vector<llama_token>{} : tokenize(" " + effective_style);
+        const size_t pinned_prefix_len = 1 + style_toks.size();
+
         prefix_tokens.push_back(bos_token_id_);
+        prefix_tokens.insert(prefix_tokens.end(), style_toks.begin(), style_toks.end());
         if (has_left) {
             const auto left_toks = tokenize(" " + clipped_left);
             prefix_tokens.insert(prefix_tokens.end(), left_toks.begin(), left_toks.end());
         }
 
-        const size_t max_cand_budget = static_cast<size_t>(std::max<int32_t>(1, options_.max_seq_len - 1));
+        const size_t max_cand_budget = static_cast<size_t>(
+            std::max<int32_t>(1, options_.max_seq_len - static_cast<int32_t>(pinned_prefix_len)));
         for (size_t k = 0; k < k_total; ++k) {
             const std::string target = candidates[k] + clipped_right;
             cand_tokens[k] = has_left ? tokenize(target) : tokenize(" " + target);
@@ -558,12 +619,20 @@ ScoreResult FimReranker::score_with_metrics(
             if (budget == 1) {
                 trimmed.push_back(bos_token_id_);
             } else if (!prefix_tokens.empty() && prefix_tokens[0] == bos_token_id_) {
-                trimmed.push_back(bos_token_id_);
-                const size_t tail_count = static_cast<size_t>(budget - 1);
+                const size_t pinned = std::min(
+                    pinned_prefix_len,
+                    std::min(prefix_tokens.size(), static_cast<size_t>(budget)));
                 trimmed.insert(
                     trimmed.end(),
-                    prefix_tokens.end() - static_cast<std::ptrdiff_t>(tail_count),
-                    prefix_tokens.end());
+                    prefix_tokens.begin(),
+                    prefix_tokens.begin() + static_cast<std::ptrdiff_t>(pinned));
+                const size_t tail_count = static_cast<size_t>(budget) - pinned;
+                if (tail_count > 0) {
+                    trimmed.insert(
+                        trimmed.end(),
+                        prefix_tokens.end() - static_cast<std::ptrdiff_t>(tail_count),
+                        prefix_tokens.end());
+                }
             } else {
                 trimmed.insert(
                     trimmed.end(),
@@ -575,11 +644,15 @@ ScoreResult FimReranker::score_with_metrics(
     } else {
         const std::string clipped_right = clip_right_utf8(right, options_.max_right_chars);
         const std::string norm_reading = normalize_reading(reading);
+        const std::string fim_left =
+            effective_style.empty()
+                ? clipped_left
+                : (clipped_left.empty() ? effective_style : (effective_style + " " + clipped_left));
 
         std::string prefix_text;
-        prefix_text.reserve(clipped_left.size() + clipped_right.size() + norm_reading.size() + 32);
+        prefix_text.reserve(fim_left.size() + clipped_right.size() + norm_reading.size() + 32);
         prefix_text += "<PRE>";
-        prefix_text += clipped_left;
+        prefix_text += fim_left;
         prefix_text += "<SUF>";
         prefix_text += clipped_right;
         prefix_text += "<READ>";

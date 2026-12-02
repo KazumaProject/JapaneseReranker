@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from transformers import PreTrainedTokenizerBase
 
+from python.train.style import normalize_style_prefix
+
 DEFAULT_PROSE_MAX_LEFT_CHARS = 64
 DEFAULT_PROSE_MAX_RIGHT_CHARS = 24
 
@@ -79,19 +81,37 @@ def encode_prose_segment(
     return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
 
 
+def build_prose_style_prefix_ids(
+    tokenizer: PreTrainedTokenizerBase,
+    style: str = "",
+) -> list[int]:
+    """Encode an optional extensible style prefix tag (e.g. ``[表記:標準]``) with leading ``▁``."""
+    norm_style = normalize_style_prefix(style)
+    if not norm_style:
+        return []
+    return encode_prose_segment(tokenizer, norm_style, with_dummy_prefix=True)
+
+
 def build_prose_prefix_ids(
     tokenizer: PreTrainedTokenizerBase,
     left: str,
     *,
     max_left_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS,
+    style: str = "",
 ) -> tuple[list[int], bool]:
-    """Build ``[BOS] + encode(clipped_left)`` and return ``(prefix_ids, has_left)``."""
+    """Build ``[BOS] + style_ids + encode(clipped_left)`` and return ``(prefix_ids, has_left)``.
+
+    ``left`` is clipped BEFORE prepending ``style`` so long left context never truncates
+    the style tag. ``style`` and ``left`` are tokenized independently with leading ``▁``
+    so token boundaries are invariant and match C++ ``llama.cpp`` inference identically.
+    """
     bos_id = resolve_prose_bos_id(tokenizer)
+    style_ids = build_prose_style_prefix_ids(tokenizer, style)
     clipped_left = clip_prose_left(left, max_left_chars)
     if not clipped_left:
-        return [bos_id], False
+        return [bos_id, *style_ids], False
     left_ids = encode_prose_segment(tokenizer, clipped_left, with_dummy_prefix=True)
-    return [bos_id, *left_ids], True
+    return [bos_id, *style_ids, *left_ids], True
 
 
 def build_prose_candidate_ids(
@@ -117,8 +137,10 @@ def truncate_prose_prefix_for_candidate(
     cand_len: int,
     seq_len: int,
     bos_id: int,
+    *,
+    pinned_prefix_len: int = 1,
 ) -> list[int]:
-    """Keep BOS at index 0 and rightmost left-context tokens to fit within ``seq_len``."""
+    """Keep pinned front tokens (``[BOS, *style_ids]``) and rightmost left-context tokens."""
     if len(prefix_ids) + cand_len <= seq_len:
         return prefix_ids
     budget = seq_len - cand_len
@@ -128,6 +150,10 @@ def truncate_prose_prefix_for_candidate(
         )
     if budget == 1:
         return [bos_id]
+    pinned = max(1, min(pinned_prefix_len, len(prefix_ids), budget))
     if prefix_ids and prefix_ids[0] == bos_id:
-        return [bos_id, *prefix_ids[-(budget - 1) :]]
+        tail_budget = budget - pinned
+        if tail_budget <= 0:
+            return prefix_ids[:budget]
+        return [*prefix_ids[:pinned], *prefix_ids[-tail_budget:]]
     return prefix_ids[-budget:]

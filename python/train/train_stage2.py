@@ -35,9 +35,11 @@ from python.train.prose import (
     DEFAULT_PROSE_MAX_RIGHT_CHARS,
     build_prose_candidate_ids,
     build_prose_prefix_ids,
+    build_prose_style_prefix_ids,
     resolve_prose_bos_id,
     truncate_prose_prefix_for_candidate,
 )
+from python.train.style import normalize_style_prefix
 from python.utils.device import get_default_dtype, select_device
 
 DEFAULT_STAGE2_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "train_stage2.yaml"
@@ -227,6 +229,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 int,
                 tuple[float, ...] | None,
                 tuple[float, ...] | None,
+                str,
             ]
         ] = []
         for rec in records:
@@ -264,6 +267,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             ):
                 tch_tuple = tuple(float(raw_tch[idx]) for idx in kept_indices)
 
+            style_prefix = normalize_style_prefix(rec.get("style"))
             self._records.append(
                 (
                     str(rec.get("left", "")),
@@ -273,6 +277,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     label,
                     vit_tuple,
                     tch_tuple,
+                    style_prefix,
                 )
             )
 
@@ -283,18 +288,21 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
         return len(self._records)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        left, right, reading, candidates, label, vit_tuple, tch_tuple = self._records[index]
+        left, right, reading, candidates, label, vit_tuple, tch_tuple, style = self._records[index]
         cand_sequences: list[list[int]] = []
         cand_prefix_lens: list[int] = []
 
         if self._mode == "prose":
             assert self._bos_id is not None
+            style_ids = build_prose_style_prefix_ids(self._tokenizer, style)
             prefix_ids, has_left = build_prose_prefix_ids(
                 self._tokenizer,
                 left,
                 max_left_chars=self._max_left_chars,
+                style=style,
             )
-            max_suffix_len = self._seq_len - 1
+            pinned_prefix_len = 1 + len(style_ids)
+            max_suffix_len = max(1, self._seq_len - pinned_prefix_len)
             for cand in candidates:
                 suffix_ids = build_prose_candidate_ids(
                     self._tokenizer,
@@ -310,11 +318,13 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     cand_len=len(suffix_ids),
                     seq_len=self._seq_len,
                     bos_id=self._bos_id,
+                    pinned_prefix_len=pinned_prefix_len,
                 )
                 cand_sequences.append(trimmed_prefix + suffix_ids)
                 cand_prefix_lens.append(len(trimmed_prefix))
         else:
-            prefix_text = format_fim_prefix(left, right, reading)
+            effective_left = f"{style} {left}" if (style and left) else (style or left)
+            prefix_text = format_fim_prefix(effective_left, right, reading)
             prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
             max_suffix_len = self._seq_len - 2
             for cand in candidates:

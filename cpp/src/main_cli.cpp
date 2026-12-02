@@ -16,6 +16,7 @@ void print_usage(const char * prog) {
               << "  -t, --threads <int>      CPU threads (default: 4)\n"
               << "  -ngl, --gpu-layers <int> GPU offload layers (default: 0)\n"
               << "  --alpha <float>          Default length penalty exponent (default: 0.7)\n"
+              << "  --style <str>            Default style prefix (e.g. standard, kana, formal, [表記:標準])\n"
               << "  --timeout-ms <double>    Per-request timeout in ms (0 = disabled, default: 0)\n"
               << "  --verbose                Enable llama.cpp stderr logs\n";
 }
@@ -41,6 +42,8 @@ int main(int argc, char ** argv) {
             opts.n_gpu_layers = std::stoi(argv[++i]);
         } else if (arg == "--alpha" && i + 1 < argc) {
             default_alpha = std::stof(argv[++i]);
+        } else if (arg == "--style" && i + 1 < argc) {
+            opts.default_style = argv[++i];
         } else if (arg == "--timeout-ms" && i + 1 < argc) {
             timeout_ms = std::stod(argv[++i]);
         } else if (arg == "--verbose") {
@@ -82,11 +85,12 @@ int main(int argc, char ** argv) {
             const std::string reading = req.value("reading", std::string{});
             const float alpha = req.value("alpha", default_alpha);
             const double req_timeout = req.value("timeout_ms", timeout_ms);
+            const std::string style = req.value("style", std::string{});
             const std::vector<std::string> candidates =
                 req.at("candidates").get<std::vector<std::string>>();
 
             const auto res = reranker.score_with_metrics(
-                left, right, reading, candidates, alpha, req_timeout);
+                left, right, reading, candidates, alpha, req_timeout, style);
 
             nlohmann::json resp;
             resp["scores"] = res.scores;

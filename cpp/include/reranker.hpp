@@ -27,6 +27,7 @@ struct RerankerOptions {
     int32_t max_right_chars = 32;
     int32_t max_prose_right_chars = 24;
     RerankMode mode = RerankMode::AUTO;
+    std::string default_style;
     bool quiet_logs = true;
 };
 
@@ -60,12 +61,15 @@ public:
 
     /// Score all candidates using shared-prefix KV cache (seq_id=0 -> seq_id=1..K) and
     /// return length-normalized log-likelihoods: (1 / |c_k|^alpha) * sum log P(c_k).
+    /// When ``style`` is empty, falls back to ``options_.default_style``; pass ``"none"`` to
+    /// explicitly force untagged neutral scoring even when ``default_style`` is set.
     std::vector<float> score(
         const std::string & left,
         const std::string & right,
         const std::string & reading,
         const std::vector<std::string> & candidates,
-        float length_penalty = 0.7f);
+        float length_penalty = 0.7f,
+        const std::string & style = "");
 
     /// Score candidates with timing metadata and optional timeout_ms (> 0 enables deadline abort).
     /// When timed out, returns timed_out=true and falls back to monotonic baseline order scores.
@@ -75,7 +79,8 @@ public:
         const std::string & reading,
         const std::vector<std::string> & candidates,
         float length_penalty = 0.7f,
-        double timeout_ms = 0.0);
+        double timeout_ms = 0.0,
+        const std::string & style = "");
 
     /// Tokenize text using the loaded GGUF vocabulary (add_special=false, parse_special=true).
     std::vector<int32_t> tokenize(const std::string & text) const;
@@ -83,6 +88,9 @@ public:
     int32_t vocab_size() const;
     int32_t n_threads() const { return options_.n_threads; }
     RerankMode effective_mode() const { return effective_mode_; }
+
+    /// Normalize a style alias or extensible prefix tag (e.g. "standard" -> "[表記:標準]").
+    static std::string normalize_style_prefix(const std::string & style);
 
     /// Normalize Katakana readings to Hiragana while preserving prolonged sound mark 'ー'.
     static std::string normalize_reading(const std::string & utf8_text);

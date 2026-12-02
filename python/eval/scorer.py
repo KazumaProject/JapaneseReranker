@@ -28,9 +28,11 @@ from python.train.prose import (
     DEFAULT_PROSE_MAX_RIGHT_CHARS,
     build_prose_candidate_ids,
     build_prose_prefix_ids,
+    build_prose_style_prefix_ids,
     resolve_prose_bos_id,
     truncate_prose_prefix_for_candidate,
 )
+from python.train.style import normalize_style_prefix
 from python.utils.device import select_device
 
 END_TOKEN = "<END>"
@@ -117,6 +119,8 @@ class BaseRerankScorer(ABC):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> list[float]:
         """Return one score per candidate in the same order as ``candidates``."""
 
@@ -126,10 +130,19 @@ class BaseRerankScorer(ABC):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> tuple[list[float], float]:
         """Return ``(scores, elapsed_ms)``."""
         t0 = time.perf_counter()
-        scores = self.score_candidates(left=left, right=right, reading=reading, candidates=candidates)
+        if style is None:
+            scores = self.score_candidates(
+                left=left, right=right, reading=reading, candidates=candidates
+            )
+        else:
+            scores = self.score_candidates(
+                left=left, right=right, reading=reading, candidates=candidates, style=style
+            )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return scores, elapsed_ms
 
@@ -158,6 +171,7 @@ class PyTorchFimScorer(BaseRerankScorer):
         max_right_chars: int = MAX_RIGHT_CHARS,
         max_prose_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
         mode: str = "auto",
+        style: str = "",
     ) -> None:
         if mode not in ("auto", "fim", "prose"):
             raise ValueError(f"mode must be 'auto', 'fim', or 'prose', got {mode!r}.")
@@ -170,6 +184,7 @@ class PyTorchFimScorer(BaseRerankScorer):
         self.max_left_chars = max_left_chars
         self.max_right_chars = max_right_chars
         self.max_prose_right_chars = max_prose_right_chars
+        self.default_style = normalize_style_prefix(style)
         self.pad_token_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
         pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
         mid_id = tokenizer.convert_tokens_to_ids(MID_TOKEN)
@@ -198,6 +213,7 @@ class PyTorchFimScorer(BaseRerankScorer):
         alpha: float = 0.7,
         seq_len: int = 192,
         mode: str = "auto",
+        style: str = "",
     ) -> PyTorchFimScorer:
         model_path = Path(model_dir)
         tok_path = Path(tokenizer_dir) if tokenizer_dir is not None else model_path
@@ -210,6 +226,7 @@ class PyTorchFimScorer(BaseRerankScorer):
             alpha=alpha,
             seq_len=seq_len,
             mode=mode,
+            style=style,
         )
 
     def _prepare_prefix_and_candidates(
@@ -218,15 +235,23 @@ class PyTorchFimScorer(BaseRerankScorer):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> tuple[list[int], list[list[int]]]:
+        effective_style = (
+            self.default_style if style is None else normalize_style_prefix(style)
+        )
         if self.mode == "prose":
             assert self.bos_token_id is not None
+            style_ids = build_prose_style_prefix_ids(self.tokenizer, effective_style)
             prefix_ids, has_left = build_prose_prefix_ids(
                 self.tokenizer,
                 left,
                 max_left_chars=self.max_left_chars,
+                style=effective_style,
             )
-            max_cand_budget = self.seq_len - 1
+            pinned_prefix_len = 1 + len(style_ids)
+            max_cand_budget = max(1, self.seq_len - pinned_prefix_len)
             cand_id_lists = []
             for cand in candidates:
                 c_ids = build_prose_candidate_ids(
@@ -245,10 +270,15 @@ class PyTorchFimScorer(BaseRerankScorer):
                 cand_len=max_cand_len,
                 seq_len=self.seq_len,
                 bos_id=self.bos_token_id,
+                pinned_prefix_len=pinned_prefix_len,
             )
             return prefix_ids, cand_id_lists
 
         clipped_left = left[-self.max_left_chars :] if self.max_left_chars > 0 else ""
+        if effective_style:
+            clipped_left = (
+                f"{effective_style} {clipped_left}" if clipped_left else effective_style
+            )
         clipped_right = right[: self.max_right_chars] if self.max_right_chars > 0 else ""
         norm_reading = normalize_reading(reading)
         prefix_text = format_fim_prefix(clipped_left, clipped_right, norm_reading)
@@ -313,6 +343,8 @@ class PyTorchFimScorer(BaseRerankScorer):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> list[float]:
         if not candidates:
             return []
@@ -322,6 +354,7 @@ class PyTorchFimScorer(BaseRerankScorer):
             right=right,
             reading=reading,
             candidates=candidates,
+            style=style,
         )
         if any(len(c) == 0 for c in cand_id_lists):
             raise ValueError("Candidate tokenized to empty token list.")
@@ -390,12 +423,14 @@ class ExternalCLIScorer(BaseRerankScorer):
         *,
         alpha: float = 0.7,
         timeout: float | None = 30.0,
+        style: str = "",
     ) -> None:
         if not command:
             raise ValueError("command must be a non-empty sequence of arguments.")
         self.command = list(command)
         self.alpha = alpha
         self.timeout = timeout
+        self.default_style = normalize_style_prefix(style)
         self._proc: subprocess.Popen[str] | None = None
 
     def _ensure_process(self) -> subprocess.Popen[str]:
@@ -416,6 +451,8 @@ class ExternalCLIScorer(BaseRerankScorer):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> tuple[list[float], float]:
         if not candidates:
             return [], 0.0
@@ -423,13 +460,20 @@ class ExternalCLIScorer(BaseRerankScorer):
         proc = self._ensure_process()
         assert proc.stdin is not None and proc.stdout is not None
 
-        payload = {
+        effective_style = (
+            self.default_style if style is None else normalize_style_prefix(style)
+        )
+        payload: dict[str, Any] = {
             "left": left,
             "right": right,
             "reading": normalize_reading(reading),
             "candidates": list(candidates),
             "alpha": self.alpha,
         }
+        if effective_style:
+            payload["style"] = effective_style
+        elif style is not None:
+            payload["style"] = "none"
         t0 = time.perf_counter()
         proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         proc.stdin.flush()
@@ -461,8 +505,12 @@ class ExternalCLIScorer(BaseRerankScorer):
         right: str,
         reading: str,
         candidates: Sequence[str],
+        *,
+        style: str | None = None,
     ) -> list[float]:
-        scores, _ = self.score_candidates_with_latency(left, right, reading, candidates)
+        scores, _ = self.score_candidates_with_latency(
+            left, right, reading, candidates, style=style
+        )
         return scores
 
     def close(self) -> None:
@@ -491,6 +539,7 @@ class EvalExample:
     acceptable_answers: list[str]
     viterbi_scores: list[float] | None = None
     group: str = "all"
+    style: str | None = None
 
 
 @dataclass(frozen=True)
@@ -624,12 +673,21 @@ def evaluate_examples(
             )
             continue
 
-        neural_scores, latency_ms = scorer.score_candidates_with_latency(
-            left=ex.left,
-            right=ex.right,
-            reading=ex.reading,
-            candidates=ex.candidates,
-        )
+        if ex.style is None:
+            neural_scores, latency_ms = scorer.score_candidates_with_latency(
+                left=ex.left,
+                right=ex.right,
+                reading=ex.reading,
+                candidates=ex.candidates,
+            )
+        else:
+            neural_scores, latency_ms = scorer.score_candidates_with_latency(
+                left=ex.left,
+                right=ex.right,
+                reading=ex.reading,
+                candidates=ex.candidates,
+                style=ex.style,
+            )
         ranked = rerank_candidates(
             candidates=ex.candidates,
             neural_scores=neural_scores,
