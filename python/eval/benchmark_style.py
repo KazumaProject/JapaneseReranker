@@ -91,13 +91,60 @@ def evaluate_style_benchmark(
     }
 
 
+def evaluate_style_bait_safety(
+    bait_val_path: Path,
+    scorer: BaseRerankScorer,
+) -> dict[str, Any]:
+    """Measure Style-Bait Safety Rate: % of trap rows where true semantic gold beats style bait."""
+    rows: list[dict[str, Any]] = []
+    with bait_val_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+    if not rows:
+        return {"rows": 0, "safety_acc": 0.0}
+
+    hits = 0
+    by_style: dict[str, list[bool]] = defaultdict(list)
+    for rec in rows:
+        cands = list(rec["candidates"])
+        label = int(rec["label"])
+        style = str(rec.get("style", ""))
+        scores = scorer.score_candidates(
+            left=str(rec.get("left", "")),
+            right=str(rec.get("right", "")),
+            reading=str(rec.get("reading", "")),
+            candidates=cands,
+            style=style,
+        )
+        pred_idx = max(range(len(scores)), key=lambda i: scores[i])
+        ok = pred_idx == label
+        hits += int(ok)
+        by_style[style].append(ok)
+
+    return {
+        "rows": len(rows),
+        "safety_acc": hits / len(rows),
+        "by_style": {
+            k: {"n": len(v), "acc": sum(v) / len(v)} for k, v in sorted(by_style.items())
+        },
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate orthography style switching accuracy.")
     parser.add_argument(
         "--val-path",
         type=Path,
-        default=Path("data/bundle/stage3_style_val.jsonl"),
-        help="Path to held-out stage3_style_val.jsonl.",
+        default=Path("data/bundle/stage3_style_v5_val.jsonl"),
+        help="Path to held-out style validation JSONL.",
+    )
+    parser.add_argument(
+        "--bait-val-path",
+        type=Path,
+        default=None,
+        help="Optional held-out Style-Bait trap validation JSONL.",
     )
     parser.add_argument("--model-dir", type=Path, default=None, help="HF model directory.")
     parser.add_argument("--gguf", type=Path, default=None, help="GGUF model path (via C++ CLI).")
@@ -109,7 +156,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--ngl", type=int, default=0)
-    parser.add_argument("--alpha", type=float, default=0.7)
+    parser.add_argument("--alpha", type=float, default=0.0)
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
@@ -141,6 +188,8 @@ def main() -> None:
 
     with scorer:
         report = evaluate_style_benchmark(args.val_path, scorer)
+        if args.bait_val_path is not None and args.bait_val_path.is_file():
+            report["style_bait_safety"] = evaluate_style_bait_safety(args.bait_val_path, scorer)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

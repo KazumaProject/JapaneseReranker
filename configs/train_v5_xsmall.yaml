@@ -1,0 +1,40 @@
+# v5 XSmall: Bidirectional Prose Reranker (~20.5 MiB Q4_K_M / 33.4M params / 16k vocab)
+# Initialized from v5_xsmall_stage1 (6L 16k healed via 12L->6L token-level KL distillation
+# on leak-free 50% Japanese Wikipedia + 50% Web corpus).
+# Trained on unified v5 dataset: 73% semantic/long/fragment/Style-Bait + 27% multi-rule
+# canonical style pairs with margin-capped hinge loss (style_margin=2.2) so semantics > style.
+
+mode: prose
+seq_len: 192
+max_left_chars: 64
+max_right_chars: 24
+max_candidates: 10
+
+length_penalty_alpha: 0.0
+temperature_tau: 1.0
+lm_loss_lambda: 0.12
+
+use_viterbi_fusion: true
+fusion_cost_weight: 0.9
+fusion_cost_scale: 1000.0
+fusion_rank_weight: 0.45
+
+teacher_kd_lambda: 0.5
+teacher_tau: 1.2
+
+ref_kl_lambda: 0.02
+
+style_margin: 2.2
+style_margin_lambda: 1.0
+
+batch_size: 8
+gradient_accumulation_steps: 2
+max_lr: 6.0e-5
+min_lr_ratio: 0.1
+weight_decay: 0.01
+warmup_steps: 300
+max_steps: 14000
+epochs: 2
+max_grad_norm: 1.0
+save_every_steps: 4000
+seed: 505

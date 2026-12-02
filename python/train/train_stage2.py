@@ -80,6 +80,8 @@ class Stage2Config:
     teacher_kd_lambda: float = 0.0
     teacher_tau: float = 1.0
     ref_kl_lambda: float = 0.0
+    style_margin: float = 0.0
+    style_margin_lambda: float = 1.0
     batch_size: int = 4
     gradient_accumulation_steps: int = 4
     max_lr: float = 5e-5
@@ -127,6 +129,8 @@ class Stage2Config:
             teacher_kd_lambda=float(raw.get("teacher_kd_lambda", cls.teacher_kd_lambda)),
             teacher_tau=float(raw.get("teacher_tau", cls.teacher_tau)),
             ref_kl_lambda=float(raw.get("ref_kl_lambda", cls.ref_kl_lambda)),
+            style_margin=float(raw.get("style_margin", cls.style_margin)),
+            style_margin_lambda=float(raw.get("style_margin_lambda", cls.style_margin_lambda)),
             batch_size=int(raw.get("batch_size", cls.batch_size)),
             gradient_accumulation_steps=int(
                 raw.get("gradient_accumulation_steps", cls.gradient_accumulation_steps)
@@ -230,6 +234,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 tuple[float, ...] | None,
                 tuple[float, ...] | None,
                 str,
+                tuple[int, ...] | None,
             ]
         ] = []
         for rec in records:
@@ -267,6 +272,18 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             ):
                 tch_tuple = tuple(float(raw_tch[idx]) for idx in kept_indices)
 
+            raw_alts = rec.get("style_alt_indices")
+            alt_tuple: tuple[int, ...] | None = None
+            if isinstance(raw_alts, Sequence) and not isinstance(raw_alts, (str, bytes)):
+                orig_to_new = {orig_idx: new_idx for new_idx, orig_idx in enumerate(kept_indices)}
+                mapped_alts = [
+                    orig_to_new[int(a)]
+                    for a in raw_alts
+                    if int(a) in orig_to_new and orig_to_new[int(a)] != label
+                ]
+                if mapped_alts:
+                    alt_tuple = tuple(sorted(set(mapped_alts)))
+
             style_prefix = normalize_style_prefix(rec.get("style"))
             self._records.append(
                 (
@@ -278,6 +295,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     vit_tuple,
                     tch_tuple,
                     style_prefix,
+                    alt_tuple,
                 )
             )
 
@@ -288,7 +306,17 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
         return len(self._records)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        left, right, reading, candidates, label, vit_tuple, tch_tuple, style = self._records[index]
+        (
+            left,
+            right,
+            reading,
+            candidates,
+            label,
+            vit_tuple,
+            tch_tuple,
+            style,
+            alt_tuple,
+        ) = self._records[index]
         cand_sequences: list[list[int]] = []
         cand_prefix_lens: list[int] = []
 
@@ -349,6 +377,8 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             item["viterbi_scores"] = list(vit_tuple)
         if tch_tuple is not None:
             item["teacher_scores"] = list(tch_tuple)
+        if alt_tuple is not None:
+            item["style_alt_indices"] = list(alt_tuple)
         return item
 
 
@@ -435,6 +465,16 @@ class Stage2ListwiseCollator:
             batch_dict["teacher_scores"] = tch_mat
             batch_dict["teacher_mask"] = tch_mask
 
+        if any("style_alt_indices" in feat for feat in features):
+            alt_mask = torch.zeros((batch_size, k_max), dtype=torch.bool)
+            for s_idx, feat in enumerate(features):
+                alts = feat.get("style_alt_indices")
+                if isinstance(alts, Sequence):
+                    for a_idx in alts:
+                        if 0 <= int(a_idx) < num_candidates[s_idx]:
+                            alt_mask[s_idx, int(a_idx)] = True
+            batch_dict["style_alt_mask"] = alt_mask
+
         return batch_dict
 
 
@@ -472,6 +512,9 @@ def compute_stage2_loss_from_active_logits(
     teacher_tau: float = 1.0,
     ref_active_logits: torch.Tensor | None = None,
     ref_kl_lambda: float = 0.0,
+    style_alt_mask: torch.Tensor | None = None,
+    style_margin: float = 0.0,
+    style_margin_lambda: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Memory- and compute-efficient Stage 2 loss operating strictly on active candidate logits."""
     if tau <= 0.0:
@@ -520,13 +563,34 @@ def compute_stage2_loss_from_active_logits(
             prior = prior + fusion_cost_weight * delta_cost
         fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
 
-    listwise_loss = F.cross_entropy(fused_scores / tau, labels)
+    use_capped_style = (
+        style_margin > 0.0
+        and style_alt_mask is not None
+        and bool(style_alt_mask.any())
+    )
+    if use_capped_style:
+        assert style_alt_mask is not None
+        semantic_scores = torch.where(style_alt_mask, pad_mask_value, fused_scores)
+        listwise_loss = F.cross_entropy(semantic_scores / tau, labels)
+    else:
+        listwise_loss = F.cross_entropy(fused_scores / tau, labels)
 
     is_positive = cand_indices == labels[sample_indices]
     pos_nll = (-cand_sum_logp[is_positive]) / cand_lengths[is_positive]
     lm_loss = pos_nll.mean()
 
     total_loss = listwise_loss + lm_lambda * lm_loss
+
+    if use_capped_style:
+        assert style_alt_mask is not None
+        pos_scores = fused_scores.gather(1, labels.unsqueeze(1))
+        hinge = F.relu(style_margin - (pos_scores - fused_scores))
+        alt_f = style_alt_mask.float()
+        alt_counts = alt_f.sum(dim=-1)
+        has_alt = alt_counts > 0.5
+        per_row_hinge = (hinge * alt_f).sum(dim=-1) / alt_counts.clamp(min=1.0)
+        style_hinge_loss = per_row_hinge[has_alt].mean()
+        total_loss = total_loss + style_margin_lambda * style_hinge_loss
 
     if (
         teacher_kd_lambda > 0.0
@@ -573,6 +637,9 @@ def compute_stage2_loss(
     teacher_tau: float = 1.0,
     ref_logits: torch.Tensor | None = None,
     ref_kl_lambda: float = 0.0,
+    style_alt_mask: torch.Tensor | None = None,
+    style_margin: float = 0.0,
+    style_margin_lambda: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute Stage 2 Listwise CE (+ optional Viterbi fusion, Teacher KD, Ref KL) + positive LM loss."""
     if tau <= 0.0:
@@ -626,7 +693,17 @@ def compute_stage2_loss(
             prior = prior + fusion_cost_weight * delta_cost
         fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
 
-    listwise_loss = F.cross_entropy(fused_scores / tau, labels)
+    use_capped_style = (
+        style_margin > 0.0
+        and style_alt_mask is not None
+        and bool(style_alt_mask.any())
+    )
+    if use_capped_style:
+        assert style_alt_mask is not None
+        semantic_scores = torch.where(style_alt_mask, pad_mask_value, fused_scores)
+        listwise_loss = F.cross_entropy(semantic_scores / tau, labels)
+    else:
+        listwise_loss = F.cross_entropy(fused_scores / tau, labels)
 
     # Auxiliary mean NLL LM loss strictly over positive candidates c^+:
     # L_LM(c^+) = - (1 / |c^+|) * sum log P(c^+)
@@ -635,6 +712,17 @@ def compute_stage2_loss(
     lm_loss = pos_nll.mean()
 
     total_loss = listwise_loss + lm_lambda * lm_loss
+
+    if use_capped_style:
+        assert style_alt_mask is not None
+        pos_scores = fused_scores.gather(1, labels.unsqueeze(1))
+        hinge = F.relu(style_margin - (pos_scores - fused_scores))
+        alt_f = style_alt_mask.float()
+        alt_counts = alt_f.sum(dim=-1)
+        has_alt = alt_counts > 0.5
+        per_row_hinge = (hinge * alt_f).sum(dim=-1) / alt_counts.clamp(min=1.0)
+        style_hinge_loss = per_row_hinge[has_alt].mean()
+        total_loss = total_loss + style_margin_lambda * style_hinge_loss
 
     if (
         teacher_kd_lambda > 0.0
@@ -800,6 +888,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
             teacher_mask = (
                 batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
             )
+            style_alt_mask = (
+                batch["style_alt_mask"].to(device) if "style_alt_mask" in batch else None
+            )
 
             active_mask = cand_mask > 0.5
             ref_active_logits: torch.Tensor | None = None
@@ -844,6 +935,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     teacher_tau=config.teacher_tau,
                     ref_active_logits=ref_active_logits,
                     ref_kl_lambda=config.ref_kl_lambda,
+                    style_alt_mask=style_alt_mask,
+                    style_margin=config.style_margin,
+                    style_margin_lambda=config.style_margin_lambda,
                 )
 
             if not torch.isfinite(total_loss):

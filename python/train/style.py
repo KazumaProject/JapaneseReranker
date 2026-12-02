@@ -295,6 +295,295 @@ class MatchedOrthographyGroup:
     style_to_cand_idx: dict[str, int]
 
 
+@dataclass(frozen=True)
+class CanonicalOrthographyGroup:
+    """Multi-rule canonical orthography mapping anchored on ``candidates[gold_index]``.
+
+    Unlike single-rule matching, every style form in ``style_to_cand_idx`` applies ALL
+    matching orthography rules simultaneously, eliminating contradictory labels when
+    multiple style-sensitive words co-occur in the same candidate.
+    """
+
+    rule_ids: tuple[str, ...]
+    tiers: tuple[str, ...]
+    style_to_cand_idx: dict[str, int]
+    all_variant_indices: frozenset[int]
+
+
+# Pre-index all lexical rule forms longest-first for greedy non-overlapping canonicalization.
+_LEXICAL_FORM_ENTRIES: tuple[tuple[str, OrthographyRule], ...] = tuple(
+    sorted(
+        ((form, rule) for rule in ORTHOGRAPHY_RULES for form in rule.distinct_forms()),
+        key=lambda item: (-len(item[0]), item[1].rule_id),
+    )
+)
+
+# High-signal style markers used to detect Style-Bait traps where a semantically wrong
+# candidate happens to contain a surface preferred by a style prefix.
+_STYLE_BAIT_MARKERS: dict[str, tuple[str, ...]] = {
+    STYLE_FORMAL: (
+        "下さい",
+        "頂く",
+        "頂き",
+        "頂い",
+        "貰う",
+        "貰っ",
+        "出来る",
+        "出来て",
+        "出来た",
+        "出来ない",
+        "無い",
+        "無く",
+        "無し",
+        "良い",
+        "良く",
+        "事",
+        "物",
+        "為",
+        "所",
+        "全て",
+        "既に",
+        "是非",
+        "多分",
+        "珈琲",
+        "鞄",
+        "髭",
+        "駄目",
+    ),
+    STYLE_STANDARD: (
+        "なくなった",
+        "なく",
+        "ない",
+        "こと",
+        "もの",
+        "ため",
+        "できる",
+        "ください",
+        "いただく",
+        "2台",
+        "3重",
+        "1本",
+        "2週間",
+        "カバン",
+        "コーヒー",
+    ),
+    STYLE_KANA: (
+        "なくなった",
+        "いい",
+        "よく",
+        "わかる",
+        "おいしい",
+        "きれい",
+        "かわいい",
+        "すごい",
+        "うれしい",
+        "たのしい",
+        "おねがい",
+        "あいさつ",
+        "ない",
+        "こと",
+        "もの",
+        "できる",
+        "ください",
+        "2台",
+        "3重",
+    ),
+}
+
+
+def canonicalize_text_for_style(
+    text: str,
+    left: str,
+    right: str,
+    style_prefix: str,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Apply ALL boundary-safe orthography rules simultaneously to ``text``.
+
+    Returns ``(canonical_text, matched_rules)`` where each item in ``matched_rules`` is
+    ``(rule_id, tier)``. Uses non-overlapping longest-first span matching so nested rules
+    (e.g. ``片付ける`` vs ``片付け``, ``分かりやすい`` vs ``分かり``) never conflict.
+    """
+    norm_style = normalize_style_prefix(style_prefix)
+    if not norm_style or not text:
+        return text, []
+
+    spans: list[tuple[int, int, str, str, str]] = []  # (start, end, replacement, rule_id, tier)
+    occupied = [False] * len(text)
+
+    # 1. Lexical / okurigana / katakana rules (longest-first).
+    for form, rule in _LEXICAL_FORM_ENTRIES:
+        search_from = 0
+        flen = len(form)
+        while search_from <= len(text) - flen:
+            pos = text.find(form, search_from)
+            if pos < 0:
+                break
+            search_from = pos + 1
+            if any(occupied[pos : pos + flen]):
+                continue
+            if not _is_boundary_safe(
+                text,
+                pos,
+                pos + flen,
+                left,
+                right,
+                no_adjacent_kanji=rule.no_adjacent_kanji,
+                require_prev_re=rule.require_prev_re,
+            ):
+                continue
+            desired = rule.form_for_style(norm_style)
+            spans.append((pos, pos + flen, desired, rule.rule_id, rule.tier))
+            for idx in range(pos, pos + flen):
+                occupied[idx] = True
+
+    # 2. Tier 3: Arabic <-> Kanji numerals with unit counters.
+    for m in _ARABIC_NUM_RE.finditer(text):
+        if m.group(1) == "1" and m.group(2) == "度":
+            continue
+        s_idx, e_idx = m.start(1), m.end(1)
+        if any(occupied[s_idx:e_idx]):
+            continue
+        if norm_style == STYLE_FORMAL:
+            repl = _ARABIC_TO_KANJI_SINGLE.get(m.group(1), m.group(1))
+        else:
+            repl = m.group(1)
+        spans.append((s_idx, e_idx, repl, "numeral_unit", "tier3_num"))
+        for idx in range(s_idx, e_idx):
+            occupied[idx] = True
+
+    for m in _KANJI_NUM_RE.finditer(text):
+        if m.group(1) == "一" and m.group(2) == "度":
+            continue
+        s_idx, e_idx = m.start(1), m.end(1)
+        if any(occupied[s_idx:e_idx]):
+            continue
+        if norm_style == STYLE_FORMAL:
+            repl = m.group(1)
+        else:
+            repl = _KANJI_TO_ARABIC_SINGLE.get(m.group(1), m.group(1))
+        spans.append((s_idx, e_idx, repl, "numeral_unit", "tier3_num"))
+        for idx in range(s_idx, e_idx):
+            occupied[idx] = True
+
+    if not spans:
+        return text, []
+
+    spans.sort(key=lambda item: item[0])
+    out_parts: list[str] = []
+    matched_rules: list[tuple[str, str]] = []
+    cursor = 0
+    for s_idx, e_idx, repl, rule_id, tier in spans:
+        out_parts.append(text[cursor:s_idx])
+        out_parts.append(repl)
+        matched_rules.append((rule_id, tier))
+        cursor = e_idx
+    out_parts.append(text[cursor:])
+    return "".join(out_parts), matched_rules
+
+
+def find_canonical_orthography_group(
+    left: str,
+    right: str,
+    candidates: list[str],
+    gold_index: int,
+) -> CanonicalOrthographyGroup | None:
+    """Find a conflict-free multi-rule orthography group inside ``candidates``.
+
+    Only includes a style ``S`` if the FULLY canonicalized form ``canon(gold, S)``
+    actually appears in ``candidates``. Returns ``None`` unless at least two styles map
+    to distinct candidate indices.
+    """
+    if not (0 <= gold_index < len(candidates)):
+        return None
+    gold = candidates[gold_index]
+    cand_to_idx = {cand: idx for idx, cand in enumerate(candidates)}
+
+    style_to_idx: dict[str, int] = {}
+    rule_ids_seen: list[str] = []
+    tiers_seen: list[str] = []
+    canon_forms: set[str] = {gold}
+
+    for style in BUILTIN_STYLE_PREFIXES:
+        canon_text, rules = canonicalize_text_for_style(gold, left, right, style)
+        canon_forms.add(canon_text)
+        for rid, tier in rules:
+            if rid not in rule_ids_seen:
+                rule_ids_seen.append(rid)
+            if tier not in tiers_seen:
+                tiers_seen.append(tier)
+        if canon_text in cand_to_idx:
+            style_to_idx[style] = cand_to_idx[canon_text]
+
+    if len(set(style_to_idx.values())) < 2:
+        return None
+
+    # Also collect any intermediate single-rule variants present in candidates so the
+    # margin-capped trainer treats all semantically equivalent spellings as orthography alts
+    # rather than false semantic negatives.
+    variant_indices: set[int] = {gold_index, *style_to_idx.values()}
+    for single in find_orthography_matches(left, right, candidates, gold_index):
+        variant_indices.update(single.style_to_cand_idx.values())
+
+    return CanonicalOrthographyGroup(
+        rule_ids=tuple(rule_ids_seen),
+        tiers=tuple(tiers_seen),
+        style_to_cand_idx=style_to_idx,
+        all_variant_indices=frozenset(variant_indices),
+    )
+
+
+def find_style_bait_styles(
+    left: str,
+    right: str,
+    candidates: list[str],
+    gold_index: int,
+) -> list[str]:
+    """Detect styles where a semantically WRONG candidate acts as a Style-Bait trap.
+
+    Example: ``gold="回答してください"`` while ``candidates`` contains ``"解凍して下さい"``
+    (wrong homophone + ``[表記:硬め]`` marker ``下さい``) without ``"回答して下さい"``, or
+    ``gold="亡くなった年まで"`` while ``candidates`` contains ``"なくなった年まで"`` under
+    ``[表記:標準]``. Teaching the model to keep ``gold`` on these rows enforces
+    ``semantics > orthography style``.
+    """
+    if not (0 <= gold_index < len(candidates)):
+        return []
+    gold = candidates[gold_index]
+    cand_to_idx = {cand: idx for idx, cand in enumerate(candidates)}
+
+    # Collect indices of semantically-valid orthography variants so we never mistake them
+    # for semantic wrong candidates.
+    valid_variant_idxs: set[int] = {gold_index}
+    for style in BUILTIN_STYLE_PREFIXES:
+        canon_text, _ = canonicalize_text_for_style(gold, left, right, style)
+        if canon_text in cand_to_idx:
+            valid_variant_idxs.add(cand_to_idx[canon_text])
+    for single in find_orthography_matches(left, right, candidates, gold_index):
+        valid_variant_idxs.update(single.style_to_cand_idx.values())
+
+    trapped_styles: list[str] = []
+    for style in BUILTIN_STYLE_PREFIXES:
+        canon_text, _ = canonicalize_text_for_style(gold, left, right, style)
+        # Only a trap if gold itself MUST win under this style (either gold IS canonical
+        # or the canonical variant is missing from candidates).
+        if canon_text != gold and canon_text in cand_to_idx:
+            continue
+        markers = _STYLE_BAIT_MARKERS.get(style, ())
+        has_bait = False
+        for idx, cand in enumerate(candidates):
+            if idx in valid_variant_idxs:
+                continue
+            for marker in markers:
+                if marker in cand and marker not in gold:
+                    has_bait = True
+                    break
+            if has_bait:
+                break
+        if has_bait:
+            trapped_styles.append(style)
+    return trapped_styles
+
+
 def find_orthography_matches(
     left: str,
     right: str,

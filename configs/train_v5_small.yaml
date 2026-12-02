@@ -1,0 +1,40 @@
+# v5 Small: Bidirectional Prose Reranker (51.3 MiB Q4_K_M / 84.99 MiB Q8_0 / 83.1M params)
+# Continues from v4_small on unified v5 dataset (73% semantic/long/fragment/Style-Bait +
+# 27% conflict-free multi-rule canonical style pairs) with margin-capped hinge loss
+# (style_margin=2.2) + Ref-KL + 1.8B Teacher KD so AJIMEE/Anthy stay at peak while
+# style switching stays crisp and Style-Bait errors drop to ~0.
+
+mode: prose
+seq_len: 192
+max_left_chars: 64
+max_right_chars: 24
+max_candidates: 10
+
+length_penalty_alpha: 0.0
+temperature_tau: 1.0
+lm_loss_lambda: 0.12
+
+use_viterbi_fusion: true
+fusion_cost_weight: 0.9
+fusion_cost_scale: 1000.0
+fusion_rank_weight: 0.45
+
+teacher_kd_lambda: 0.45
+teacher_tau: 1.2
+
+ref_kl_lambda: 0.04
+
+style_margin: 2.2
+style_margin_lambda: 1.0
+
+batch_size: 4
+gradient_accumulation_steps: 4
+max_lr: 1.2e-5
+min_lr_ratio: 0.1
+weight_decay: 0.01
+warmup_steps: 200
+max_steps: 7000
+epochs: 2
+max_grad_norm: 1.0
+save_every_steps: 3500
+seed: 505

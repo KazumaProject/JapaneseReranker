@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from transformers import PreTrainedTokenizerBase
 
@@ -75,13 +76,16 @@ class PackedCausalLMDataset(Dataset[dict[str, torch.Tensor]]):
         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
         stream: list[int] = []
-        for text in texts:
-            ids = tokenizer.encode(text, add_special_tokens=False)
-            if not ids:
-                continue
-            stream.extend(ids)
-            if eos_id is not None:
-                stream.append(int(eos_id))
+        batch_chunk = 8192
+        for i in range(0, len(texts), batch_chunk):
+            chunk_texts = list(texts[i : i + batch_chunk])
+            encoded = tokenizer(chunk_texts, add_special_tokens=False)["input_ids"]
+            for ids in encoded:
+                if not ids:
+                    continue
+                stream.extend(ids)
+                if eos_id is not None:
+                    stream.append(int(eos_id))
 
         if len(stream) < 2:
             raise ValueError("Tokenized corpus is too short to form a Causal LM sequence.")
@@ -136,6 +140,39 @@ class Stage1LMConfig:
     device: str | None = None
     seed: int = 42
     model_overrides: Mapping[str, Any] | None = None
+    teacher_model_path: Path | None = None
+    kd_alpha: float = 0.5
+    kd_temp: float = 1.5
+
+
+def compute_stage1_kd_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    kd_alpha: float = 0.5,
+    kd_temp: float = 1.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute token-level Causal LM CE + KL distillation loss in float32."""
+    if kd_temp <= 0.0:
+        raise ValueError(f"kd_temp must be > 0, got {kd_temp}.")
+    shift_s = student_logits[:, :-1, :].float()
+    shift_t = teacher_logits[:, :-1, :].float()
+    shift_y = labels[:, 1:]
+    valid = shift_y != -100
+    s_valid = shift_s[valid]
+    t_valid = shift_t[valid]
+    y_valid = shift_y[valid]
+    if s_valid.numel() == 0:
+        zero = student_logits.sum() * 0.0
+        return zero, zero, zero
+
+    ce_loss = F.cross_entropy(s_valid, y_valid)
+    s_logp = F.log_softmax(s_valid / kd_temp, dim=-1)
+    t_prob = F.softmax(t_valid / kd_temp, dim=-1)
+    kd_loss = F.kl_div(s_logp, t_prob, reduction="batchmean") * (kd_temp * kd_temp)
+    total = (1.0 - kd_alpha) * ce_loss + kd_alpha * kd_loss
+    return total, ce_loss, kd_loss
 
 
 def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
@@ -166,6 +203,27 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
     model.to(device)
     model.train()
     num_params = count_parameters(model)
+
+    teacher_model: torch.nn.Module | None = None
+    if config.teacher_model_path is not None and config.kd_alpha > 0.0:
+        teacher_model = load_or_init_model(config.teacher_model_path, tokenizer=tokenizer)
+        if dtype in (torch.float16, torch.bfloat16):
+            teacher_model.to(device=device, dtype=dtype)
+        else:
+            teacher_model.to(device)
+        teacher_model.eval()
+        for param in teacher_model.parameters():
+            param.requires_grad_(False)
+        if int(teacher_model.config.vocab_size) != int(model.config.vocab_size):
+            raise ValueError(
+                f"Teacher vocab_size ({teacher_model.config.vocab_size}) must match "
+                f"student vocab_size ({model.config.vocab_size}) for Stage 1 token-level KD."
+            )
+        print(
+            f"[stage1_lm] Online Token-Level KD enabled: teacher={config.teacher_model_path} "
+            f"({count_parameters(teacher_model):,} params) | alpha={config.kd_alpha} | T={config.kd_temp}",
+            flush=True,
+        )
 
     steps_per_epoch = max(
         1,
@@ -231,13 +289,34 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
             attention_mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
 
-            with autocast_context(device, dtype):
-                outputs = model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    labels=labels,
-                )
-                loss = outputs.loss
+            if teacher_model is not None:
+                with torch.no_grad(), autocast_context(device, dtype):
+                    t_logits = teacher_model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    ).logits
+                with autocast_context(device, dtype):
+                    s_logits = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    ).logits
+                    loss, _, _ = compute_stage1_kd_loss(
+                        s_logits,
+                        t_logits,
+                        labels,
+                        kd_alpha=config.kd_alpha,
+                        kd_temp=config.kd_temp,
+                    )
+            else:
+                with autocast_context(device, dtype):
+                    outputs = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        labels=labels,
+                    )
+                    loss = outputs.loss
 
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss encountered at step {global_step}: {loss}")
@@ -358,6 +437,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--save-every-steps", type=int, default=0)
     parser.add_argument("--resume-from-checkpoint", default=None)
+    parser.add_argument(
+        "--teacher-model",
+        default=None,
+        help="Optional same-vocab teacher checkpoint for online token-level KL distillation.",
+    )
+    parser.add_argument("--kd-alpha", type=float, default=0.5)
+    parser.add_argument("--kd-temp", type=float, default=1.5)
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
@@ -383,6 +469,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         resume_from_checkpoint=(
             Path(args.resume_from_checkpoint) if args.resume_from_checkpoint else None
         ),
+        teacher_model_path=Path(args.teacher_model) if args.teacher_model else None,
+        kd_alpha=args.kd_alpha,
+        kd_temp=args.kd_temp,
         device=args.device,
         seed=args.seed,
     )
