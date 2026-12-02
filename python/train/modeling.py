@@ -176,9 +176,9 @@ def build_cosine_scheduler(
 
 @contextlib.contextmanager
 def autocast_context(device: torch.device, dtype: torch.dtype) -> Iterator[None]:
-    """Enable autocast on CUDA when using bf16/fp16; no-op on MPS/CPU or fp32."""
-    if device.type == "cuda" and dtype in (torch.bfloat16, torch.float16):
-        with torch.amp.autocast(device_type="cuda", dtype=dtype):
+    """Enable autocast on CUDA/MPS when using bf16/fp16; no-op on CPU or fp32."""
+    if device.type in ("cuda", "mps") and dtype in (torch.bfloat16, torch.float16):
+        with torch.amp.autocast(device_type=device.type, dtype=dtype):
             yield
     else:
         yield

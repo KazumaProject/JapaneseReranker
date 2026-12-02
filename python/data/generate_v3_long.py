@@ -183,10 +183,10 @@ def _sample_long_items(
             archetype = "long_bi_ctx"
 
         target = "".join(m.surface() for m in span_morphemes)
-        if not (10 <= len(target) <= 48) or not _KANJI_RE.search(target):
+        if not (10 <= len(target) <= 38) or not _KANJI_RE.search(target):
             continue
         reading = _morphemes_to_reading(span_morphemes)
-        if reading is None or not (12 <= len(reading) <= 58):
+        if reading is None or not (12 <= len(reading) <= 44):
             continue
         # Deduplicate exact readings for high conversion throughput and diversity.
         if reading in seen_readings:
@@ -239,19 +239,12 @@ def _convert_batch_kotlin(
             str(threads),
             "--with-scores",
         ]
-        LOGGER.info("Running Kotlin batch converter on %d long readings...", len(readings))
+        LOGGER.info("Running Kotlin batch converter on %d long readings (threads=%d)...", len(readings), threads)
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"kotlin_cli_batch.sh failed (rc={proc.returncode}):\n"
-                f"STDOUT: {proc.stdout[-1000:]}\nSTDERR: {proc.stderr[-1000:]}"
-            )
-        LOGGER.info(
-            "Kotlin batch conversion finished in %.1fs (%s).",
-            time.perf_counter() - t0,
-            proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "ok",
-        )
+            raise RuntimeError(f"kotlin_cli_batch.sh failed (rc={proc.returncode})")
+        LOGGER.info("Kotlin batch conversion finished in %.1fs.", time.perf_counter() - t0)
 
         results: dict[str, dict[str, Any]] = {}
         with out_file.open("r", encoding="utf-8") as fh:

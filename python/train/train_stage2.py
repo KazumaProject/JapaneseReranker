@@ -439,6 +439,107 @@ def _masked_row_zscore(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.
     return z
 
 
+def compute_stage2_loss_from_active_logits(
+    active_logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    cand_mask: torch.Tensor,
+    sample_indices: torch.Tensor,
+    cand_indices: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    alpha: float = 0.7,
+    tau: float = 1.0,
+    lm_lambda: float = 0.1,
+    pad_mask_value: float = PAD_SCORE_MASK,
+    viterbi_scores: torch.Tensor | None = None,
+    viterbi_mask: torch.Tensor | None = None,
+    fusion_cost_weight: float = 0.0,
+    fusion_cost_scale: float = 1000.0,
+    fusion_rank_weight: float = 0.0,
+    teacher_scores: torch.Tensor | None = None,
+    teacher_mask: torch.Tensor | None = None,
+    teacher_kd_lambda: float = 0.0,
+    teacher_tau: float = 1.0,
+    ref_active_logits: torch.Tensor | None = None,
+    ref_kl_lambda: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Memory- and compute-efficient Stage 2 loss operating strictly on active candidate logits."""
+    if tau <= 0.0:
+        raise ValueError(f"temperature_tau must be > 0, got {tau}.")
+
+    active = cand_mask > 0.5
+    shift_targets = input_ids[:, 1:]
+    active_targets = shift_targets[active]
+    active_logits_f = active_logits.float()
+
+    neg_logp_active = F.cross_entropy(active_logits_f, active_targets, reduction="none")
+    token_logp = torch.zeros_like(cand_mask, dtype=torch.float32)
+    token_logp[active] = -neg_logp_active
+
+    mask_f = cand_mask.float()
+    cand_sum_logp = token_logp.sum(dim=-1)
+    cand_lengths = mask_f.sum(dim=-1).clamp(min=1.0)
+    flat_scores = cand_sum_logp / torch.pow(cand_lengths, alpha)
+
+    batch_size = labels.size(0)
+    k_max = int(cand_indices.max().item()) + 1
+    score_matrix = torch.full(
+        (batch_size, k_max),
+        pad_mask_value,
+        dtype=torch.float32,
+        device=active_logits.device,
+    )
+    score_matrix[sample_indices, cand_indices] = flat_scores
+    valid_slots = score_matrix > (pad_mask_value * 0.5)
+
+    fused_scores = score_matrix
+    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0:
+        prior = torch.zeros_like(score_matrix)
+        if fusion_rank_weight != 0.0:
+            ranks = torch.arange(k_max, device=active_logits.device, dtype=torch.float32).unsqueeze(0)
+            inv_rank = 1.0 / (ranks + 1.0)
+            prior = prior + fusion_rank_weight * _masked_row_zscore(
+                inv_rank.expand(batch_size, k_max), valid_slots
+            )
+        if fusion_cost_weight != 0.0 and viterbi_scores is not None:
+            scale = max(float(fusion_cost_scale), 1.0)
+            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
+            if viterbi_mask is not None:
+                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
+            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
+            prior = prior + fusion_cost_weight * delta_cost
+        fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
+
+    listwise_loss = F.cross_entropy(fused_scores / tau, labels)
+
+    is_positive = cand_indices == labels[sample_indices]
+    pos_nll = (-cand_sum_logp[is_positive]) / cand_lengths[is_positive]
+    lm_loss = pos_nll.mean()
+
+    total_loss = listwise_loss + lm_lambda * lm_loss
+
+    if (
+        teacher_kd_lambda > 0.0
+        and teacher_scores is not None
+        and teacher_mask is not None
+        and bool(teacher_mask.any())
+    ):
+        t_sel = teacher_scores[teacher_mask]
+        s_sel = score_matrix[teacher_mask]
+        t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
+        s_logp = F.log_softmax(s_sel / tau, dim=-1)
+        kd_loss = F.kl_div(s_logp, t_probs, reduction="batchmean")
+        total_loss = total_loss + teacher_kd_lambda * kd_loss
+
+    if ref_kl_lambda > 0.0 and ref_active_logits is not None and active_logits_f.numel() > 0:
+        s_tok_lp = F.log_softmax(active_logits_f, dim=-1)
+        r_tok_lp = F.log_softmax(ref_active_logits.float(), dim=-1)
+        ref_kl = F.kl_div(s_tok_lp, r_tok_lp, log_target=True, reduction="batchmean")
+        total_loss = total_loss + ref_kl_lambda * ref_kl
+
+    return total_loss, listwise_loss, lm_loss, score_matrix
+
+
 def compute_stage2_loss(
     logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -558,7 +659,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
 
     set_seed(config.seed)
     device = select_device(config.device)
-    dtype = get_default_dtype(device)
+    dtype = torch.float16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
     records = load_stage2_records(config.input_paths)
@@ -594,7 +695,10 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
             tokenizer=tokenizer,
             overrides=config.model_overrides,
         )
-        ref_model.to(device)
+        if dtype in (torch.float16, torch.bfloat16):
+            ref_model.to(device=device, dtype=dtype)
+        else:
+            ref_model.to(device)
         ref_model.eval()
         for param in ref_model.parameters():
             param.requires_grad_(False)
@@ -687,23 +791,26 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                 batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
             )
 
-            ref_logits: torch.Tensor | None = None
+            active_mask = cand_mask > 0.5
+            ref_active_logits: torch.Tensor | None = None
             if ref_model is not None:
                 with torch.no_grad(), autocast_context(device, dtype):
-                    ref_logits = ref_model(
+                    ref_hidden = ref_model.model(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         use_cache=False,
-                    ).logits
+                    ).last_hidden_state[:, :-1, :]
+                    ref_active_logits = ref_model.lm_head(ref_hidden[active_mask])
 
             with autocast_context(device, dtype):
-                outputs = model(
+                stu_hidden = model.model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     use_cache=False,
-                )
-                total_loss, listwise_loss, lm_loss, _ = compute_stage2_loss(
-                    logits=outputs.logits,
+                ).last_hidden_state[:, :-1, :]
+                stu_active_logits = model.lm_head(stu_hidden[active_mask])
+                total_loss, listwise_loss, lm_loss, _ = compute_stage2_loss_from_active_logits(
+                    active_logits=stu_active_logits,
                     input_ids=input_ids,
                     cand_mask=cand_mask,
                     sample_indices=sample_indices,
@@ -725,7 +832,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     teacher_mask=teacher_mask,
                     teacher_kd_lambda=config.teacher_kd_lambda,
                     teacher_tau=config.teacher_tau,
-                    ref_logits=ref_logits,
+                    ref_active_logits=ref_active_logits,
                     ref_kl_lambda=config.ref_kl_lambda,
                 )
 
