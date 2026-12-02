@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,7 +83,7 @@ def _split_fim_record_to_prefix_suffix(record: Mapping[str, Any]) -> tuple[str, 
 
 
 class FimDataset(Dataset[dict[str, list[int]]]):
-    """Tokenized FIM dataset preserving ``<MID>{target}<END>`` within ``seq_len``."""
+    """Lazy-tokenizing FIM dataset preserving ``<MID>{target}<END>`` within ``seq_len``."""
 
     def __init__(
         self,
@@ -96,38 +97,37 @@ class FimDataset(Dataset[dict[str, list[int]]]):
         self.seq_len = seq_len
         self.mid_token_id = _resolve_mid_token_id(tokenizer)
         pre_id = tokenizer.convert_tokens_to_ids("<PRE>")
+        self._pre_token_id = int(pre_id) if pre_id is not None else None
+        self._tokenizer = tokenizer
 
-        self._items: list[list[int]] = []
+        self._pairs: list[tuple[str, str]] = []
         for rec in records:
             prefix_text, suffix_text = _split_fim_record_to_prefix_suffix(rec)
-            prefix_ids = tokenizer.encode(prefix_text, add_special_tokens=False)
-            suffix_ids = tokenizer.encode(suffix_text, add_special_tokens=False)
+            if suffix_text and MID_TOKEN in prefix_text:
+                self._pairs.append((prefix_text, suffix_text))
 
-            if not suffix_ids or self.mid_token_id not in prefix_ids:
-                continue
-
-            if len(prefix_ids) + len(suffix_ids) > seq_len:
-                budget_for_prefix = seq_len - len(suffix_ids)
-                if budget_for_prefix < 2:
-                    continue
-                # Preserve <PRE> at start and the rightmost tokens ending with <MID>.
-                if pre_id is not None and prefix_ids[0] == pre_id:
-                    prefix_ids = [int(pre_id), *prefix_ids[-(budget_for_prefix - 1) :]]
-                else:
-                    prefix_ids = prefix_ids[-budget_for_prefix:]
-                if self.mid_token_id not in prefix_ids:
-                    continue
-
-            self._items.append(prefix_ids + suffix_ids)
-
-        if not self._items:
-            raise ValueError("No valid FIM examples remained after tokenization.")
+        if not self._pairs:
+            raise ValueError("No valid FIM examples remained after filtering.")
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._pairs)
 
     def __getitem__(self, index: int) -> dict[str, list[int]]:
-        return {"input_ids": self._items[index]}
+        prefix_text, suffix_text = self._pairs[index]
+        prefix_ids = self._tokenizer.encode(prefix_text, add_special_tokens=False)
+        suffix_ids = self._tokenizer.encode(suffix_text, add_special_tokens=False)
+
+        if len(suffix_ids) > self.seq_len - 2:
+            suffix_ids = suffix_ids[: self.seq_len - 3] + suffix_ids[-1:]
+
+        if len(prefix_ids) + len(suffix_ids) > self.seq_len:
+            budget_for_prefix = self.seq_len - len(suffix_ids)
+            if self._pre_token_id is not None and prefix_ids and prefix_ids[0] == self._pre_token_id:
+                prefix_ids = [self._pre_token_id, *prefix_ids[-(budget_for_prefix - 1) :]]
+            else:
+                prefix_ids = prefix_ids[-budget_for_prefix:]
+
+        return {"input_ids": prefix_ids + suffix_ids}
 
 
 class FimDataCollator:
@@ -289,6 +289,13 @@ def train_stage1_fim(config: Stage1FimConfig) -> Stage1TrainResult:
     optimizer.zero_grad(set_to_none=True)
     micro_step = 0
     accum_loss = 0.0
+    t_train_start = time.monotonic()
+    start_step = global_step
+    print(
+        f"[stage1_fim] Start training on {device} ({dtype}) | samples={len(dataset):,} | "
+        f"total_steps={total_steps:,} | resume_step={global_step:,}",
+        flush=True,
+    )
 
     while global_step < total_steps:
         for batch in dataloader:
@@ -334,6 +341,20 @@ def train_stage1_fim(config: Stage1FimConfig) -> Stage1TrainResult:
                 step_loss = accum_loss / config.gradient_accumulation_steps
                 loss_history.append(step_loss)
                 accum_loss = 0.0
+
+                if global_step == start_step + 1 or global_step % 100 == 0 or global_step == total_steps:
+                    elapsed = max(time.monotonic() - t_train_start, 1e-6)
+                    done_now = global_step - start_step
+                    sps = done_now / elapsed
+                    eta_min = max(0, total_steps - global_step) / max(sps, 1e-6) / 60.0
+                    cur_lr = scheduler.get_last_lr()[0]
+                    print(
+                        f"[stage1_fim] step={global_step:,}/{total_steps:,} "
+                        f"({global_step / max(1, total_steps) * 100:.1f}%) | "
+                        f"loss={step_loss:.4f} | lr={cur_lr:.2e} | "
+                        f"{sps:.2f} step/s | ETA {eta_min:.1f} min",
+                        flush=True,
+                    )
 
                 if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
                     ckpt_dir = config.output_dir / f"checkpoint-{global_step}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -216,6 +217,13 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
     optimizer.zero_grad(set_to_none=True)
     micro_step = 0
     accum_loss = 0.0
+    t_train_start = time.monotonic()
+    start_step = global_step
+    print(
+        f"[stage1_lm] Start training on {device} ({dtype}) | blocks={len(dataset):,} | "
+        f"total_steps={total_steps:,} | resume_step={global_step:,}",
+        flush=True,
+    )
 
     while global_step < total_steps:
         for batch in dataloader:
@@ -261,6 +269,20 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                 step_loss = accum_loss / config.gradient_accumulation_steps
                 loss_history.append(step_loss)
                 accum_loss = 0.0
+
+                if global_step == start_step + 1 or global_step % 100 == 0 or global_step == total_steps:
+                    elapsed = max(time.monotonic() - t_train_start, 1e-6)
+                    done_now = global_step - start_step
+                    sps = done_now / elapsed
+                    eta_min = max(0, total_steps - global_step) / max(sps, 1e-6) / 60.0
+                    cur_lr = scheduler.get_last_lr()[0]
+                    print(
+                        f"[stage1_lm] step={global_step:,}/{total_steps:,} "
+                        f"({global_step / max(1, total_steps) * 100:.1f}%) | "
+                        f"loss={step_loss:.4f} | lr={cur_lr:.2e} | "
+                        f"{sps:.2f} step/s | ETA {eta_min:.1f} min",
+                        flush=True,
+                    )
 
                 if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
                     ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
