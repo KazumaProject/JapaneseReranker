@@ -51,7 +51,9 @@ public final class KotlinBatchConverter {
         int threads = Math.min(Runtime.getRuntime().availableProcessors(), 6);
         boolean withScores = false;
         boolean latticeSegments = false;
+        boolean latticeSausage = false;
         int maxSegLen = 14;
+        long pruneMargin = 7500L;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -80,8 +82,14 @@ public final class KotlinBatchConverter {
                 case "--lattice-segments":
                     latticeSegments = true;
                     break;
+                case "--lattice-sausage":
+                    latticeSausage = true;
+                    break;
                 case "--max-seg-len":
-                    maxSegLen = Math.max(6, Integer.parseInt(args[++i]));
+                    maxSegLen = Math.max(4, Integer.parseInt(args[++i]));
+                    break;
+                case "--prune-margin":
+                    pruneMargin = Math.max(500L, Long.parseLong(args[++i]));
                     break;
                 default:
                     throw new IllegalArgumentException("Unknown argument: " + args[i]);
@@ -135,7 +143,9 @@ public final class KotlinBatchConverter {
             final int finalTopK = topK;
             final boolean finalWithScores = withScores;
             final boolean finalLatticeSegments = latticeSegments;
+            final boolean finalLatticeSausage = latticeSausage;
             final int finalMaxSegLen = maxSegLen;
+            final long finalPruneMargin = pruneMargin;
 
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             try (BufferedWriter writer = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
@@ -147,7 +157,8 @@ public final class KotlinBatchConverter {
                     for (int idx = offset; idx < end; idx++) {
                         final String reading = readings.get(idx);
                         tasks.add(() -> formatReadingJson(
-                            engine, reading, finalTopK, finalWithScores, finalLatticeSegments, finalMaxSegLen
+                            engine, reading, finalTopK, finalWithScores,
+                            finalLatticeSegments, finalLatticeSausage, finalMaxSegLen, finalPruneMargin
                         ));
                     }
                     List<Future<String>> futures = pool.invokeAll(tasks);
@@ -188,11 +199,15 @@ public final class KotlinBatchConverter {
         int topK,
         boolean withScores,
         boolean latticeSegments,
-        int maxSegLen
+        boolean latticeSausage,
+        int maxSegLen,
+        long pruneMargin
     ) {
         try {
-            if (latticeSegments) {
-                List<LatticeSegment> segs = engine.latticeSegmentedNBest(reading, topK, maxSegLen);
+            if (latticeSegments || latticeSausage) {
+                List<LatticeSegment> segs = latticeSausage
+                    ? engine.prunedLatticeSausage(reading, topK, pruneMargin, maxSegLen)
+                    : engine.latticeSegmentedNBest(reading, topK, maxSegLen);
                 StringBuilder sb = new StringBuilder(512);
                 sb.append("{\"reading\":");
                 appendJsonString(sb, reading);
