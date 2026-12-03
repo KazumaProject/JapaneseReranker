@@ -1,0 +1,49 @@
+# v6 XSmall: Generalization-Upgraded Bidirectional Prose Reranker (33.4M / 6L / 16k vocab)
+# Continues from v5_xsmall on unified v6 dataset:
+#   - 4-pillar generalization set (~42k rows, scored by 7B teacher: omission-homophone,
+#     Zipf-balanced counter-collocations, right-context-only, flick-typo rescue & clean guard)
+#   - Semantic replay (v3_long + v4_frag + v2_distill) + expanded Style-Bait (content-verb guards)
+#   - Reduced ~15% multi-rule canonical style pairs with gentler style_margin=1.8
+#   - Train-test matched Phase 3A context-adaptive raw-nat log-linear fusion (ZERO rank z-score)
+#     + hard-negative semantic margin hinge (1.0 nat > runtime 0.50 nat threshold).
+
+mode: prose
+seq_len: 192
+max_left_chars: 64
+max_right_chars: 24
+max_candidates: 10
+
+length_penalty_alpha: 0.0
+temperature_tau: 1.0
+lm_loss_lambda: 0.10
+
+use_viterbi_fusion: true
+use_context_adaptive_fusion: true
+fusion_cost_weight: 0.50
+fusion_cost_weight_with_context: 0.25
+fusion_cost_weight_noisy: 1.00
+fusion_cost_scale: 1000.0
+fusion_rank_weight: 0.0
+
+teacher_kd_lambda: 0.55
+teacher_tau: 1.2
+
+ref_kl_lambda: 0.03
+
+style_margin: 1.8
+style_margin_lambda: 1.0
+
+hard_neg_margin: 1.0
+hard_neg_margin_lambda: 0.25
+
+batch_size: 8
+gradient_accumulation_steps: 2
+max_lr: 3.0e-5
+min_lr_ratio: 0.1
+weight_decay: 0.01
+warmup_steps: 300
+max_steps: 14000
+epochs: 2
+max_grad_norm: 1.0
+save_every_steps: 3500
+seed: 606

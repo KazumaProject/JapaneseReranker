@@ -74,7 +74,10 @@ class Stage2Config:
     temperature_tau: float = 1.0
     lm_loss_lambda: float = 0.1
     use_viterbi_fusion: bool = False
+    use_context_adaptive_fusion: bool = False
     fusion_cost_weight: float = 0.0
+    fusion_cost_weight_with_context: float | None = None
+    fusion_cost_weight_noisy: float | None = None
     fusion_cost_scale: float = 1000.0
     fusion_rank_weight: float = 0.0
     teacher_kd_lambda: float = 0.0
@@ -82,6 +85,8 @@ class Stage2Config:
     ref_kl_lambda: float = 0.0
     style_margin: float = 0.0
     style_margin_lambda: float = 1.0
+    hard_neg_margin: float = 0.0
+    hard_neg_margin_lambda: float = 0.0
     batch_size: int = 4
     gradient_accumulation_steps: int = 4
     max_lr: float = 5e-5
@@ -109,6 +114,8 @@ class Stage2Config:
     ) -> Stage2Config:
         raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {}
         max_steps_val = raw.get("max_steps")
+        fcw_ctx_val = raw.get("fusion_cost_weight_with_context")
+        fcw_noisy_val = raw.get("fusion_cost_weight_noisy")
         return cls(
             input_paths=tuple(Path(p) for p in input_paths),
             tokenizer_dir=Path(tokenizer_dir),
@@ -123,7 +130,16 @@ class Stage2Config:
             temperature_tau=float(raw.get("temperature_tau", cls.temperature_tau)),
             lm_loss_lambda=float(raw.get("lm_loss_lambda", cls.lm_loss_lambda)),
             use_viterbi_fusion=bool(raw.get("use_viterbi_fusion", cls.use_viterbi_fusion)),
+            use_context_adaptive_fusion=bool(
+                raw.get("use_context_adaptive_fusion", cls.use_context_adaptive_fusion)
+            ),
             fusion_cost_weight=float(raw.get("fusion_cost_weight", cls.fusion_cost_weight)),
+            fusion_cost_weight_with_context=(
+                float(fcw_ctx_val) if fcw_ctx_val is not None else None
+            ),
+            fusion_cost_weight_noisy=(
+                float(fcw_noisy_val) if fcw_noisy_val is not None else None
+            ),
             fusion_cost_scale=float(raw.get("fusion_cost_scale", cls.fusion_cost_scale)),
             fusion_rank_weight=float(raw.get("fusion_rank_weight", cls.fusion_rank_weight)),
             teacher_kd_lambda=float(raw.get("teacher_kd_lambda", cls.teacher_kd_lambda)),
@@ -131,6 +147,10 @@ class Stage2Config:
             ref_kl_lambda=float(raw.get("ref_kl_lambda", cls.ref_kl_lambda)),
             style_margin=float(raw.get("style_margin", cls.style_margin)),
             style_margin_lambda=float(raw.get("style_margin_lambda", cls.style_margin_lambda)),
+            hard_neg_margin=float(raw.get("hard_neg_margin", cls.hard_neg_margin)),
+            hard_neg_margin_lambda=float(
+                raw.get("hard_neg_margin_lambda", cls.hard_neg_margin_lambda)
+            ),
             batch_size=int(raw.get("batch_size", cls.batch_size)),
             gradient_accumulation_steps=int(
                 raw.get("gradient_accumulation_steps", cls.gradient_accumulation_steps)
@@ -235,6 +255,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 tuple[float, ...] | None,
                 str,
                 tuple[int, ...] | None,
+                bool,
             ]
         ] = []
         for rec in records:
@@ -285,6 +306,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     alt_tuple = tuple(sorted(set(mapped_alts)))
 
             style_prefix = normalize_style_prefix(rec.get("style"))
+            is_noisy = bool(rec.get("is_noisy", False))
             self._records.append(
                 (
                     str(rec.get("left", "")),
@@ -296,6 +318,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     tch_tuple,
                     style_prefix,
                     alt_tuple,
+                    is_noisy,
                 )
             )
 
@@ -316,6 +339,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             tch_tuple,
             style,
             alt_tuple,
+            is_noisy,
         ) = self._records[index]
         cand_sequences: list[list[int]] = []
         cand_prefix_lens: list[int] = []
@@ -372,6 +396,8 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             "sequences": cand_sequences,
             "prefix_lens": cand_prefix_lens,
             "label": label,
+            "has_context": bool(left or right),
+            "is_noisy": is_noisy,
         }
         if vit_tuple is not None:
             item["viterbi_scores"] = list(vit_tuple)
@@ -475,6 +501,15 @@ class Stage2ListwiseCollator:
                             alt_mask[s_idx, int(a_idx)] = True
             batch_dict["style_alt_mask"] = alt_mask
 
+        batch_dict["has_context"] = torch.tensor(
+            [bool(feat.get("has_context", False)) for feat in features],
+            dtype=torch.bool,
+        )
+        batch_dict["is_noisy"] = torch.tensor(
+            [bool(feat.get("is_noisy", False)) for feat in features],
+            dtype=torch.bool,
+        )
+
         return batch_dict
 
 
@@ -487,6 +522,105 @@ def _masked_row_zscore(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.
     std = torch.sqrt(var)
     z = torch.where((std > 1e-6) & valid_mask, diff / std.clamp(min=1e-6), 0.0)
     return z
+
+
+def _compute_viterbi_prior(
+    score_matrix: torch.Tensor,
+    valid_slots: torch.Tensor,
+    *,
+    viterbi_scores: torch.Tensor | None,
+    viterbi_mask: torch.Tensor | None,
+    fusion_cost_weight: float,
+    fusion_cost_scale: float,
+    fusion_rank_weight: float,
+    use_context_adaptive_fusion: bool = False,
+    has_context: torch.Tensor | None = None,
+    is_noisy: torch.Tensor | None = None,
+    fusion_cost_weight_with_context: float | None = None,
+    fusion_cost_weight_noisy: float | None = None,
+) -> torch.Tensor:
+    """Compute Viterbi prior term for Stage 2 fusion.
+
+    When ``use_context_adaptive_fusion=True`` (v6), mirrors Phase 3A's outlier-invariant
+    raw-nat log-linear Bayesian fusion:
+      - zero rank z-score bias
+      - anchor on best (maximum) valid ``viterbi_scores`` per row (equivalent to ``minCost``)
+      - per-row weight: ``noisy -> beta_noisy``, ``has_context -> beta_ctx``, ``else -> beta_clean``.
+    """
+    batch_size, k_max = score_matrix.shape
+    prior = torch.zeros_like(score_matrix)
+
+    if fusion_rank_weight != 0.0 and not use_context_adaptive_fusion:
+        ranks = torch.arange(k_max, device=score_matrix.device, dtype=torch.float32).unsqueeze(0)
+        inv_rank = 1.0 / (ranks + 1.0)
+        prior = prior + fusion_rank_weight * _masked_row_zscore(
+            inv_rank.expand(batch_size, k_max), valid_slots
+        )
+
+    if viterbi_scores is not None and (
+        fusion_cost_weight != 0.0 or use_context_adaptive_fusion
+    ):
+        scale = max(float(fusion_cost_scale), 1.0)
+        if use_context_adaptive_fusion:
+            masked_vit = torch.where(valid_slots, viterbi_scores, -1e9)
+            anchor_vit = masked_vit.max(dim=-1, keepdim=True).values
+            delta_cost = ((viterbi_scores - anchor_vit) / scale).clamp(-20.0, 20.0)
+            beta_clean = float(fusion_cost_weight)
+            beta_ctx = (
+                float(fusion_cost_weight_with_context)
+                if fusion_cost_weight_with_context is not None
+                else 0.25
+            )
+            beta_noisy = (
+                float(fusion_cost_weight_noisy)
+                if fusion_cost_weight_noisy is not None
+                else 1.00
+            )
+            row_beta = torch.full(
+                (batch_size,), beta_clean, dtype=torch.float32, device=score_matrix.device
+            )
+            if has_context is not None:
+                row_beta = torch.where(has_context, beta_ctx, row_beta)
+            if is_noisy is not None:
+                row_beta = torch.where(is_noisy, beta_noisy, row_beta)
+            if viterbi_mask is not None:
+                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
+            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
+            prior = prior + row_beta.unsqueeze(-1) * delta_cost
+        else:
+            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
+            if viterbi_mask is not None:
+                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
+            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
+            prior = prior + fusion_cost_weight * delta_cost
+    return prior
+
+
+def _compute_hard_negative_margin_loss(
+    fused_scores: torch.Tensor,
+    valid_slots: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    style_alt_mask: torch.Tensor | None,
+    hard_neg_margin: float,
+    pad_mask_value: float,
+) -> torch.Tensor | None:
+    """Pairwise hinge margin loss between gold and hardest semantically wrong candidate."""
+    if hard_neg_margin <= 0.0:
+        return None
+    batch_size, k_max = fused_scores.shape
+    neg_mask = valid_slots.clone()
+    neg_mask[torch.arange(batch_size, device=fused_scores.device), labels] = False
+    if style_alt_mask is not None:
+        neg_mask = neg_mask & (~style_alt_mask)
+    has_neg = neg_mask.any(dim=-1)
+    if not bool(has_neg.any()):
+        return None
+    neg_scores = torch.where(neg_mask, fused_scores, pad_mask_value)
+    hardest_neg = neg_scores.max(dim=-1).values
+    pos_scores = fused_scores.gather(1, labels.unsqueeze(1)).squeeze(1)
+    hinge = F.relu(hard_neg_margin - (pos_scores - hardest_neg))
+    return hinge[has_neg].mean()
 
 
 def compute_stage2_loss_from_active_logits(
@@ -506,6 +640,11 @@ def compute_stage2_loss_from_active_logits(
     fusion_cost_weight: float = 0.0,
     fusion_cost_scale: float = 1000.0,
     fusion_rank_weight: float = 0.0,
+    use_context_adaptive_fusion: bool = False,
+    has_context: torch.Tensor | None = None,
+    is_noisy: torch.Tensor | None = None,
+    fusion_cost_weight_with_context: float | None = None,
+    fusion_cost_weight_noisy: float | None = None,
     teacher_scores: torch.Tensor | None = None,
     teacher_mask: torch.Tensor | None = None,
     teacher_kd_lambda: float = 0.0,
@@ -515,6 +654,8 @@ def compute_stage2_loss_from_active_logits(
     style_alt_mask: torch.Tensor | None = None,
     style_margin: float = 0.0,
     style_margin_lambda: float = 1.0,
+    hard_neg_margin: float = 0.0,
+    hard_neg_margin_lambda: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Memory- and compute-efficient Stage 2 loss operating strictly on active candidate logits."""
     if tau <= 0.0:
@@ -546,21 +687,21 @@ def compute_stage2_loss_from_active_logits(
     valid_slots = score_matrix > (pad_mask_value * 0.5)
 
     fused_scores = score_matrix
-    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0:
-        prior = torch.zeros_like(score_matrix)
-        if fusion_rank_weight != 0.0:
-            ranks = torch.arange(k_max, device=active_logits.device, dtype=torch.float32).unsqueeze(0)
-            inv_rank = 1.0 / (ranks + 1.0)
-            prior = prior + fusion_rank_weight * _masked_row_zscore(
-                inv_rank.expand(batch_size, k_max), valid_slots
-            )
-        if fusion_cost_weight != 0.0 and viterbi_scores is not None:
-            scale = max(float(fusion_cost_scale), 1.0)
-            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
-            if viterbi_mask is not None:
-                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
-            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
-            prior = prior + fusion_cost_weight * delta_cost
+    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0 or use_context_adaptive_fusion:
+        prior = _compute_viterbi_prior(
+            score_matrix,
+            valid_slots,
+            viterbi_scores=viterbi_scores,
+            viterbi_mask=viterbi_mask,
+            fusion_cost_weight=fusion_cost_weight,
+            fusion_cost_scale=fusion_cost_scale,
+            fusion_rank_weight=fusion_rank_weight,
+            use_context_adaptive_fusion=use_context_adaptive_fusion,
+            has_context=has_context,
+            is_noisy=is_noisy,
+            fusion_cost_weight_with_context=fusion_cost_weight_with_context,
+            fusion_cost_weight_noisy=fusion_cost_weight_noisy,
+        )
         fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
 
     use_capped_style = (
@@ -580,6 +721,18 @@ def compute_stage2_loss_from_active_logits(
     lm_loss = pos_nll.mean()
 
     total_loss = listwise_loss + lm_lambda * lm_loss
+
+    if hard_neg_margin > 0.0 and hard_neg_margin_lambda > 0.0:
+        margin_loss = _compute_hard_negative_margin_loss(
+            fused_scores,
+            valid_slots,
+            labels,
+            style_alt_mask=style_alt_mask if use_capped_style else None,
+            hard_neg_margin=hard_neg_margin,
+            pad_mask_value=pad_mask_value,
+        )
+        if margin_loss is not None:
+            total_loss = total_loss + hard_neg_margin_lambda * margin_loss
 
     if use_capped_style:
         assert style_alt_mask is not None
@@ -891,6 +1044,10 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
             style_alt_mask = (
                 batch["style_alt_mask"].to(device) if "style_alt_mask" in batch else None
             )
+            has_context = (
+                batch["has_context"].to(device) if "has_context" in batch else None
+            )
+            is_noisy = batch["is_noisy"].to(device) if "is_noisy" in batch else None
 
             active_mask = cand_mask > 0.5
             ref_active_logits: torch.Tensor | None = None
@@ -929,6 +1086,13 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     fusion_rank_weight=(
                         config.fusion_rank_weight if config.use_viterbi_fusion else 0.0
                     ),
+                    use_context_adaptive_fusion=(
+                        config.use_context_adaptive_fusion and config.use_viterbi_fusion
+                    ),
+                    has_context=has_context,
+                    is_noisy=is_noisy,
+                    fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
+                    fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
                     teacher_scores=teacher_scores,
                     teacher_mask=teacher_mask,
                     teacher_kd_lambda=config.teacher_kd_lambda,
@@ -938,6 +1102,8 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     style_alt_mask=style_alt_mask,
                     style_margin=config.style_margin,
                     style_margin_lambda=config.style_margin_lambda,
+                    hard_neg_margin=config.hard_neg_margin,
+                    hard_neg_margin_lambda=config.hard_neg_margin_lambda,
                 )
 
             if not torch.isfinite(total_loss):

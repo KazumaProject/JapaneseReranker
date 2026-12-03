@@ -22,6 +22,7 @@ from python.train.modeling import autocast_context
 from python.utils.device import get_default_dtype, select_device
 
 DEFAULT_TEACHER_MODEL = "llm-jp/llm-jp-3-1.8b"
+RECOMMENDED_V6_TEACHER_MODEL = "Qwen/Qwen2.5-7B"
 
 
 def _resolve_anchor_id(tokenizer: PreTrainedTokenizerBase) -> int:
@@ -189,6 +190,46 @@ def _iter_jsonl_batches(
         yield batch
 
 
+def _load_teacher_model(
+    teacher_model_name: str,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    load_in_4bit: bool = False,
+    load_in_8bit: bool = False,
+    device_map: str | None = None,
+) -> tuple[PreTrainedModel, torch.device]:
+    """Load a causal LM teacher (1.8B–9B) in bf16/fp16 or bitsandbytes 4-bit/8-bit."""
+    if load_in_4bit and load_in_8bit:
+        raise ValueError("Cannot specify both load_in_4bit and load_in_8bit.")
+
+    kwargs: dict[str, Any] = {"torch_dtype": dtype}
+    if load_in_4bit or load_in_8bit:
+        from transformers import BitsAndBytesConfig
+
+        if load_in_4bit:
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype,
+            )
+        else:
+            kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+        kwargs["device_map"] = device_map or "auto"
+    elif device_map is not None:
+        kwargs["device_map"] = device_map
+
+    model = AutoModelForCausalLM.from_pretrained(teacher_model_name, **kwargs)
+    if "device_map" not in kwargs:
+        model = model.to(device)
+        effective_device = device
+    else:
+        effective_device = next(model.parameters()).device
+    model.eval()
+    return model, effective_device
+
+
 def precompute_teacher_jsonl(
     input_path: str | Path,
     output_path: str | Path,
@@ -199,6 +240,9 @@ def precompute_teacher_jsonl(
     device_spec: str | None = None,
     resume: bool = True,
     max_records: int | None = None,
+    load_in_4bit: bool = False,
+    load_in_8bit: bool = False,
+    device_map: str | None = None,
 ) -> int:
     """Annotate every record in ``input_path`` with ``teacher_scores`` and write JSONL."""
     in_path = Path(input_path)
@@ -211,17 +255,21 @@ def precompute_teacher_jsonl(
     device = select_device(device_spec)
     dtype = get_default_dtype(device)
 
+    quant_tag = "4bit-nf4" if load_in_4bit else ("8bit" if load_in_8bit else str(dtype))
     print(
-        f"[teacher] Loading {teacher_model_name} on {device} ({dtype}) | "
+        f"[teacher] Loading {teacher_model_name} on {device} ({quant_tag}) | "
         f"resume={already_done:,}/{target_total:,}",
         flush=True,
     )
     tokenizer = AutoTokenizer.from_pretrained(teacher_model_name)
-    model = AutoModelForCausalLM.from_pretrained(
+    model, effective_device = _load_teacher_model(
         teacher_model_name,
-        torch_dtype=dtype,
-    ).to(device)
-    model.eval()
+        device=device,
+        dtype=dtype,
+        load_in_4bit=load_in_4bit,
+        load_in_8bit=load_in_8bit,
+        device_map=device_map,
+    )
 
     written = already_done
     newly_done = 0
@@ -256,7 +304,7 @@ def precompute_teacher_jsonl(
                     model=model,
                     tokenizer=tokenizer,
                     records=chunk_records,
-                    device=device,
+                    device=effective_device,
                     dtype=dtype,
                     max_seq_len=max_seq_len,
                 )
@@ -267,6 +315,7 @@ def precompute_teacher_jsonl(
                 assert t_scores is not None
                 updated = dict(rec)
                 updated["teacher_scores"] = t_scores
+                updated["teacher_model"] = teacher_model_name
                 f_out.write(json.dumps(updated, ensure_ascii=False) + "\n")
                 written += 1
                 newly_done += 1
@@ -296,6 +345,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default=None)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--max-records", type=int, default=None)
+    parser.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        help="Load 7B-9B teacher with bitsandbytes 4-bit NF4 quantization (for 16-24GB GPUs).",
+    )
+    parser.add_argument(
+        "--load-in-8bit",
+        action="store_true",
+        help="Load 7B-9B teacher with bitsandbytes 8-bit quantization.",
+    )
+    parser.add_argument(
+        "--device-map",
+        default=None,
+        help="Optional HuggingFace device_map (e.g. 'auto' for large 7B-9B models).",
+    )
     return parser.parse_args(argv)
 
 
@@ -310,6 +374,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         device_spec=args.device,
         resume=not args.no_resume,
         max_records=args.max_records,
+        load_in_4bit=args.load_in_4bit,
+        load_in_8bit=args.load_in_8bit,
+        device_map=args.device_map,
     )
     print(f"Teacher annotation complete: {total:,} records -> {args.output}")
 

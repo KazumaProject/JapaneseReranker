@@ -532,6 +532,25 @@ def find_canonical_orthography_group(
     )
 
 
+_HIRAGANA_ONLY_RE = re.compile(r"^[\u3041-\u3096ー]+$")
+
+
+def _is_unruled_kanji_to_kana_bait(gold: str, cand: str) -> bool:
+    """Return True when ``gold`` contains kanji (e.g. content verb/noun like ``言った``, ``拭く``,
+    ``着る``, ``行く``) and ``cand`` is a pure-hiragana form that is NOT a valid Tier 1–5
+    orthography variant. Protects IME content verbs from being downgraded to hiragana under
+    ``[表記:標準]``.
+    """
+    if not gold or not cand or gold == cand:
+        return False
+    if not _KANJI_RE.search(gold):
+        return False
+    if not _HIRAGANA_ONLY_RE.match(cand):
+        return False
+    # Ignore very short 1-char kana or long multi-clause hiragana echoes (>10 chars).
+    return 2 <= len(cand) <= 10
+
+
 def find_style_bait_styles(
     left: str,
     right: str,
@@ -543,8 +562,9 @@ def find_style_bait_styles(
     Example: ``gold="回答してください"`` while ``candidates`` contains ``"解凍して下さい"``
     (wrong homophone + ``[表記:硬め]`` marker ``下さい``) without ``"回答して下さい"``, or
     ``gold="亡くなった年まで"`` while ``candidates`` contains ``"なくなった年まで"`` under
-    ``[表記:標準]``. Teaching the model to keep ``gold`` on these rows enforces
-    ``semantics > orthography style``.
+    ``[表記:標準]``, or a kanji content verb (``言った`` / ``拭く`` / ``着る``) competing
+    against a pure-hiragana candidate (``いった`` / ``ふく`` / ``きる``) under ``[表記:標準]``.
+    Teaching the model to keep ``gold`` on these rows enforces ``semantics > orthography style``.
     """
     if not (0 <= gold_index < len(candidates)):
         return []
@@ -577,6 +597,8 @@ def find_style_bait_styles(
                 if marker in cand and marker not in gold:
                     has_bait = True
                     break
+            if not has_bait and style == STYLE_STANDARD and _is_unruled_kanji_to_kana_bait(gold, cand):
+                has_bait = True
             if has_bait:
                 break
         if has_bait:
