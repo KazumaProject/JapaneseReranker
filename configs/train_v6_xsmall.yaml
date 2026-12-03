@@ -1,4 +1,5 @@
-# v6 XSmall: Generalization-Upgraded Bidirectional Prose Reranker (33.4M / 6L / 16k vocab)
+# Nazuna (なずな) XSmall (v6): Generalization-Upgraded Bidirectional Prose Reranker (33.4M / 6L / 16k vocab)
+# Official GGUF export name: nazuna-xsmall-q8_0.gguf / nazuna-xsmall-q4_k_m.gguf
 # Continues from v5_xsmall on unified v6 dataset:
 #   - 4-pillar generalization set (~42k rows, scored by 7B teacher: omission-homophone,
 #     Zipf-balanced counter-collocations, right-context-only, flick-typo rescue & clean guard)

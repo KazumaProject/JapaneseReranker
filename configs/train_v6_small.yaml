@@ -1,4 +1,5 @@
-# v6 Small: Generalization-Upgraded Bidirectional Prose Reranker (83.1M / 12L / 32k vocab)
+# Nazuna (なずな) Small (v6): Generalization-Upgraded Bidirectional Prose Reranker (83.1M / 12L / 32k vocab)
+# Official GGUF export name: nazuna-small-q8_0.gguf / nazuna-small-q4_k_m.gguf
 # Continues from v5_small on unified v6 dataset with 7B teacher distillation,
 # train-test matched Phase 3A context-adaptive raw-nat log-linear fusion, and
 # hard-negative semantic margin loss.
