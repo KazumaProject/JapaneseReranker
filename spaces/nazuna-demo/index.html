@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nazuna（なずな）ブラウザ完結 Web 性能テスト</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.min.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <span class="badge">🔒 非公開プレビュー</span>
+        <span class="badge">⚡ ブラウザ完結 ONNX (WASM SIMD)</span>
+      </div>
+      <h1>🌿 Nazuna（なずな）日本語文脈リランカー Web テスト</h1>
+      <p>入力テキストはサーバーに一切送信せず、お使いのブラウザ（PC・スマホ）上で <strong>Nazuna XSmall (33M)</strong> / <strong>Nazuna Small (85M)</strong> を直接推論して比較できます。</p>
+    </header>
+
+    <section class="status-bar">
+      <div class="model-pills">
+        <div id="pill-xsmall" class="pill loading">
+          <span class="dot"></span>
+          <span id="status-xsmall">Nazuna XSmall (33M): 読み込み準備中…</span>
+        </div>
+        <div id="pill-small" class="pill">
+          <span class="dot"></span>
+          <span id="status-small">Nazuna Small (85M): 未読み込み（81 MB）</span>
+        </div>
+      </div>
+      <div>
+        <button id="btn-load-small" class="btn btn-secondary" type="button">
+          🌳 Small (85M) も読み込んで比較
+        </button>
+      </div>
+      <div id="progress-wrap" class="progress-wrap">
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <div id="progress-text" class="progress-text">ダウンロード中…</div>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="tab-compare" type="button">1. 文脈変換比較</button>
+      <button class="tab-btn" data-tab="tab-pipe" type="button">2. 一行クイック入力（スマホ向け）</button>
+      <button class="tab-btn" data-tab="tab-style" type="button">3. 表記スタイル 4 モード比較</button>
+    </nav>
+
+    <!-- TAB 1: 文脈変換比較 -->
+    <section id="tab-compare" class="tab-panel active">
+      <div class="card">
+        <div style="margin-bottom: 12px;">
+          <label class="field-label" for="preset-select">サンプルケース（選ぶと下の欄に自動入力されます）</label>
+          <select id="preset-select"></select>
+        </div>
+
+        <div class="grid-3">
+          <div>
+            <label class="field-label" for="in-left">左文脈（カーソル前）</label>
+            <input id="in-left" type="text" placeholder="例：展望台からの" />
+          </div>
+          <div>
+            <label class="field-label" for="in-reading">読み（ひらがな）</label>
+            <input id="in-reading" type="text" placeholder="例：こうけい" />
+          </div>
+          <div>
+            <label class="field-label" for="in-right">右文脈（カーソル後・任意）</label>
+            <input id="in-right" type="text" placeholder="例：金額" />
+          </div>
+        </div>
+
+        <div style="margin-top: 12px;">
+          <label class="field-label">表記スタイル</label>
+          <div class="style-row" id="style-radios">
+            <label class="style-chip"><input type="radio" name="style" value="standard" checked />標準（バランス）</label>
+            <label class="style-chip"><input type="radio" name="style" value="formal" />漢字多め（硬め）</label>
+            <label class="style-chip"><input type="radio" name="style" value="kana" />かな多め（やわらかめ）</label>
+            <label class="style-chip"><input type="radio" name="style" value="none" />指定なし（文脈優先）</label>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="chk-omission" type="checkbox" checked />
+          濁音・半濁音省略候補も追加検索する（例：こうけい → 合計、しんく → 寝具）
+        </label>
+
+        <div style="margin-bottom: 14px;">
+          <label class="field-label" for="in-manual">手動候補リスト（空欄なら Google 日本語入力 API から自動取得／カンマ・改行区切りで任意の候補を指定可）</label>
+          <textarea id="in-manual" rows="2" placeholder="例：光景, 後継, 口径, 合計"></textarea>
+        </div>
+
+        <button id="btn-run-compare" class="btn btn-primary" type="button" disabled>
+          🌿 Nazuna で変換比較する
+        </button>
+      </div>
+
+      <div id="compare-alert"></div>
+      <div id="compare-summary" class="summary-grid"></div>
+      <div id="compare-tables" class="grid-2"></div>
+    </section>
+
+    <!-- TAB 2: 一行クイック入力 -->
+    <section id="tab-pipe" class="tab-panel">
+      <div class="card">
+        <label class="field-label" for="in-pipe">変換したい読みを <code>|</code> で囲んで入力（例：<code>病院で|ちゅうしゃ|を打つ</code>）</label>
+        <input id="in-pipe" type="text" value="病院で|ちゅうしゃ|を打つ" />
+
+        <div class="examples" id="pipe-examples"></div>
+
+        <div class="style-row" id="pipe-style-radios">
+          <label class="style-chip"><input type="radio" name="pipe-style" value="standard" checked />標準</label>
+          <label class="style-chip"><input type="radio" name="pipe-style" value="formal" />漢字多め</label>
+          <label class="style-chip"><input type="radio" name="pipe-style" value="kana" />かな多め</label>
+          <label class="style-chip"><input type="radio" name="pipe-style" value="none" />指定なし</label>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="chk-pipe-omission" type="checkbox" checked />
+          濁音省略候補も試す
+        </label>
+
+        <button id="btn-run-pipe" class="btn btn-primary" type="button" disabled>
+          ⚡ 変換する
+        </button>
+      </div>
+
+      <div id="pipe-alert"></div>
+      <div id="pipe-summary" class="summary-grid"></div>
+      <div id="pipe-tables" class="grid-2"></div>
+    </section>
+
+    <!-- TAB 3: 表記スタイル 4 モード一括比較 -->
+    <section id="tab-style" class="tab-panel">
+      <div class="card">
+        <div class="grid-3">
+          <div>
+            <label class="field-label" for="st-left">左文脈</label>
+            <input id="st-left" type="text" value="本日は" />
+          </div>
+          <div>
+            <label class="field-label" for="st-reading">読み</label>
+            <input id="st-reading" type="text" value="よろしく" />
+          </div>
+          <div>
+            <label class="field-label" for="st-right">右文脈</label>
+            <input id="st-right" type="text" value="お願いします" />
+          </div>
+        </div>
+
+        <div style="margin-top: 12px;">
+          <label class="field-label" for="st-manual">比較する表記候補（カンマ区切り・空なら自動取得）</label>
+          <input id="st-manual" type="text" value="よろしく, 宜しく" />
+        </div>
+
+        <div class="examples" id="style-examples"></div>
+
+        <div class="style-row">
+          <label class="style-chip"><input type="radio" name="st-model" value="xsmall" checked />🌿 Nazuna XSmall (33M)</label>
+          <label class="style-chip"><input type="radio" name="st-model" value="small" />🌳 Nazuna Small (85M)</label>
+        </div>
+
+        <button id="btn-run-style" class="btn btn-primary" type="button" disabled>
+          🎨 4 スタイルを一括比較する
+        </button>
+      </div>
+
+      <div id="style-alert"></div>
+      <div id="style-result"></div>
+    </section>
+
+    <p class="note">
+      ※ モデルファイルは初回のみダウンロードされ、ブラウザの Cache API に自動保存されます（2回目以降はオフラインキャッシュから即座に起動）。<br />
+      ※ 変換精度は Android 同梱版と同じ PROSE 対数尤度・SentencePiece Unigram トークナイズ（完全一致検証済み）で計算しています。
+    </p>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
