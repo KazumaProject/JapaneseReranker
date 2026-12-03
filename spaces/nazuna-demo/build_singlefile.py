@@ -50,9 +50,14 @@ function withSpaceAuth(relUrl) {
 }
 
 async function fetchSpaceAsset(relUrl) {
+  // CRITICAL: Must use credentials: "same-origin" (NEVER "include")!
+  // HF Static Space LFS/Xet files return 302 -> https://us.aws.cdn.hf.co/...
+  // with `Access-Control-Allow-Origin: *` (and no Allow-Credentials).
+  // `same-origin` sends HF auth cookies to *.static.hf.space and strips them on the
+  // cross-origin 302 redirect so CORS succeeds universally.
   const authedUrl = withSpaceAuth(relUrl);
-  let resp = await fetch(authedUrl, { credentials: "include" });
-  if (resp.status === 401 || resp.status === 403) {
+  let resp = await fetch(authedUrl, { credentials: "same-origin" });
+  if ((resp.status === 401 || resp.status === 403) && authedUrl !== relUrl) {
     resp = await fetch(relUrl, { credentials: "same-origin" });
   }
   if (resp.status === 401 || resp.status === 403) {
