@@ -85,8 +85,8 @@ function showAuthBanner() {
         "const resp = await fetchSpaceAsset(url);",
     )
     app_classic = app_classic.replace(
-        'const tokResp = await fetch("./models/tokenizer_unigram.json", { credentials: "same-origin" });\n      if (!tokResp.ok) throw new Error(`Tokenizer HTTP ${tokResp.status}`);',
-        'const tokResp = await fetchSpaceAsset("./models/tokenizer_unigram.json");',
+        'const tokResp = await fetch(spec.tokenizerUrl, { credentials: "same-origin" });\n      if (!tokResp.ok) throw new Error(`Tokenizer HTTP ${tokResp.status}`);',
+        "const tokResp = await fetchSpaceAsset(spec.tokenizerUrl);",
     )
 
     # Guard ort access in case CDN failed to load
@@ -103,8 +103,8 @@ if (typeof ort !== "undefined" && ort.env && ort.env.wasm) {
 
     # Check ort before creating session
     app_classic = app_classic.replace(
-        '    if (!tokenizer) {',
-        '    if (typeof ort === "undefined") { throw new Error("ONNX Runtime Web (CDN) の読み込みに失敗しました。通信環境をご確認ください。"); }\n    if (!tokenizer) {',
+        '    if (!tokenizers[key]) {',
+        '    if (typeof ort === "undefined") { throw new Error("ONNX Runtime Web (CDN) の読み込みに失敗しました。通信環境をご確認ください。"); }\n    if (!tokenizers[key]) {',
     )
 
     # Add visible error banner & retry button + direct open link in HTML
@@ -168,16 +168,16 @@ if (typeof ort !== "undefined" && ort.env && ort.env.wasm) {
   <div class="container">
     <header>
       <div>
-        <span class="badge">🔒 非公開プレビュー</span>
+        <span class="badge">🌿 Apache License 2.0</span>
         <span class="badge">⚡ ブラウザ完結 ONNX (WASM SIMD)</span>
       </div>
-      <h1>🌿 Nazuna（なずな）日本語文脈リランカー Web テスト</h1>
-      <p>入力テキストはサーバーに一切送信せず、お使いのブラウザ（PC・スマホ）上で <strong>Nazuna XSmall (33M)</strong> / <strong>Nazuna Small (85M)</strong> を直接推論して比較できます。</p>
+      <h1>🌿 Nazuna（なずな）日本語文脈リランカー Web デモ</h1>
+      <p>入力テキストはサーバーに一切送信せず、お使いのブラウザ（PC・スマホ）上で <strong>Nazuna XSmall (33M / 16k)</strong> と <strong>Nazuna Small (83M / 32k)</strong> を直接推論して比較できます。</p>
     </header>
 
     <div id="auth-banner" class="auth-banner">
-      <div><strong>⚠️ スマホ・Safari 等の iframe 内では非公開 Space の認証 Cookie がブロックされる場合があります。</strong><br />下のボタンから直接タブで開くと 1st-party 認証が通り、モデルを正常に読み込めます。</div>
-      <a href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">🔓 直接タブで開く（推奨）</a>
+      <div><strong>⚠️ iframe 内での読み込みがブロックされました。</strong><br />下のボタンから直接タブで開くと正常に読み込めます。</div>
+      <a href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">🔓 直接タブで開く</a>
     </div>
 
     <section class="status-bar">
@@ -188,14 +188,15 @@ if (typeof ort !== "undefined" && ort.env && ort.env.wasm) {
         </div>
         <div id="pill-small" class="pill">
           <span class="dot"></span>
-          <span id="status-small">Nazuna Small (85M): 未読み込み（81 MB）</span>
+          <span id="status-small">Nazuna Small (83M): 未読み込み（81 MB）</span>
         </div>
       </div>
       <div class="top-actions">
         <button id="btn-load-small" class="btn btn-secondary" type="button">
-          🌳 Small (85M) も読み込んで比較
+          🌳 Small (83M) も読み込んで比較
         </button>
-        <a class="link-pill" href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">↗ 全画面で開く</a>
+        <a class="link-pill" href="https://huggingface.co/KazumaNaka/nazuna" target="_blank" rel="noopener">📦 モデル配布 (GGUF / HF)</a>
+        <a class="link-pill" href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">↗ 全画面</a>
       </div>
       <div id="progress-wrap" class="progress-wrap">
         <div class="progress-track">
@@ -321,7 +322,7 @@ if (typeof ort !== "undefined" && ort.env && ort.env.wasm) {
 
         <div class="style-row">
           <label class="style-chip"><input type="radio" name="st-model" value="xsmall" checked />🌿 Nazuna XSmall (33M)</label>
-          <label class="style-chip"><input type="radio" name="st-model" value="small" />🌳 Nazuna Small (85M)</label>
+          <label class="style-chip"><input type="radio" name="st-model" value="small" />🌳 Nazuna Small (83M)</label>
         </div>
 
         <button id="btn-run-style" class="btn btn-primary" type="button" disabled>

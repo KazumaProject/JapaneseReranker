@@ -239,7 +239,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    export_tokenizer_json(args.models_root / "v6_xsmall", args.out_dir / "tokenizer_unigram.json")
+    export_tokenizer_json(args.models_root / "v6_xsmall", args.out_dir / "tokenizer_unigram_xsmall.json")
+    export_tokenizer_json(args.models_root / "v6_small", args.out_dir / "tokenizer_unigram_small.json")
     export_one(args.models_root / "v6_xsmall", args.out_dir / "nazuna-xsmall-q8.onnx")
     export_one(args.models_root / "v6_small", args.out_dir / "nazuna-small-q8.onnx")
 

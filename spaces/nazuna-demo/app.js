@@ -6,20 +6,24 @@ ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
 ort.env.wasm.proxy = false;
 
-const CACHE_NAME = "nazuna-onnx-v1";
+const CACHE_NAME = "nazuna-onnx-v2";
 const MODEL_SPECS = {
   xsmall: {
     key: "xsmall",
     label: "🌿 Nazuna XSmall (33M)",
     shortLabel: "Nazuna XSmall (33M)",
     url: "./models/nazuna-xsmall-q8.onnx",
+    tokenizerUrl: "./models/tokenizer_unigram_xsmall.json",
+    vocabLabel: "Unigram 16k",
     approxMb: 40.3,
   },
   small: {
     key: "small",
-    label: "🌳 Nazuna Small (85M)",
-    shortLabel: "Nazuna Small (85M)",
+    label: "🌳 Nazuna Small (83M)",
+    shortLabel: "Nazuna Small (83M)",
     url: "./models/nazuna-small-q8.onnx",
+    tokenizerUrl: "./models/tokenizer_unigram_small.json",
+    vocabLabel: "Unigram 32k",
     approxMb: 80.5,
   },
 };
@@ -152,7 +156,7 @@ const OFFLINE_FALLBACK = {
   こーひー: ["コーヒー", "珈琲", "こーひー"],
 };
 
-let tokenizer = null;
+const tokenizers = { xsmall: null, small: null };
 const sessions = { xsmall: null, small: null };
 const loadingFlags = { xsmall: false, small: false };
 
@@ -182,7 +186,7 @@ function setPill(key, state, text) {
 }
 
 function updateRunButtons() {
-  const ready = Boolean(tokenizer && sessions.xsmall);
+  const ready = Boolean(tokenizers.xsmall && sessions.xsmall);
   $("btn-run-compare").disabled = !ready;
   $("btn-run-pipe").disabled = !ready;
   $("btn-run-style").disabled = !ready;
@@ -266,11 +270,11 @@ async function loadModel(key) {
   if (key === "small") $("btn-load-small").disabled = true;
 
   try {
-    if (!tokenizer) {
-      setProgress(true, 5, "トークナイザー（Unigram 16k）を読み込み中…");
-      const tokResp = await fetch("./models/tokenizer_unigram.json", { credentials: "same-origin" });
+    if (!tokenizers[key]) {
+      setProgress(true, 5, `${spec.shortLabel} トークナイザー（${spec.vocabLabel}）を読み込み中…`);
+      const tokResp = await fetch(spec.tokenizerUrl, { credentials: "same-origin" });
       if (!tokResp.ok) throw new Error(`Tokenizer HTTP ${tokResp.status}`);
-      tokenizer = new NazunaTokenizer(await tokResp.json());
+      tokenizers[key] = new NazunaTokenizer(await tokResp.json());
     }
 
     const bytes = await fetchWithProgress(spec.url, spec.shortLabel);
@@ -283,7 +287,7 @@ async function loadModel(key) {
     const initMs = (performance.now() - t0).toFixed(0);
     setPill(key, "ready", `${spec.shortLabel}: 準備完了 (${initMs} ms)`);
     if (key === "small") {
-      $("btn-load-small").textContent = "✅ Small (85M) 読み込み済み";
+      $("btn-load-small").textContent = "✅ Small (83M) 読み込み済み";
       $("btn-load-small").disabled = true;
     }
     setProgress(false);
@@ -389,10 +393,11 @@ function parseManualCandidates(text) {
 
 async function scoreBatch(modelKey, left, right, candidates, styleTag) {
   const sess = sessions[modelKey];
-  if (!sess || candidates.length === 0) return { scores: [], elapsedMs: 0 };
+  const tok = tokenizers[modelKey];
+  if (!sess || !tok || candidates.length === 0) return { scores: [], elapsedMs: 0 };
 
   const t0 = performance.now();
-  const batch = tokenizer.buildBatchTensors(left, right, candidates, styleTag);
+  const batch = tok.buildBatchTensors(left, right, candidates, styleTag);
   const feeds = {
     input_ids: new ort.Tensor("int64", batch.inputIds, [batch.batchSize, batch.maxLen]),
     attention_mask: new ort.Tensor("int64", batch.attentionMask, [batch.batchSize, batch.maxLen]),

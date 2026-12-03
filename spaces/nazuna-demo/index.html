@@ -520,16 +520,16 @@ tr.rank-1 td {
   <div class="container">
     <header>
       <div>
-        <span class="badge">🔒 非公開プレビュー</span>
+        <span class="badge">🌿 Apache License 2.0</span>
         <span class="badge">⚡ ブラウザ完結 ONNX (WASM SIMD)</span>
       </div>
-      <h1>🌿 Nazuna（なずな）日本語文脈リランカー Web テスト</h1>
-      <p>入力テキストはサーバーに一切送信せず、お使いのブラウザ（PC・スマホ）上で <strong>Nazuna XSmall (33M)</strong> / <strong>Nazuna Small (85M)</strong> を直接推論して比較できます。</p>
+      <h1>🌿 Nazuna（なずな）日本語文脈リランカー Web デモ</h1>
+      <p>入力テキストはサーバーに一切送信せず、お使いのブラウザ（PC・スマホ）上で <strong>Nazuna XSmall (33M / 16k)</strong> と <strong>Nazuna Small (83M / 32k)</strong> を直接推論して比較できます。</p>
     </header>
 
     <div id="auth-banner" class="auth-banner">
-      <div><strong>⚠️ スマホ・Safari 等の iframe 内では非公開 Space の認証 Cookie がブロックされる場合があります。</strong><br />下のボタンから直接タブで開くと 1st-party 認証が通り、モデルを正常に読み込めます。</div>
-      <a href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">🔓 直接タブで開く（推奨）</a>
+      <div><strong>⚠️ iframe 内での読み込みがブロックされました。</strong><br />下のボタンから直接タブで開くと正常に読み込めます。</div>
+      <a href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">🔓 直接タブで開く</a>
     </div>
 
     <section class="status-bar">
@@ -540,14 +540,15 @@ tr.rank-1 td {
         </div>
         <div id="pill-small" class="pill">
           <span class="dot"></span>
-          <span id="status-small">Nazuna Small (85M): 未読み込み（81 MB）</span>
+          <span id="status-small">Nazuna Small (83M): 未読み込み（81 MB）</span>
         </div>
       </div>
       <div class="top-actions">
         <button id="btn-load-small" class="btn btn-secondary" type="button">
-          🌳 Small (85M) も読み込んで比較
+          🌳 Small (83M) も読み込んで比較
         </button>
-        <a class="link-pill" href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">↗ 全画面で開く</a>
+        <a class="link-pill" href="https://huggingface.co/KazumaNaka/nazuna" target="_blank" rel="noopener">📦 モデル配布 (GGUF / HF)</a>
+        <a class="link-pill" href="https://kazumanaka-nazuna-demo.static.hf.space/" target="_blank" rel="noopener">↗ 全画面</a>
       </div>
       <div id="progress-wrap" class="progress-wrap">
         <div class="progress-track">
@@ -673,7 +674,7 @@ tr.rank-1 td {
 
         <div class="style-row">
           <label class="style-chip"><input type="radio" name="st-model" value="xsmall" checked />🌿 Nazuna XSmall (33M)</label>
-          <label class="style-chip"><input type="radio" name="st-model" value="small" />🌳 Nazuna Small (85M)</label>
+          <label class="style-chip"><input type="radio" name="st-model" value="small" />🌳 Nazuna Small (83M)</label>
         </div>
 
         <button id="btn-run-style" class="btn btn-primary" type="button" disabled>
@@ -989,20 +990,24 @@ if (typeof ort !== "undefined" && ort.env && ort.env.wasm) {
   ort.env.wasm.proxy = false;
 }
 
-const CACHE_NAME = "nazuna-onnx-v1";
+const CACHE_NAME = "nazuna-onnx-v2";
 const MODEL_SPECS = {
   xsmall: {
     key: "xsmall",
     label: "🌿 Nazuna XSmall (33M)",
     shortLabel: "Nazuna XSmall (33M)",
     url: "./models/nazuna-xsmall-q8.onnx",
+    tokenizerUrl: "./models/tokenizer_unigram_xsmall.json",
+    vocabLabel: "Unigram 16k",
     approxMb: 40.3,
   },
   small: {
     key: "small",
-    label: "🌳 Nazuna Small (85M)",
-    shortLabel: "Nazuna Small (85M)",
+    label: "🌳 Nazuna Small (83M)",
+    shortLabel: "Nazuna Small (83M)",
     url: "./models/nazuna-small-q8.onnx",
+    tokenizerUrl: "./models/tokenizer_unigram_small.json",
+    vocabLabel: "Unigram 32k",
     approxMb: 80.5,
   },
 };
@@ -1135,7 +1140,7 @@ const OFFLINE_FALLBACK = {
   こーひー: ["コーヒー", "珈琲", "こーひー"],
 };
 
-let tokenizer = null;
+const tokenizers = { xsmall: null, small: null };
 const sessions = { xsmall: null, small: null };
 const loadingFlags = { xsmall: false, small: false };
 
@@ -1165,7 +1170,7 @@ function setPill(key, state, text) {
 }
 
 function updateRunButtons() {
-  const ready = Boolean(tokenizer && sessions.xsmall);
+  const ready = Boolean(tokenizers.xsmall && sessions.xsmall);
   $("btn-run-compare").disabled = !ready;
   $("btn-run-pipe").disabled = !ready;
   $("btn-run-style").disabled = !ready;
@@ -1247,10 +1252,10 @@ async function loadModel(key) {
 
   try {
     if (typeof ort === "undefined") { throw new Error("ONNX Runtime Web (CDN) の読み込みに失敗しました。通信環境をご確認ください。"); }
-    if (!tokenizer) {
-      setProgress(true, 5, "トークナイザー（Unigram 16k）を読み込み中…");
-      const tokResp = await fetchSpaceAsset("./models/tokenizer_unigram.json");
-      tokenizer = new NazunaTokenizer(await tokResp.json());
+    if (!tokenizers[key]) {
+      setProgress(true, 5, `${spec.shortLabel} トークナイザー（${spec.vocabLabel}）を読み込み中…`);
+      const tokResp = await fetchSpaceAsset(spec.tokenizerUrl);
+      tokenizers[key] = new NazunaTokenizer(await tokResp.json());
     }
 
     const bytes = await fetchWithProgress(spec.url, spec.shortLabel);
@@ -1263,7 +1268,7 @@ async function loadModel(key) {
     const initMs = (performance.now() - t0).toFixed(0);
     setPill(key, "ready", `${spec.shortLabel}: 準備完了 (${initMs} ms)`);
     if (key === "small") {
-      $("btn-load-small").textContent = "✅ Small (85M) 読み込み済み";
+      $("btn-load-small").textContent = "✅ Small (83M) 読み込み済み";
       $("btn-load-small").disabled = true;
     }
     setProgress(false);
@@ -1369,10 +1374,11 @@ function parseManualCandidates(text) {
 
 async function scoreBatch(modelKey, left, right, candidates, styleTag) {
   const sess = sessions[modelKey];
-  if (!sess || candidates.length === 0) return { scores: [], elapsedMs: 0 };
+  const tok = tokenizers[modelKey];
+  if (!sess || !tok || candidates.length === 0) return { scores: [], elapsedMs: 0 };
 
   const t0 = performance.now();
-  const batch = tokenizer.buildBatchTensors(left, right, candidates, styleTag);
+  const batch = tok.buildBatchTensors(left, right, candidates, styleTag);
   const feeds = {
     input_ids: new ort.Tensor("int64", batch.inputIds, [batch.batchSize, batch.maxLen]),
     attention_mask: new ort.Tensor("int64", batch.attentionMask, [batch.batchSize, batch.maxLen]),
