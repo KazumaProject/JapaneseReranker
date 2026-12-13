@@ -19,6 +19,8 @@ import torch
 from sentencepiece import sentencepiece_model_pb2 as spm_pb2
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from python.utils.device import from_pretrained_dtype_kwargs
+
 LOGGER = logging.getLogger(__name__)
 
 # Single-character Unicode ranges always preserved when present in the base vocabulary.
@@ -26,6 +28,24 @@ _PROTECTED_SINGLE_CHAR_RE = re.compile(
     r"^[\u0020-\u007E\u2581\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF01-\uFF60"
     r"\u2014\u2015\u2025\u2026\u203B\u25CB\u25CF\u2605\u2606\u30FB\u301C\uFF5E々ヶヵ]$"
 )
+
+# Nazuna v3 unified 3-mode control tokens (registered strictly as SentencePiece CONTROL so
+# llama.cpp ignores them when parse_special=false, preventing Markdown prompt injection).
+V3_CONTROL_TOKENS: tuple[str, ...] = (
+    "<PRE>",
+    "<SUF>",
+    "<MID>",
+    "<END>",
+    "<YOMI_L>",
+    "<YOMI_R>",
+    "<YOMI_IN>",
+    "<YOMI_OUT>",
+    "[表記:標準]",
+    "[表記:かな]",
+    "[表記:硬め]",
+)
+V3_CONTROL_UNIGRAM_SCORE: float = -1e9
+V3_CONTROL_SPM_SCORE: float = -1000.0
 
 
 def is_jis1_kanji(piece: str) -> bool:
@@ -168,6 +188,8 @@ def select_kept_token_ids(
     special_ids: set[int],
     token_counts: Counter[int],
     target_vocab_size: int,
+    *,
+    max_jis2_kanji: int = 0,
 ) -> list[int]:
     """Select ``target_vocab_size`` token IDs preserving specials, bytes, core Japanese chars, and top frequencies."""
     orig_size = len(vocab)
@@ -203,6 +225,19 @@ def select_kept_token_ids(
             f"Protected token count ({len(protected)}) exceeds target_vocab_size ({target_vocab_size})"
         )
 
+    # 2b. Optionally protect top corpus-frequency bare JIS Level 2 kanji.
+    if max_jis2_kanji > 0:
+        jis2_cands = [
+            idx
+            for idx, (piece, _score) in enumerate(vocab)
+            if idx not in protected_set and is_jis2_kanji(piece)
+        ]
+        jis2_cands.sort(key=lambda idx: (token_counts.get(idx, 0), float(vocab[idx][1])), reverse=True)
+        jis2_take = min(max_jis2_kanji, target_vocab_size - len(protected))
+        for idx in jis2_cands[:jis2_take]:
+            protected.append(idx)
+            protected_set.add(idx)
+
     # 3. Fill remaining slots by descending corpus frequency, breaking ties by higher Unigram score.
     remaining_budget = target_vocab_size - len(protected)
     candidates = [idx for idx in range(orig_size) if idx not in protected_set]
@@ -211,6 +246,19 @@ def select_kept_token_ids(
 
     # Sanity check: all original special IDs stay at their exact original indices if they were 0..S-1.
     return selected
+
+
+def blend_untied_to_tied_embeddings(
+    embed_weight: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Scale-normalized blend of untied ``embed_tokens`` and ``lm_head`` onto ``lm_head`` RMS scale."""
+    e = embed_weight.float()
+    h = lm_head_weight.float()
+    rms_e = e.pow(2).mean().sqrt().clamp_min(1e-8)
+    rms_h = h.pow(2).mean().sqrt().clamp_min(1e-8)
+    blended = 0.5 * (e / rms_e + h / rms_h) * rms_h
+    return blended.to(embed_weight.dtype)
 
 
 def prune_model_vocab(
@@ -222,13 +270,18 @@ def prune_model_vocab(
     max_lines_per_file: int = 1_000_000,
     keep_layers: list[int] | None = None,
     tie_embeddings: bool = False,
+    v3_control_tokens: bool = False,
+    max_jis2_kanji: int = 0,
+    kept_ids_file: Path | None = None,
+    local_files_only: bool = False,
+    seed: int = 606,
 ) -> dict[str, object]:
     """Prune an HF Unigram CausalLM vocabulary and save the pruned HF model + tokenizer.model."""
     output_dir.mkdir(parents=True, exist_ok=True)
     LOGGER.info("Loading tokenizer from %s...", model_id)
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=local_files_only)
 
-    # Locate tokenizer.json on disk via tokenizer.save_pretrained into a staging subdir or direct save.
+    # Locate tokenizer.json on disk via tokenizer.save_pretrained into output_dir.
     tokenizer.save_pretrained(output_dir)
     tj_path = output_dir / "tokenizer.json"
     with tj_path.open("r", encoding="utf-8") as fh:
@@ -243,33 +296,69 @@ def prune_model_vocab(
     unk_id = int(tj["model"].get("unk_id", 0))
     special_ids.add(unk_id)
 
-    token_counts, total_tokens = count_corpus_tokens(
-        tokenizer,
-        corpus_paths,
-        max_lines_per_file=max_lines_per_file,
-    )
+    control_to_append: tuple[str, ...] = V3_CONTROL_TOKENS if v3_control_tokens else ()
+    existing_orig_pieces = {str(p) for p, _ in orig_vocab}
+    for ctok in control_to_append:
+        if ctok in existing_orig_pieces:
+            raise ValueError(f"Control token {ctok!r} already exists in source vocabulary.")
+    base_budget = target_vocab_size - len(control_to_append)
+    if base_budget < 264:
+        raise ValueError(f"base_budget ({base_budget}) is too small after reserving control tokens.")
 
-    kept_ids = select_kept_token_ids(
-        orig_vocab,
-        special_ids=special_ids,
-        token_counts=token_counts,
-        target_vocab_size=target_vocab_size,
-    )
+    if kept_ids_file is not None:
+        raw_kept = json.loads(Path(kept_ids_file).read_text(encoding="utf-8"))
+        kept_ids = [int(x) for x in raw_kept if int(x) >= 0]
+        if len(kept_ids) != base_budget:
+            raise ValueError(
+                f"kept_ids_file {kept_ids_file} has {len(kept_ids)} base IDs, "
+                f"expected base_budget={base_budget} (target_vocab_size={target_vocab_size}, "
+                f"control={len(control_to_append)})."
+            )
+        token_counts: Counter[int] = Counter()
+        total_tokens = 0
+        coverage = 1.0
+    else:
+        token_counts, total_tokens = count_corpus_tokens(
+            tokenizer,
+            corpus_paths,
+            max_lines_per_file=max_lines_per_file,
+        )
+        kept_ids = select_kept_token_ids(
+            orig_vocab,
+            special_ids=special_ids,
+            token_counts=token_counts,
+            target_vocab_size=base_budget,
+            max_jis2_kanji=max_jis2_kanji,
+        )
+        kept_tokens_mass = sum(token_counts.get(i, 0) for i in kept_ids)
+        coverage = kept_tokens_mass / max(total_tokens, 1)
+    # Verify all constituent chars of V3_CONTROL_TOKENS are present in kept base vocab so
+    # Unigram Viterbi never prefers a -1e9 control token over an <unk> constituent char.
+    if control_to_append:
+        kept_piece_set = {str(orig_vocab[i][0]) for i in kept_ids}
+        missing_ctrl_chars = sorted(
+            {ch for ctok in control_to_append for ch in ctok if ch not in kept_piece_set}
+        )
+        if missing_ctrl_chars:
+            raise ValueError(
+                f"Base kept vocabulary is missing constituent characters of V3_CONTROL_TOKENS: "
+                f"{missing_ctrl_chars}. Without them, raw Unigram Viterbi could emit a CONTROL token."
+            )
     old_to_new = {old_id: new_id for new_id, old_id in enumerate(kept_ids)}
-
-    kept_tokens_mass = sum(token_counts.get(i, 0) for i in kept_ids)
-    coverage = kept_tokens_mass / max(total_tokens, 1)
     LOGGER.info(
-        "Selected %d / %d tokens (corpus token coverage = %.4f%%)",
+        "Selected %d / %d base tokens + %d control tokens = %d (corpus token coverage = %.4f%%)",
         len(kept_ids),
         len(orig_vocab),
+        len(control_to_append),
+        len(kept_ids) + len(control_to_append),
         coverage * 100.0,
     )
 
     # 1. Update tokenizer.json with pruned vocab and remapped IDs.
-    pruned_vocab = [(str(orig_vocab[i][0]), float(orig_vocab[i][1])) for i in kept_ids]
-    tj["model"]["vocab"] = [[p, s] for p, s in pruned_vocab]
-    tj["model"]["unk_id"] = old_to_new[unk_id]
+    pruned_vocab_hf: list[tuple[str, float]] = [
+        (str(orig_vocab[i][0]), float(orig_vocab[i][1])) for i in kept_ids
+    ]
+    pruned_vocab_spm: list[tuple[str, float]] = list(pruned_vocab_hf)
 
     new_added_tokens = []
     for tok in added_tokens:
@@ -278,6 +367,30 @@ def prune_model_vocab(
             tok_copy = dict(tok)
             tok_copy["id"] = old_to_new[old_id]
             new_added_tokens.append(tok_copy)
+
+    control_new_ids: dict[str, int] = {}
+    for ctok in control_to_append:
+        cid = len(pruned_vocab_hf)
+        control_new_ids[ctok] = cid
+        # Store -1e9 in HF Unigram model.vocab so raw Unigram.tokenize("<PRE>") splits into
+        # characters identically to llama.cpp parse_special=false (prompt-injection immunity).
+        pruned_vocab_hf.append((ctok, V3_CONTROL_UNIGRAM_SCORE))
+        pruned_vocab_spm.append((ctok, V3_CONTROL_SPM_SCORE))
+        new_added_tokens.append(
+            {
+                "id": cid,
+                "content": ctok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+        )
+
+    final_vocab_size = len(pruned_vocab_hf)
+    tj["model"]["vocab"] = [[p, s] for p, s in pruned_vocab_hf]
+    tj["model"]["unk_id"] = old_to_new[unk_id]
     tj["added_tokens"] = new_added_tokens
 
     # Remap post_processor special_tokens IDs if present.
@@ -296,22 +409,33 @@ def prune_model_vocab(
         with tc_path.open("r", encoding="utf-8") as fh:
             tc = json.load(fh)
         if isinstance(tc.get("added_tokens_decoder"), dict):
-            tc["added_tokens_decoder"] = {
+            remapped_dec = {
                 str(old_to_new[int(k)]): v
                 for k, v in tc["added_tokens_decoder"].items()
                 if int(k) in old_to_new
             }
-        with tc_path.open("w", encoding="utf-8") as fh:
-            json.dump(tc, fh, ensure_ascii=False, indent=2)
+            for ctok, cid in control_new_ids.items():
+                remapped_dec[str(cid)] = {
+                    "content": ctok,
+                    "lstrip": False,
+                    "normalized": False,
+                    "rstrip": False,
+                    "single_word": False,
+                    "special": True,
+                }
+            tc["added_tokens_decoder"] = remapped_dec
+        tc.pop("is_local", None)
+        tc.pop("local_files_only", None)
+        tc_path.write_text(json.dumps(tc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # 2. Synthesize SentencePiece tokenizer.model for direct llama.cpp GGUF export.
     bos_id = old_to_new[int(tokenizer.bos_token_id)]
     eos_id = old_to_new[int(tokenizer.eos_token_id)]
     pad_id = old_to_new[int(tokenizer.pad_token_id)] if tokenizer.pad_token_id is not None else -1
-    new_special_ids = {old_to_new[i] for i in special_ids}
+    new_special_ids = {old_to_new[i] for i in special_ids} | set(control_new_ids.values())
 
     mp = build_sentencepiece_model_proto(
-        pruned_vocab,
+        pruned_vocab_spm,
         unk_id=old_to_new[unk_id],
         bos_id=bos_id,
         eos_id=eos_id,
@@ -324,25 +448,57 @@ def prune_model_vocab(
 
     # 3. Slice model embeddings, lm_head weights, and optional structured layer pruning.
     LOGGER.info("Loading model %s to slice embed_tokens & lm_head...", model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        local_files_only=local_files_only,
+        **from_pretrained_dtype_kwargs(torch.bfloat16),
+    )
     keep_idx = torch.tensor(kept_ids, dtype=torch.long)
+    n_base = len(kept_ids)
+    n_ctrl = len(control_to_append)
 
     with torch.no_grad():
         old_emb = model.get_input_embeddings().weight.data
-        new_emb = torch.nn.Embedding(len(kept_ids), old_emb.shape[1], dtype=old_emb.dtype)
-        new_emb.weight.data.copy_(old_emb[keep_idx])
+        old_head = model.get_output_embeddings().weight.data
+        was_tied = bool(model.config.tie_word_embeddings) or (old_emb.data_ptr() == old_head.data_ptr())
+        hidden_size = old_emb.shape[1]
+
+        base_emb_slice = old_emb[keep_idx].clone()
+        base_head_slice = old_head[keep_idx].clone()
+        if tie_embeddings and not was_tied:
+            blended_base = blend_untied_to_tied_embeddings(base_emb_slice, base_head_slice)
+            base_emb_slice = blended_base
+            base_head_slice = blended_base
+
+        gen = torch.Generator().manual_seed(seed)
+        new_emb = torch.nn.Embedding(final_vocab_size, hidden_size, dtype=old_emb.dtype)
+        new_emb.weight.data[:n_base].copy_(base_emb_slice)
+        if n_ctrl > 0:
+            mean_e = base_emb_slice.float().mean(dim=0, keepdim=True)
+            std_e = base_emb_slice.float().std(dim=0, keepdim=True).clamp_min(1e-3)
+            ctrl_e = mean_e + 0.1 * std_e * torch.randn((n_ctrl, hidden_size), generator=gen)
+            new_emb.weight.data[n_base:].copy_(ctrl_e.to(old_emb.dtype))
         model.set_input_embeddings(new_emb)
 
-        old_head = model.get_output_embeddings().weight.data
         new_head = torch.nn.Linear(
-            old_head.shape[1],
-            len(kept_ids),
+            hidden_size,
+            final_vocab_size,
             bias=model.get_output_embeddings().bias is not None,
             dtype=old_head.dtype,
         )
-        new_head.weight.data.copy_(old_head[keep_idx])
+        new_head.weight.data[:n_base].copy_(base_head_slice)
+        if n_ctrl > 0:
+            if tie_embeddings:
+                new_head.weight.data[n_base:].copy_(new_emb.weight.data[n_base:])
+            else:
+                mean_h = base_head_slice.float().mean(dim=0, keepdim=True)
+                std_h = base_head_slice.float().std(dim=0, keepdim=True).clamp_min(1e-3)
+                ctrl_h = mean_h + 0.1 * std_h * torch.randn((n_ctrl, hidden_size), generator=gen)
+                new_head.weight.data[n_base:].copy_(ctrl_h.to(old_head.dtype))
         if new_head.bias is not None and model.get_output_embeddings().bias is not None:
-            new_head.bias.data.copy_(model.get_output_embeddings().bias.data[keep_idx])
+            new_head.bias.data[:n_base].copy_(model.get_output_embeddings().bias.data[keep_idx])
+            if n_ctrl > 0:
+                new_head.bias.data[n_base:].zero_()
         model.set_output_embeddings(new_head)
 
         if keep_layers is not None:
@@ -359,13 +515,13 @@ def prune_model_vocab(
             LOGGER.info("Pruned Transformer layers: %d -> %d (%s)", orig_n, len(keep_layers), keep_layers)
 
         if tie_embeddings:
-            # Blend normalized scales cleanly by keeping lm_head as the shared weight
-            # (or tying directly via tie_weights after initializing embed from lm_head/embed).
             model.config.tie_word_embeddings = True
             model.tie_weights()
-            LOGGER.info("Enabled tie_word_embeddings=True.")
+            if model.get_input_embeddings().weight is not model.get_output_embeddings().weight:
+                raise RuntimeError("Failed to tie embed_tokens and lm_head weights.")
+            LOGGER.info("Enabled tie_word_embeddings=True (scale-normalized blend=%s).", not was_tied)
 
-    model.config.vocab_size = len(kept_ids)
+    model.config.vocab_size = final_vocab_size
     model.config.bos_token_id = bos_id
     model.config.eos_token_id = eos_id
     if pad_id >= 0:
@@ -375,23 +531,30 @@ def prune_model_vocab(
     LOGGER.info(
         "Saving pruned model to %s (vocab=%d, layers=%d, tied=%s, total_params=%.2fM)...",
         output_dir,
-        len(kept_ids),
+        final_vocab_size,
         model.config.num_hidden_layers,
         model.config.tie_word_embeddings,
         total_params / 1e6,
     )
     model.save_pretrained(output_dir)
 
+    # Persist exact student_id -> teacher_id mapping (-1 for newly added CONTROL tokens).
+    full_kept_ids = list(kept_ids) + [-1] * n_ctrl
+    (output_dir / "kept_ids.json").write_text(json.dumps(full_kept_ids), encoding="utf-8")
+
     stats = {
         "source_model": model_id,
         "orig_vocab_size": len(orig_vocab),
-        "pruned_vocab_size": len(kept_ids),
+        "pruned_vocab_size": final_vocab_size,
+        "base_kept_count": n_base,
+        "v3_control_tokens": control_new_ids,
         "num_hidden_layers": int(model.config.num_hidden_layers),
         "keep_layers": keep_layers,
         "tie_word_embeddings": bool(model.config.tie_word_embeddings),
         "total_params": total_params,
         "corpus_tokens_counted": total_tokens,
         "corpus_token_coverage": coverage,
+        "kept_ids_path": "kept_ids.json",
     }
     (output_dir / "prune_stats.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -423,6 +586,19 @@ def main() -> None:
         help="Tie embed_tokens and lm_head weights to shrink compact models.",
     )
     parser.add_argument(
+        "--v3-control-tokens",
+        action="store_true",
+        help="Reserve and append the 11 Nazuna v3 CONTROL tokens to reach exact target_vocab_size.",
+    )
+    parser.add_argument("--max-jis2-kanji", type=int, default=0)
+    parser.add_argument(
+        "--kept-ids-file",
+        type=Path,
+        default=None,
+        help="Optional kept_ids.json from another llm-jp-3 model to enforce bit-identical unified vocab.",
+    )
+    parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("artifacts/models/llm_jp_150m_ja32k"),
@@ -441,6 +617,10 @@ def main() -> None:
         max_lines_per_file=args.max_lines_per_file,
         keep_layers=keep_layers,
         tie_embeddings=args.tie_embeddings,
+        v3_control_tokens=args.v3_control_tokens,
+        max_jis2_kanji=args.max_jis2_kanji,
+        kept_ids_file=args.kept_ids_file,
+        local_files_only=args.local_files_only,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
 

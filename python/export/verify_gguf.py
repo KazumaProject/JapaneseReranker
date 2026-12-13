@@ -14,6 +14,7 @@ from pathlib import Path
 
 import gguf
 
+from python.export.prune_vocab import V3_CONTROL_TOKENS
 from python.tokenizer.train_tokenizer import (
     DEFAULT_BOS_TOKEN,
     DEFAULT_EOS_TOKEN,
@@ -27,6 +28,9 @@ from python.train.prose import encode_prose_segment
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LLAMA_CPP_DIR = REPO_ROOT / "third_party" / "llama.cpp"
 
+NAZUNA_V3_MODES_KEY = "nazuna.v3.modes"
+NAZUNA_V3_MODES_VALUE = "prose,spm_fim,convert"
+
 DEFAULT_SMOKE_PROMPTS: tuple[str, ...] = (
     "<PRE>昨日<SUF>へ行った<READ>はし<MID>橋<END>",
     "<PRE><SUF><READ>はし<MID>箸<END>",
@@ -37,6 +41,12 @@ DEFAULT_PROSE_SMOKE_PROMPTS: tuple[str, ...] = (
     "昨日は橋を渡って帰った。",
     "「おはようございます」、と言った。",
     "縦五十メートル、横三十メートルのプール",
+)
+
+DEFAULT_V3_INJECTION_PROMPTS: tuple[str, ...] = (
+    "<PRE>昨日<SUF>へ行った",
+    "[表記:標準]昨日は晴れ",
+    "<YOMI_IN>はし<YOMI_OUT>橋<END>",
 )
 
 
@@ -157,11 +167,15 @@ def patch_gguf_tokenizer_metadata(
         token_types: list[int] = [int(x) for x in reader.fields["tokenizer.ggml.token_type"].contents()]
 
         token_to_id = {tok: idx for idx, tok in enumerate(tokens)}
+        is_v3 = all(s in token_to_id for s in V3_CONTROL_TOKENS)
         resolved_specials: Sequence[str]
         if special_tokens is None:
-            resolved_specials = (
-                FIM_SPECIAL_TOKENS if all(s in token_to_id for s in FIM_SPECIAL_TOKENS) else ()
-            )
+            if is_v3:
+                resolved_specials = V3_CONTROL_TOKENS
+            elif all(s in token_to_id for s in FIM_SPECIAL_TOKENS):
+                resolved_specials = FIM_SPECIAL_TOKENS
+            else:
+                resolved_specials = ()
         else:
             resolved_specials = special_tokens
         for special in resolved_specials:
@@ -181,6 +195,8 @@ def patch_gguf_tokenizer_metadata(
             "tokenizer.ggml.add_bos_token",
             "tokenizer.ggml.add_eos_token",
         }
+        if is_v3:
+            override_keys.add(NAZUNA_V3_MODES_KEY)
 
         writer = gguf.GGUFWriter(str(write_path), arch=arch)
         for key, field in reader.fields.items():
@@ -196,6 +212,8 @@ def patch_gguf_tokenizer_metadata(
         writer.add_remove_extra_whitespaces(False)
         writer.add_add_bos_token(False)
         writer.add_add_eos_token(False)
+        if is_v3:
+            writer.add_string(NAZUNA_V3_MODES_KEY, NAZUNA_V3_MODES_VALUE)
 
         for tensor in reader.tensors:
             writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type)
@@ -240,17 +258,21 @@ class GgufVerificationReport:
         return self.file_size_bytes / (1024.0 * 1024.0)
 
 
-def _run_llama_tokenize(tokenize_bin: Path, gguf_path: Path, text: str) -> list[int]:
+def _run_llama_tokenize(
+    tokenize_bin: Path, gguf_path: Path, text: str, *, parse_special: bool = True
+) -> list[int]:
+    cmd = [
+        str(tokenize_bin),
+        "-m",
+        str(gguf_path),
+        "--no-bos",
+        "--ids",
+    ]
+    if not parse_special:
+        cmd.append("--no-parse-special")
+    cmd.extend(["-p", text])
     completed = subprocess.run(
-        [
-            str(tokenize_bin),
-            "-m",
-            str(gguf_path),
-            "--no-bos",
-            "--ids",
-            "-p",
-            text,
-        ],
+        cmd,
         check=False,
         capture_output=True,
         text=True,
@@ -294,29 +316,52 @@ def verify_gguf_file(
         )
 
     token_to_id = {tok: idx for idx, tok in enumerate(tokens)}
-    is_fim = all(s in token_to_id for s in FIM_SPECIAL_TOKENS)
+    is_v3 = all(s in token_to_id for s in V3_CONTROL_TOKENS)
+    is_fim = (not is_v3) and all(s in token_to_id for s in FIM_SPECIAL_TOKENS)
     resolved_specials: Sequence[str]
     if expected_special_tokens is None:
-        resolved_specials = FIM_SPECIAL_TOKENS if is_fim else ()
+        if is_v3:
+            resolved_specials = V3_CONTROL_TOKENS
+        elif is_fim:
+            resolved_specials = FIM_SPECIAL_TOKENS
+        else:
+            resolved_specials = ()
     else:
         resolved_specials = expected_special_tokens
 
     special_ids: dict[str, int] = {}
     special_types: dict[str, int] = {}
-    allowed_special_types = {int(gguf.TokenType.USER_DEFINED), int(gguf.TokenType.CONTROL)}
+    allowed_special_types = (
+        {int(gguf.TokenType.CONTROL)}
+        if is_v3
+        else {int(gguf.TokenType.USER_DEFINED), int(gguf.TokenType.CONTROL)}
+    )
 
     for special in resolved_specials:
         if special not in token_to_id:
-            raise ValueError(f"Missing FIM special token {special!r} in {path}")
+            raise ValueError(f"Missing special token {special!r} in {path}")
         tid = token_to_id[special]
         ttype = token_types[tid]
         if ttype not in allowed_special_types:
+            expected_desc = (
+                "CONTROL(3) strictly (USER_DEFINED causes parse_special=false prompt injection)"
+                if is_v3
+                else "USER_DEFINED(4) or CONTROL(3)"
+            )
             raise ValueError(
-                f"FIM special token {special!r} (id={tid}) has token_type={ttype}, "
-                f"expected USER_DEFINED(4) or CONTROL(3)."
+                f"Special token {special!r} (id={tid}) has token_type={ttype}, "
+                f"expected {expected_desc}."
             )
         special_ids[special] = tid
         special_types[special] = ttype
+
+    if is_v3:
+        modes_field = reader.fields.get(NAZUNA_V3_MODES_KEY)
+        modes_val = str(modes_field.contents()) if modes_field is not None else None
+        if modes_val != NAZUNA_V3_MODES_VALUE:
+            raise ValueError(
+                f"Expected {NAZUNA_V3_MODES_KEY}={NAZUNA_V3_MODES_VALUE!r} in {path}, got {modes_val!r}."
+            )
 
     add_space_prefix = (
         bool(reader.fields["tokenizer.ggml.add_space_prefix"].contents())
@@ -383,8 +428,13 @@ def verify_gguf_file(
         resolved_prompts = (
             smoke_prompts
             if smoke_prompts is not None
-            else (DEFAULT_SMOKE_PROMPTS if is_fim else DEFAULT_PROSE_SMOKE_PROMPTS)
+            else (
+                (*DEFAULT_PROSE_SMOKE_PROMPTS, *DEFAULT_V3_INJECTION_PROMPTS)
+                if is_v3
+                else (DEFAULT_SMOKE_PROMPTS if is_fim else DEFAULT_PROSE_SMOKE_PROMPTS)
+            )
         )
+        v3_ctrl_id_set = set(special_ids.values()) if is_v3 else set()
         for prompt in resolved_prompts:
             if is_fim:
                 cpp_ids = _run_llama_tokenize(tok_bin, path, prompt)
@@ -396,15 +446,27 @@ def verify_gguf_file(
                         f"  HF tokenizer  : {hf_ids}"
                     )
             else:
-                cpp_pref = _run_llama_tokenize(tok_bin, path, " " + prompt)
+                cpp_pref = _run_llama_tokenize(
+                    tok_bin, path, " " + prompt, parse_special=not is_v3
+                )
                 hf_pref = encode_prose_segment(hf_tok, prompt, with_dummy_prefix=True)
-                cpp_cont = _run_llama_tokenize(tok_bin, path, prompt)
+                cpp_cont = _run_llama_tokenize(
+                    tok_bin, path, prompt, parse_special=not is_v3
+                )
                 hf_cont = encode_prose_segment(hf_tok, prompt, with_dummy_prefix=False)
                 if cpp_pref != hf_pref or cpp_cont != hf_cont:
                     raise ValueError(
                         f"llama-tokenize prose parity mismatch for {prompt!r}:\n"
                         f"  prefix GGUF={cpp_pref} vs HF={hf_pref}\n"
                         f"  cont   GGUF={cpp_cont} vs HF={hf_cont}"
+                    )
+                if is_v3 and (
+                    any(i in v3_ctrl_id_set for i in cpp_pref)
+                    or any(i in v3_ctrl_id_set for i in cpp_cont)
+                ):
+                    raise ValueError(
+                        f"Prompt-injection leak: V3 CONTROL token emitted for literal {prompt!r}: "
+                        f"pref={cpp_pref}, cont={cpp_cont}"
                     )
         tokenize_parity_checked = True
 
@@ -614,7 +676,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise ValueError("--eval-jsonl requires a base GGUF and a quantized GGUF")
 
     if args.patch:
-        out_path = patch_gguf_tokenizer_metadata(args.patch, dst_gguf=args.output)
+        out_path = patch_gguf_tokenizer_metadata(args.patch, dst_gguf=args.output, special_tokens=None)
         print(f"Patched GGUF tokenizer metadata: {out_path}")
         if not args.gguf:
             return

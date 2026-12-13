@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import torch
@@ -76,6 +77,22 @@ def get_default_dtype(device: torch.device | str) -> torch.dtype:
             return torch.bfloat16
         return torch.float16
     return torch.float32
+
+
+def from_pretrained_dtype_kwargs(dtype: torch.dtype) -> dict[str, Any]:
+    """Return version-safe dtype kwarg for ``transformers.from_pretrained`` (4.45–5.x).
+
+    ``transformers >= 4.56`` uses ``dtype=...`` and deprecates ``torch_dtype=...``,
+    whereas ``transformers < 4.56`` rejects ``dtype=...`` with ``TypeError``.
+    """
+    import transformers
+
+    parts = []
+    for seg in str(getattr(transformers, "__version__", "0.0")).split(".")[:2]:
+        m = re.match(r"\d+", seg)
+        parts.append(int(m.group(0)) if m else 0)
+    ver = tuple(parts) if len(parts) == 2 else (0, 0)
+    return {"dtype": dtype} if ver >= (4, 56) else {"torch_dtype": dtype}
 
 
 def get_device_info(device: torch.device | str | None = None) -> dict[str, Any]:

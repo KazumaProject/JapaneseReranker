@@ -6,7 +6,9 @@
 #   ./python/export/export_nazuna.sh artifacts/hf_models/v6_small artifacts/gguf small
 #
 # Optional: IMATRIX_CORPUS=<txt> to generate an importance matrix or
-# IMATRIX_FILE=<file> to reuse one. USE_MIXED_HEAD_Q8=0 restores legacy Q4.
+# IMATRIX_FILE=<file> to reuse one.
+# USE_V3_MIXED_Q6=1 selects Nazuna v3 QAT-matched Q4_K_M + Q6_K overrides
+# (ffn_down, attn_v, output, token_embd). USE_MIXED_HEAD_Q8=0 restores legacy Q4.
 # Produces:
 #   <output_dir>/nazuna-<tier>-q8_0.gguf
 #   <output_dir>/nazuna-<tier>-q4_k_m.gguf
@@ -42,6 +44,7 @@ Q4_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-q4_k_m.gguf"
 IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/bin/llama-imatrix"
 [[ -x "${IMATRIX_BIN}" ]] || IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/llama-imatrix"
 USE_MIXED_HEAD_Q8="${USE_MIXED_HEAD_Q8:-1}"
+USE_V3_MIXED_Q6="${USE_V3_MIXED_Q6:-0}"
 if [[ -n "${IMATRIX_CORPUS:-}" && -n "${IMATRIX_FILE:-}" ]]; then
   echo "Specify either IMATRIX_CORPUS or IMATRIX_FILE" >&2
   exit 1
@@ -65,7 +68,14 @@ if [[ -n "${IMATRIX_FILE:-}" ]]; then
   [[ -s "${IMATRIX_FILE}" ]] || { echo "Missing imatrix: ${IMATRIX_FILE}" >&2; exit 1; }
   q4_cmd+=(--imatrix "${IMATRIX_FILE}")
 fi
-if [[ "${USE_MIXED_HEAD_Q8}" == 1 ]]; then
+if [[ "${USE_V3_MIXED_Q6}" == 1 ]]; then
+  q4_cmd+=(
+    --tensor-type '\.ffn_down\.weight=q6_k'
+    --tensor-type '\.attn_v\.weight=q6_k'
+    --output-tensor-type Q6_K
+    --token-embedding-type Q6_K
+  )
+elif [[ "${USE_MIXED_HEAD_Q8}" == 1 ]]; then
   q4_cmd+=(--output-tensor-type Q8_0 --token-embedding-type Q8_0)
 fi
 "${q4_cmd[@]}" "${BASE_GGUF}" "${Q4_GGUF}" Q4_K_M
