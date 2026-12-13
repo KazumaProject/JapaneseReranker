@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from typing import Self
+    from python.rerank.fusion import FusionConfig
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
 from typing_extensions import Self
@@ -145,6 +145,27 @@ class BaseRerankScorer(ABC):
             )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return scores, elapsed_ms
+
+    def score_candidates_with_lengths(self, **inputs) -> tuple[list[float], list[int]]:
+        raise NotImplementedError("This scorer does not report scored token lengths")
+
+    def score_with_fusion(
+        self, costs: Sequence[float], config: FusionConfig, *, is_noisy: bool = False, **inputs
+    ) -> tuple[list[float], list[float]]:
+        """Return raw and calibrated Nazuna scores, reusing a single forward pass."""
+        from python.rerank.fusion import fuse_scores
+
+        raw, lengths = self.score_candidates_with_lengths(**inputs)
+        if not all(map(math.isfinite, raw)):
+            raise ValueError("Non-finite neural scores")
+        return raw, fuse_scores(
+            raw,
+            lengths,
+            costs,
+            config,
+            has_context=bool(inputs["left"] or inputs["right"]),
+            is_noisy=is_noisy,
+        )
 
     def close(self) -> None:
         """Release any underlying resources (e.g. external subprocess)."""
@@ -356,6 +377,18 @@ class PyTorchFimScorer(BaseRerankScorer):
             candidates=candidates,
             style=style,
         )
+        return self._score_prepared(prefix_ids, cand_id_lists)
+
+    @torch.inference_mode()
+    def score_candidates_with_lengths(self, **inputs) -> tuple[list[float], list[int]]:
+        if self.alpha != 0:
+            raise ValueError("Raw scores require alpha=0")
+        if not inputs["candidates"]:
+            return [], []
+        prefix, candidates = self._prepare_prefix_and_candidates(**inputs)
+        return self._score_prepared(prefix, candidates), list(map(len, candidates))
+
+    def _score_prepared(self, prefix_ids: list[int], cand_id_lists: list[list[int]]) -> list[float]:
         if any(len(c) == 0 for c in cand_id_lists):
             raise ValueError("Candidate tokenized to empty token list.")
 
@@ -454,9 +487,20 @@ class ExternalCLIScorer(BaseRerankScorer):
         *,
         style: str | None = None,
     ) -> tuple[list[float], float]:
-        if not candidates:
-            return [], 0.0
+        scores, latency, _ = self._score_response(left, right, reading, candidates, style=style)
+        return scores, latency
 
+    def score_candidates_with_lengths(self, **inputs) -> tuple[list[float], list[int]]:
+        if self.alpha != 0:
+            raise ValueError("Raw scores require alpha=0")
+        scores, _, lengths = self._score_response(**inputs)
+        if lengths is None or len(lengths) != len(scores) or any(n <= 0 for n in lengths):
+            raise ValueError("Missing token_lengths. Rebuild cpp/build/ime_reranker_cli")
+        return scores, lengths
+
+    def _score_response(self, left, right, reading, candidates, *, style=None):
+        if not candidates:
+            return [], 0.0, []
         proc = self._ensure_process()
         assert proc.stdin is not None and proc.stdout is not None
 
@@ -497,7 +541,7 @@ class ExternalCLIScorer(BaseRerankScorer):
             )
         reported_ms = resp.get("latency_ms")
         latency_ms = float(reported_ms) if reported_ms is not None else wall_ms
-        return scores, latency_ms
+        return scores, latency_ms, resp.get("token_lengths")
 
     def score_candidates(
         self,

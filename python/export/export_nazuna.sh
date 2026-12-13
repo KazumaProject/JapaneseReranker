@@ -5,6 +5,8 @@
 #   ./python/export/export_nazuna.sh artifacts/hf_models/v6_xsmall artifacts/gguf xsmall
 #   ./python/export/export_nazuna.sh artifacts/hf_models/v6_small artifacts/gguf small
 #
+# Optional: IMATRIX_CORPUS=<txt> to generate an importance matrix or
+# IMATRIX_FILE=<file> to reuse one. USE_MIXED_HEAD_Q8=0 restores legacy Q4.
 # Produces:
 #   <output_dir>/nazuna-<tier>-q8_0.gguf
 #   <output_dir>/nazuna-<tier>-q4_k_m.gguf
@@ -37,14 +39,34 @@ BASE_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-${OUTTYPE_LOWER}.gguf"
 Q8_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-q8_0.gguf"
 Q4_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-q4_k_m.gguf"
 
+IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/bin/llama-imatrix"
+[[ -x "${IMATRIX_BIN}" ]] || IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/llama-imatrix"
+USE_MIXED_HEAD_Q8="${USE_MIXED_HEAD_Q8:-1}"
+if [[ -n "${IMATRIX_CORPUS:-}" && -n "${IMATRIX_FILE:-}" ]]; then
+  echo "Specify either IMATRIX_CORPUS or IMATRIX_FILE" >&2
+  exit 1
+fi
+
 echo "[1/3] Converting Nazuna (${TIER}) HF checkpoint -> ${BASE_GGUF}"
 "${PY}" "${CONVERT_SCRIPT}" "${HF_MODEL_DIR}" --outfile "${BASE_GGUF}" --outtype "${OUTTYPE}" --model-name "Nazuna-${TIER}"
 
 echo "[2/3] Patching SentencePiece Unigram (t5) tokenizer metadata (exact HF parity)"
 PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" "${PY}" -c \
-  "from python.export.verify_gguf import patch_gguf_tokenizer_metadata; patch_gguf_tokenizer_metadata('${BASE_GGUF}', special_tokens=None)"
+  'import sys; from python.export.verify_gguf import patch_gguf_tokenizer_metadata; patch_gguf_tokenizer_metadata(sys.argv[1], special_tokens=None)' "${BASE_GGUF}"
 
 echo "[3/3] Quantizing Nazuna (${TIER}) -> Q8_0 and Q4_K_M"
 "${QUANTIZE_BIN}" "${BASE_GGUF}" "${Q8_GGUF}" Q8_0
-"${QUANTIZE_BIN}" "${BASE_GGUF}" "${Q4_GGUF}" Q4_K_M
+if [[ -n "${IMATRIX_CORPUS:-}" ]]; then
+  IMATRIX_FILE="${OUTPUT_DIR}/${MODEL_NAME}.imatrix"
+  "${IMATRIX_BIN}" -m "${BASE_GGUF}" -f "${IMATRIX_CORPUS}" -o "${IMATRIX_FILE}" --chunks 64 -c 192
+fi
+q4_cmd=("${QUANTIZE_BIN}")
+if [[ -n "${IMATRIX_FILE:-}" ]]; then
+  [[ -s "${IMATRIX_FILE}" ]] || { echo "Missing imatrix: ${IMATRIX_FILE}" >&2; exit 1; }
+  q4_cmd+=(--imatrix "${IMATRIX_FILE}")
+fi
+if [[ "${USE_MIXED_HEAD_Q8}" == 1 ]]; then
+  q4_cmd+=(--output-tensor-type Q8_0 --token-embedding-type Q8_0)
+fi
+"${q4_cmd[@]}" "${BASE_GGUF}" "${Q4_GGUF}" Q4_K_M
 ls -lh "${BASE_GGUF}" "${Q8_GGUF}" "${Q4_GGUF}"

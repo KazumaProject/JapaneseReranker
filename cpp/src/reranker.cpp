@@ -824,7 +824,9 @@ ScoreResult FimReranker::score_with_metrics(
 
     // 4. Length-normalized log-likelihood: s_k = (1 / |c_k|^alpha) * sum log P
     result.scores.resize(k_total);
+    result.token_lengths.resize(k_total);
     for (size_t k = 0; k < k_total; ++k) {
+        result.token_lengths[k] = static_cast<int32_t>(cand_tokens[k].size());
         const double denom = std::pow(
             static_cast<double>(cand_tokens[k].size()),
             static_cast<double>(length_penalty));

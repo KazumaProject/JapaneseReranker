@@ -131,11 +131,28 @@ def create_optimizer(
     weight_decay: float = 0.01,
     betas: tuple[float, float] = (0.9, 0.95),
     eps: float = 1e-8,
+    embed_lr_scale: float = 1.0,
+    freeze_embeddings: bool = False,
 ) -> AdamW:
     """Create AdamW optimizer excluding biases and 1-D norm weights from weight decay."""
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
+    if embed_lr_scale < 0:
+        raise ValueError("embed_lr_scale must be nonnegative")
+    embeddings = []
+    legacy_indices = []
+    seen = set()
     for name, param in model.named_parameters():
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        if "embed_tokens" in name or "lm_head" in name:
+            if freeze_embeddings:
+                param.requires_grad_(False)
+            elif param.requires_grad:
+                legacy_indices.append(len(decay_params) + len(embeddings))
+                embeddings.append(param)
+            continue
         if not param.requires_grad:
             continue
         if param.ndim < 2 or name.endswith(".bias") or "norm" in name.lower():
@@ -147,6 +164,16 @@ def create_optimizer(
         {"params": decay_params, "weight_decay": weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
+    if embeddings:
+        param_groups.append(
+            {
+                "params": embeddings,
+                "weight_decay": 0.0,
+                "lr": lr * embed_lr_scale,
+                "embed_lr_scale": embed_lr_scale,
+                "legacy_indices": legacy_indices,
+            }
+        )
     return AdamW(param_groups, lr=lr, betas=betas, eps=eps)
 
 
@@ -206,6 +233,17 @@ def save_hf_checkpoint(
     # so downstream Phase 5 GGUF conversion always finds it alongside the HF checkpoint.
     if source_tokenizer_dir is not None:
         src_dir = Path(source_tokenizer_dir)
+        # An offline HF load can toggle local_files_only on save. Preserve the
+        # original bytes for strict WiSE-FT checks when tokenizer settings match.
+        original = src_dir / "tokenizer_config.json"
+        saved = out_path / original.name
+        if original.is_file() and saved.is_file() and original.resolve() != saved.resolve():
+            src_cfg = json.loads(original.read_text(encoding="utf-8"))
+            saved_cfg = json.loads(saved.read_text(encoding="utf-8"))
+            src_cfg.pop("local_files_only", None)
+            saved_cfg.pop("local_files_only", None)
+            if src_cfg == saved_cfg:
+                shutil.copyfile(original, saved)
         for filename in ("tokenizer.model", "tokenizer.vocab"):
             src_file = src_dir / filename
             dst_file = out_path / filename
@@ -240,6 +278,33 @@ def load_training_state(
 
     state: dict[str, Any] = torch.load(state_path, map_location="cpu", weights_only=False)
     if optimizer is not None and "optimizer_state_dict" in state:
+        # Checkpoints predating the embedding group kept Llama embeddings in decay.
+        groups = state["optimizer_state_dict"]["param_groups"]
+        current = optimizer.param_groups
+        if len(groups) == 2 and len(current) == 3 and "legacy_indices" in current[2]:
+            indices = current[2]["legacy_indices"]
+            scale = current[2]["embed_lr_scale"]
+            old_ids = groups[0]["params"]
+            if len(old_ids) != len(current[0]["params"]) + len(indices):
+                raise ValueError("Legacy optimizer parameters do not match this model")
+            groups[0]["params"] = [idx for i, idx in enumerate(old_ids) if i not in indices]
+            embed = {
+                **groups[0],
+                "params": [old_ids[i] for i in indices],
+                "weight_decay": 0.0,
+                "legacy_indices": indices,
+                "embed_lr_scale": scale,
+            }
+            for key in ("lr", "initial_lr"):
+                if key in embed:
+                    embed[key] *= scale
+            groups.append(embed)
+            schedule = state.get("scheduler_state_dict", {})
+            for key in ("base_lrs", "_last_lr"):
+                if key in schedule:
+                    schedule[key].append(schedule[key][0] * scale)
+            if "lr_lambdas" in schedule:
+                schedule["lr_lambdas"].append(schedule["lr_lambdas"][0])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         target_device = torch.device(device)
         for opt_state in optimizer.state.values():

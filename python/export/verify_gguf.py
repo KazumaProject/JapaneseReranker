@@ -527,6 +527,39 @@ def export_hf_to_gguf(
     )
 
 
+def compare_gguf_scores(base_gguf: Path, quant_gguf: Path, eval_jsonl: Path) -> dict:
+    """Compare unnormalized candidate log probabilities on identical contexts."""
+    from python.eval.validation import gguf_scorer, load_rows, score_row, top1
+
+    max_error = total_error = 0.0
+    count = agreements = examples = 0
+    rows = load_rows(eval_jsonl)
+    with gguf_scorer(base_gguf) as base, gguf_scorer(quant_gguf) as quant:
+        for row in rows:
+            if not row.candidates:
+                continue
+            ref = score_row(base, row)
+            scores = score_row(quant, row)
+            for x, y in zip(ref, scores, strict=True):
+                error = abs(x - y)
+                max_error = max(error, max_error)
+                total_error += error
+                count += 1
+            agreements += top1(ref) == top1(scores)
+            examples += 1
+    if not count:
+        raise ValueError("No candidates to compare")
+    return {
+        "base_gguf": str(base_gguf),
+        "quant_gguf": str(quant_gguf),
+        "rows": examples,
+        "candidates": count,
+        "max_abs_error": max_error,
+        "mean_abs_error": total_error / count,
+        "top1_agreement": agreements / examples,
+    }
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Patch or verify GGUF tokenizer metadata and FIM special tokens."
@@ -563,11 +596,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to llama.cpp directory.",
     )
+    parser.add_argument("--eval-jsonl", type=Path, help="Compare --gguf BASE QUANT [QUANT ...].")
+    parser.add_argument("--base-gguf", type=Path)
+    parser.add_argument("--q4-gguf", type=Path)
+    parser.add_argument("--report-json", type=Path)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+
+    if args.base_gguf or args.q4_gguf:
+        if args.gguf or not (args.base_gguf and args.q4_gguf):
+            raise ValueError("Use --base-gguf and --q4-gguf together, or --gguf")
+        args.gguf = [args.base_gguf, args.q4_gguf]
+    if args.eval_jsonl and len(args.gguf or []) < 2:
+        raise ValueError("--eval-jsonl requires a base GGUF and a quantized GGUF")
 
     if args.patch:
         out_path = patch_gguf_tokenizer_metadata(args.patch, dst_gguf=args.output)
@@ -592,6 +636,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         report = verify_gguf_file(
             gpath,
             hf_tokenizer_dir=args.hf_dir,
+            expected_special_tokens=None,
             llama_tokenize_bin=tok_bin,
         )
         print(
@@ -601,6 +646,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"special_ids={report.special_token_ids} | "
             f"hf_parity={report.hf_parity_checked} | tokenize_parity={report.tokenize_parity_checked}"
         )
+
+    if args.eval_jsonl:
+        results = [
+            compare_gguf_scores(Path(args.gguf[0]), Path(q), args.eval_jsonl) for q in args.gguf[1:]
+        ]
+        report_json = json.dumps(results, indent=2)
+        print(report_json)
+        if args.report_json:
+            args.report_json.parent.mkdir(parents=True, exist_ok=True)
+            args.report_json.write_text(report_json + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

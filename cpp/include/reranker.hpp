@@ -35,6 +35,7 @@ struct ScoreResult {
     std::vector<float> scores;
     double elapsed_ms = 0.0;
     bool timed_out = false;
+    std::vector<int32_t> token_lengths;
 };
 
 class FimReranker {

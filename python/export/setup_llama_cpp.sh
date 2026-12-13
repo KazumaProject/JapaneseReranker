@@ -39,10 +39,11 @@ cmake -S "${LLAMA_CPP_DIR}" -B "${LLAMA_CPP_BUILD_DIR}" \
   -DLLAMA_CURL=OFF
 
 NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-echo "[setup_llama_cpp] Building llama-quantize and llama-tokenize with ${NPROC} jobs..."
-cmake --build "${LLAMA_CPP_BUILD_DIR}" --target llama-quantize llama-tokenize -j "${NPROC}"
+echo "[setup_llama_cpp] Building llama-quantize, llama-tokenize and llama-imatrix with ${NPROC} jobs..."
+cmake --build "${LLAMA_CPP_BUILD_DIR}" --target llama-quantize llama-tokenize llama-imatrix -j "${NPROC}"
 
 echo "[setup_llama_cpp] Done:"
 echo "  convert_hf_to_gguf.py : ${LLAMA_CPP_DIR}/convert_hf_to_gguf.py"
 echo "  llama-quantize        : ${LLAMA_CPP_BUILD_DIR}/bin/llama-quantize"
 echo "  llama-tokenize        : ${LLAMA_CPP_BUILD_DIR}/bin/llama-tokenize"
+echo "  llama-imatrix         : ${LLAMA_CPP_BUILD_DIR}/bin/llama-imatrix"

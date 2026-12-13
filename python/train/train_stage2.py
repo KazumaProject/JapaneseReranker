@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,9 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import LlamaForCausalLM, PreTrainedTokenizerBase
 
 from python.data.generate_fim import format_fim_prefix
+from python.eval.scorer import PyTorchFimScorer
+from python.eval.validation import Row, check_split, load_rows, paired_metrics, top1
+from python.rerank.fusion import FusionConfig, fuse_scores, normalized_entropy
 from python.tokenizer.train_tokenizer import load_tokenizer
 from python.train.modeling import (
     DEFAULT_MODEL_CONFIG_PATH,
@@ -55,6 +59,8 @@ class Stage2TrainResult(Stage1TrainResult):
 
     listwise_loss_history: list[float] = ()  # type: ignore[assignment]
     lm_loss_history: list[float] = ()  # type: ignore[assignment]
+    validation_history: list[dict] = field(default_factory=list)
+    best_step: int | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,16 @@ class Stage2Config:
     device: str | None = None
     seed: int = 42
     model_overrides: Mapping[str, Any] | None = None
+
+    embed_lr_scale: float = 0.1
+    freeze_embeddings: bool = False
+    val_input_paths: tuple[Path, ...] = ()
+    eval_every_steps: int = 500
+    early_stop_patience: int = 3
+    stop_teacher_on_confident_mismatch: bool = True
+    teacher_mismatch_threshold: float = 0.2
+    teacher_entropy_weighting: bool = True
+    fusion_config_path: Path | None = None
 
     @classmethod
     def from_yaml(
@@ -164,6 +180,25 @@ class Stage2Config:
             max_grad_norm=float(raw.get("max_grad_norm", cls.max_grad_norm)),
             save_every_steps=int(raw.get("save_every_steps", cls.save_every_steps)),
             seed=int(raw.get("seed", cls.seed)),
+            embed_lr_scale=float(raw.get("embed_lr_scale", cls.embed_lr_scale)),
+            freeze_embeddings=bool(raw.get("freeze_embeddings", cls.freeze_embeddings)),
+            val_input_paths=tuple(Path(p) for p in raw.get("val_input_paths", [])),
+            eval_every_steps=int(raw.get("eval_every_steps", cls.eval_every_steps)),
+            early_stop_patience=int(raw.get("early_stop_patience", cls.early_stop_patience)),
+            stop_teacher_on_confident_mismatch=bool(
+                raw.get(
+                    "stop_teacher_on_confident_mismatch", cls.stop_teacher_on_confident_mismatch
+                )
+            ),
+            teacher_mismatch_threshold=float(
+                raw.get("teacher_mismatch_threshold", cls.teacher_mismatch_threshold)
+            ),
+            teacher_entropy_weighting=bool(
+                raw.get("teacher_entropy_weighting", cls.teacher_entropy_weighting)
+            ),
+            fusion_config_path=Path(raw["fusion_config_path"])
+            if raw.get("fusion_config_path")
+            else None,
         )
 
 
@@ -174,6 +209,7 @@ def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any
         path = Path(raw_path)
         if not path.is_file():
             raise FileNotFoundError(f"Stage 2 JSONL file not found: {path}")
+        check_split(path, allow_train=True)
         with path.open("r", encoding="utf-8") as f:
             for line_no, raw_line in enumerate(f, start=1):
                 line = raw_line.strip()
@@ -182,6 +218,7 @@ def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any
                 rec = json.loads(line)
                 if not isinstance(rec, dict):
                     raise TypeError(f"Expected JSON object at {path}:{line_no}")
+                check_split(path, rec, allow_train=True)
                 records.append(rec)
     return records
 
@@ -276,6 +313,9 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 continue
 
             raw_vit = rec.get("viterbi_scores")
+            costs = rec.get("costs", rec.get("viterbi_costs"))
+            if costs is not None:
+                raw_vit = [-float(cost) for cost in costs]
             vit_tuple: tuple[float, ...] | None = None
             if (
                 isinstance(raw_vit, Sequence)
@@ -623,6 +663,25 @@ def _compute_hard_negative_margin_loss(
     return hinge[has_neg].mean()
 
 
+def teacher_weights(
+    probs: torch.Tensor,
+    labels: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    stop_on_mismatch: bool,
+    threshold: float,
+    entropy_weighting: bool,
+) -> torch.Tensor:
+    weights = torch.ones_like(probs[:, 0])
+    if entropy_weighting:
+        weights = weights - 0.5 * normalized_entropy(probs, valid)
+    if stop_on_mismatch:
+        best, pred = probs.max(dim=-1)
+        gold = probs.gather(1, labels[:, None]).squeeze(1)
+        weights = weights.masked_fill((pred != labels) & (best - gold > threshold), 0)
+    return weights
+
+
 def compute_stage2_loss_from_active_logits(
     active_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -649,6 +708,10 @@ def compute_stage2_loss_from_active_logits(
     teacher_mask: torch.Tensor | None = None,
     teacher_kd_lambda: float = 0.0,
     teacher_tau: float = 1.0,
+    stop_teacher_on_confident_mismatch: bool = True,
+    teacher_mismatch_threshold: float = 0.2,
+    teacher_entropy_weighting: bool = True,
+    fusion_config: FusionConfig | None = None,
     ref_active_logits: torch.Tensor | None = None,
     ref_kl_lambda: float = 0.0,
     style_alt_mask: torch.Tensor | None = None,
@@ -687,7 +750,24 @@ def compute_stage2_loss_from_active_logits(
     valid_slots = score_matrix > (pad_mask_value * 0.5)
 
     fused_scores = score_matrix
-    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0 or use_context_adaptive_fusion:
+    if fusion_config is not None:
+        raw = torch.zeros_like(score_matrix)
+        lengths = torch.zeros_like(score_matrix)
+        raw[sample_indices, cand_indices] = cand_sum_logp
+        lengths[sample_indices, cand_indices] = cand_lengths
+        costs = -viterbi_scores if viterbi_scores is not None else torch.zeros_like(raw)
+        if viterbi_mask is not None:
+            costs = costs.masked_fill(~viterbi_mask[:, None], 0)
+        fused_scores = fuse_scores(
+            raw,
+            lengths,
+            costs,
+            fusion_config,
+            valid_mask=valid_slots,
+            has_context=has_context if has_context is not None else False,
+            is_noisy=is_noisy if is_noisy is not None else False,
+        ).masked_fill(~valid_slots, pad_mask_value)
+    elif fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0 or use_context_adaptive_fusion:
         prior = _compute_viterbi_prior(
             score_matrix,
             valid_slots,
@@ -751,11 +831,21 @@ def compute_stage2_loss_from_active_logits(
         and teacher_mask is not None
         and bool(teacher_mask.any())
     ):
-        t_sel = teacher_scores[teacher_mask]
+        valid = valid_slots[teacher_mask]
+        t_sel = teacher_scores[teacher_mask].float().masked_fill(~valid, -torch.inf)
         s_sel = score_matrix[teacher_mask]
         t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
         s_logp = F.log_softmax(s_sel / tau, dim=-1)
-        kd_loss = F.kl_div(s_logp, t_probs, reduction="batchmean")
+        weights = teacher_weights(
+            t_probs,
+            labels[teacher_mask],
+            valid,
+            stop_on_mismatch=stop_teacher_on_confident_mismatch,
+            threshold=teacher_mismatch_threshold,
+            entropy_weighting=teacher_entropy_weighting,
+        )
+        per_row_kl = F.kl_div(s_logp, t_probs, reduction="none").sum(-1)
+        kd_loss = (weights * per_row_kl).mean()
         total_loss = total_loss + teacher_kd_lambda * kd_loss
 
     if ref_kl_lambda > 0.0 and ref_active_logits is not None and active_logits_f.numel() > 0:
@@ -788,6 +878,12 @@ def compute_stage2_loss(
     teacher_mask: torch.Tensor | None = None,
     teacher_kd_lambda: float = 0.0,
     teacher_tau: float = 1.0,
+    stop_teacher_on_confident_mismatch: bool = True,
+    teacher_mismatch_threshold: float = 0.2,
+    teacher_entropy_weighting: bool = True,
+    fusion_config: FusionConfig | None = None,
+    has_context: torch.Tensor | None = None,
+    is_noisy: torch.Tensor | None = None,
     ref_logits: torch.Tensor | None = None,
     ref_kl_lambda: float = 0.0,
     style_alt_mask: torch.Tensor | None = None,
@@ -795,110 +891,100 @@ def compute_stage2_loss(
     style_margin_lambda: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute Stage 2 Listwise CE (+ optional Viterbi fusion, Teacher KD, Ref KL) + positive LM loss."""
-    if tau <= 0.0:
-        raise ValueError(f"temperature_tau must be > 0, got {tau}.")
-
-    # Compute token log-probs in float32 for numerical stability under bf16/fp16 autocast.
-    shift_logits = logits[:, :-1, :].float()
-    shift_targets = input_ids[:, 1:]
-    vocab_size = shift_logits.size(-1)
-
-    neg_logp = F.cross_entropy(
-        shift_logits.reshape(-1, vocab_size),
-        shift_targets.reshape(-1),
-        reduction="none",
-    ).view_as(shift_targets)
-    token_logp = -neg_logp
-
-    mask_f = cand_mask.float()
-    cand_sum_logp = (token_logp * mask_f).sum(dim=-1)  # [N_total]
-    cand_lengths = mask_f.sum(dim=-1).clamp(min=1.0)  # [N_total]
-
-    # Length-normalized log-likelihood: s_i = (1 / |c_i|^alpha) * sum log P
-    flat_scores = cand_sum_logp / torch.pow(cand_lengths, alpha)
-
-    batch_size = labels.size(0)
-    k_max = int(cand_indices.max().item()) + 1
-    score_matrix = torch.full(
-        (batch_size, k_max),
-        pad_mask_value,
-        dtype=torch.float32,
-        device=logits.device,
+    active = cand_mask > 0.5
+    return compute_stage2_loss_from_active_logits(
+        logits[:, :-1, :][active],
+        input_ids,
+        cand_mask,
+        sample_indices,
+        cand_indices,
+        labels,
+        alpha=alpha,
+        tau=tau,
+        lm_lambda=lm_lambda,
+        pad_mask_value=pad_mask_value,
+        viterbi_scores=viterbi_scores,
+        viterbi_mask=viterbi_mask,
+        fusion_cost_weight=fusion_cost_weight,
+        fusion_cost_scale=fusion_cost_scale,
+        fusion_rank_weight=fusion_rank_weight,
+        fusion_config=fusion_config,
+        has_context=has_context,
+        is_noisy=is_noisy,
+        teacher_scores=teacher_scores,
+        teacher_mask=teacher_mask,
+        teacher_kd_lambda=teacher_kd_lambda,
+        teacher_tau=teacher_tau,
+        stop_teacher_on_confident_mismatch=stop_teacher_on_confident_mismatch,
+        teacher_mismatch_threshold=teacher_mismatch_threshold,
+        teacher_entropy_weighting=teacher_entropy_weighting,
+        ref_active_logits=ref_logits[:, :-1, :][active] if ref_logits is not None else None,
+        ref_kl_lambda=ref_kl_lambda,
+        style_alt_mask=style_alt_mask,
+        style_margin=style_margin,
+        style_margin_lambda=style_margin_lambda,
     )
-    score_matrix[sample_indices, cand_indices] = flat_scores
-    valid_slots = score_matrix > (pad_mask_value * 0.5)
 
-    fused_scores = score_matrix
-    if fusion_cost_weight != 0.0 or fusion_rank_weight != 0.0:
-        prior = torch.zeros_like(score_matrix)
-        if fusion_rank_weight != 0.0:
-            ranks = torch.arange(k_max, device=logits.device, dtype=torch.float32).unsqueeze(0)
-            inv_rank = 1.0 / (ranks + 1.0)
-            prior = prior + fusion_rank_weight * _masked_row_zscore(
-                inv_rank.expand(batch_size, k_max), valid_slots
-            )
-        if fusion_cost_weight != 0.0 and viterbi_scores is not None:
-            scale = max(float(fusion_cost_scale), 1.0)
-            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
-            if viterbi_mask is not None:
-                delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
-            delta_cost = torch.where(valid_slots, delta_cost, 0.0)
-            prior = prior + fusion_cost_weight * delta_cost
-        fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
 
-    use_capped_style = (
-        style_margin > 0.0
-        and style_alt_mask is not None
-        and bool(style_alt_mask.any())
-    )
-    if use_capped_style:
-        assert style_alt_mask is not None
-        semantic_scores = torch.where(style_alt_mask, pad_mask_value, fused_scores)
-        listwise_loss = F.cross_entropy(semantic_scores / tau, labels)
-    else:
-        listwise_loss = F.cross_entropy(fused_scores / tau, labels)
+@torch.inference_mode()
+def validation_hits(model, tokenizer, rows: list[Row], config, fusion_config, device, dtype):
+    """Score the original pool, including singletons and gold missing from the pool."""
+    was_training = model.training
+    hits = []
+    try:
+        scorer = PyTorchFimScorer(
+            model,
+            tokenizer,
+            device=device,
+            mode=config.mode,
+            seq_len=config.seq_len,
+            max_left_chars=config.max_left_chars,
+            max_prose_right_chars=config.max_right_chars,
+            max_right_chars=config.max_right_chars,
+            alpha=0.0 if fusion_config else config.length_penalty_alpha,
+        )
+        with autocast_context(device, dtype):
+            for row in rows:
+                if row.gold_idx < 0:
+                    hits.append(False)
+                    continue
+                if fusion_config:
+                    _, scores = scorer.score_with_fusion(
+                        row.costs, fusion_config, is_noisy=row.noisy, **row.inputs()
+                    )
+                else:
+                    scores = scorer.score_candidates(**row.inputs())
+                if not fusion_config and config.use_viterbi_fusion:
+                    matrix = torch.tensor([scores])
+                    prior = _compute_viterbi_prior(
+                        matrix,
+                        torch.ones_like(matrix, dtype=torch.bool),
+                        viterbi_scores=-torch.tensor([row.costs]),
+                        viterbi_mask=None,
+                        fusion_cost_weight=config.fusion_cost_weight,
+                        fusion_cost_scale=config.fusion_cost_scale,
+                        fusion_rank_weight=config.fusion_rank_weight,
+                        use_context_adaptive_fusion=config.use_context_adaptive_fusion,
+                        has_context=torch.tensor([row.context]),
+                        is_noisy=torch.tensor([row.noisy]),
+                        fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
+                        fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
+                    )
+                    scores = (matrix + prior)[0].tolist()
+                hits.append(top1(scores) == row.gold_idx)
+    finally:
+        model.train(was_training)
+    return hits
 
-    # Auxiliary mean NLL LM loss strictly over positive candidates c^+:
-    # L_LM(c^+) = - (1 / |c^+|) * sum log P(c^+)
-    is_positive = cand_indices == labels[sample_indices]
-    pos_nll = (-cand_sum_logp[is_positive]) / cand_lengths[is_positive]
-    lm_loss = pos_nll.mean()
 
-    total_loss = listwise_loss + lm_lambda * lm_loss
-
-    if use_capped_style:
-        assert style_alt_mask is not None
-        pos_scores = fused_scores.gather(1, labels.unsqueeze(1))
-        hinge = F.relu(style_margin - (pos_scores - fused_scores))
-        alt_f = style_alt_mask.float()
-        alt_counts = alt_f.sum(dim=-1)
-        has_alt = alt_counts > 0.5
-        per_row_hinge = (hinge * alt_f).sum(dim=-1) / alt_counts.clamp(min=1.0)
-        style_hinge_loss = per_row_hinge[has_alt].mean()
-        total_loss = total_loss + style_margin_lambda * style_hinge_loss
-
-    if (
-        teacher_kd_lambda > 0.0
-        and teacher_scores is not None
-        and teacher_mask is not None
-        and bool(teacher_mask.any())
-    ):
-        t_sel = teacher_scores[teacher_mask]
-        s_sel = score_matrix[teacher_mask]
-        t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
-        s_logp = F.log_softmax(s_sel / tau, dim=-1)
-        kd_loss = F.kl_div(s_logp, t_probs, reduction="batchmean")
-        total_loss = total_loss + teacher_kd_lambda * kd_loss
-
-    if ref_kl_lambda > 0.0 and ref_logits is not None:
-        active = cand_mask > 0.5
-        if bool(active.any()):
-            s_tok_lp = F.log_softmax(shift_logits[active], dim=-1)
-            r_tok_lp = F.log_softmax(ref_logits[:, :-1, :].float()[active], dim=-1)
-            ref_kl = F.kl_div(s_tok_lp, r_tok_lp, log_target=True, reduction="batchmean")
-            total_loss = total_loss + ref_kl_lambda * ref_kl
-
-    return total_loss, listwise_loss, lm_loss, score_matrix
+def validation_metrics(rows, hits, reference):
+    metrics = paired_metrics(rows, hits, reference)
+    empty_hits = [int(hit) for row, hit in zip(rows, hits, strict=True) if not row.context]
+    return {
+        "val_fused_top1": metrics["strict"],
+        "val_empty_top1": sum(empty_hits) / len(empty_hits) if empty_hits else None,
+        "val_harm": metrics["harm"],
+    }
 
 
 def train_stage2(config: Stage2Config) -> Stage2TrainResult:
@@ -908,6 +994,12 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     if config.batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
 
+    if config.val_input_paths and min(config.eval_every_steps, config.early_stop_patience) < 1:
+        raise ValueError("Validation interval and patience must be positive")
+    fusion = (
+        FusionConfig.from_yaml(config.fusion_config_path) if config.fusion_config_path else None
+    )
+    val_rows = [row for path in config.val_input_paths for row in load_rows(path)]
     set_seed(config.seed)
     device = select_device(config.device)
     dtype = torch.float16 if device.type == "mps" else get_default_dtype(device)
@@ -935,24 +1027,33 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    model.to(device)
+    # HF may restore BF16 checkpoint parameters even when CPU autocast is disabled.
+    # Keep the CPU optimizer updates in the requested FP32 precision.
+    model.to(device=device, dtype=torch.float32 if device.type == "cpu" else None)
     model.train()
     num_params = count_parameters(model)
 
     ref_model: LlamaForCausalLM | None = None
-    if config.ref_kl_lambda > 0.0:
-        ref_model = load_or_init_model(
-            config.model_path_or_config,
-            tokenizer=tokenizer,
-            overrides=config.model_overrides,
+    if config.ref_kl_lambda > 0.0 or val_rows:
+        ref_model = (
+            copy.deepcopy(model)
+            if not config.resume_from_checkpoint
+            else load_or_init_model(
+                config.model_path_or_config,
+                tokenizer=tokenizer,
+                overrides=config.model_overrides,
+            )
         )
-        if dtype in (torch.float16, torch.bfloat16):
-            ref_model.to(device=device, dtype=dtype)
-        else:
-            ref_model.to(device)
+        ref_model.to(device=device, dtype=dtype)
         ref_model.eval()
         for param in ref_model.parameters():
             param.requires_grad_(False)
+
+    ref_hits = []
+    if val_rows:
+        ref_hits = validation_hits(ref_model, tokenizer, val_rows, config, fusion, device, dtype)
+        if config.ref_kl_lambda <= 0:
+            ref_model = None
 
     steps_per_epoch = max(
         1,
@@ -969,6 +1070,8 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         model,
         lr=config.max_lr,
         weight_decay=config.weight_decay,
+        embed_lr_scale=config.embed_lr_scale,
+        freeze_embeddings=config.freeze_embeddings,
     )
     scheduler = build_cosine_scheduler(
         optimizer,
@@ -1021,7 +1124,12 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         flush=True,
     )
 
-    while global_step < total_steps:
+    validation_history = []
+    best_step = None
+    best_score = -1.0
+    stale = 0
+    stopped = False
+    while global_step < total_steps and not stopped:
         for batch in dataloader:
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
@@ -1097,6 +1205,10 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     teacher_mask=teacher_mask,
                     teacher_kd_lambda=config.teacher_kd_lambda,
                     teacher_tau=config.teacher_tau,
+                    stop_teacher_on_confident_mismatch=config.stop_teacher_on_confident_mismatch,
+                    teacher_mismatch_threshold=config.teacher_mismatch_threshold,
+                    teacher_entropy_weighting=config.teacher_entropy_weighting,
+                    fusion_config=fusion,
                     ref_active_logits=ref_active_logits,
                     ref_kl_lambda=config.ref_kl_lambda,
                     style_alt_mask=style_alt_mask,
@@ -1172,7 +1284,30 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                         loss_history=loss_history,
                     )
 
-                if global_step >= total_steps:
+                if val_rows and (
+                    global_step % config.eval_every_steps == 0 or global_step == total_steps
+                ):
+                    hits = validation_hits(
+                        model, tokenizer, val_rows, config, fusion, device, dtype
+                    )
+                    metrics = validation_metrics(val_rows, hits, ref_hits)
+                    validation_history.append({"step": global_step, **metrics})
+                    print(f"[stage2] {json.dumps(validation_history[-1])}", flush=True)
+                    if metrics["val_fused_top1"] > best_score:
+                        best_score = metrics["val_fused_top1"]
+                        stale = 0
+                        best_step = global_step
+                        save_hf_checkpoint(
+                            model,
+                            tokenizer,
+                            config.output_dir / "best",
+                            source_tokenizer_dir=config.tokenizer_dir,
+                        )
+                    else:
+                        stale += 1
+                        stopped = stale >= config.early_stop_patience
+
+                if stopped or global_step >= total_steps:
                     break
 
     save_hf_checkpoint(
@@ -1196,6 +1331,8 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         num_parameters=num_params,
         listwise_loss_history=listwise_history,
         lm_loss_history=lm_history,
+        best_step=best_step,
+        validation_history=validation_history,
     )
 
 
@@ -1230,6 +1367,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=str(DEFAULT_STAGE2_CONFIG_PATH),
         help="YAML config file (default: configs/train_stage2.yaml).",
     )
+    parser.add_argument("--val-input", "--val-input-paths", type=Path, nargs="+")
+    parser.add_argument("--fusion-config", type=Path, dest="fusion_config_path")
+    parser.add_argument("--eval-every-steps", type=int)
+    parser.add_argument("--early-stop-patience", type=int)
+    parser.add_argument("--embed-lr-scale", type=float)
+    parser.add_argument("--freeze-embeddings", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--teacher-mismatch-threshold", type=float)
+    parser.add_argument(
+        "--stop-teacher-on-confident-mismatch", action=argparse.BooleanOptionalAction
+    )
+    parser.add_argument("--teacher-entropy-weighting", action=argparse.BooleanOptionalAction)
     parser.add_argument("--mode", choices=("fim", "prose"), default=None)
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--max-left-chars", type=int, default=None)
@@ -1264,6 +1412,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         model_path_or_config=args.model_path,
     )
     overrides: dict[str, Any] = {}
+    if args.val_input:
+        overrides["val_input_paths"] = tuple(args.val_input)
+    for key in (
+        "fusion_config_path",
+        "eval_every_steps",
+        "early_stop_patience",
+        "embed_lr_scale",
+        "freeze_embeddings",
+        "teacher_mismatch_threshold",
+        "stop_teacher_on_confident_mismatch",
+        "teacher_entropy_weighting",
+    ):
+        if getattr(args, key) is not None:
+            overrides[key] = getattr(args, key)
     if args.mode is not None:
         overrides["mode"] = args.mode
     if args.seq_len is not None:

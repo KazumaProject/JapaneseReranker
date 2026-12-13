@@ -94,6 +94,7 @@ int main(int argc, char ** argv) {
 
             nlohmann::json resp;
             resp["scores"] = res.scores;
+            resp["token_lengths"] = res.token_lengths;
             resp["elapsed_ms"] = res.elapsed_ms;
             resp["latency_ms"] = res.elapsed_ms;
             resp["timed_out"] = res.timed_out;
