@@ -85,6 +85,8 @@ def build_v6_datasets(
     gen_val_per_pillar: int = 200,
     replay_v2_target: int = 28_000,
     val_hash_pct: int = 5,
+    sumire_exact_path: Path | None = None,
+    sumire_exact_upsample: int = 3,
     seed: int = 606,
 ) -> dict[str, Any]:
     """Build unified v6 training set and 3 disjoint held-out validation sets."""
@@ -335,7 +337,37 @@ def build_v6_datasets(
             )
         )
 
-    all_train_rows = gen_train_rows + train_style_rows + bait_train_rows + replay_rows
+    sumire_rows: list[dict[str, Any]] = []
+    if sumire_exact_path is not None:
+        if not Path(sumire_exact_path).is_file():
+            raise FileNotFoundError(f"Sumire-exact Stage 2 JSONL not found: {sumire_exact_path}")
+        with Path(sumire_exact_path).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                cands = rec.get("candidates", [])
+                label = int(rec.get("label", -1))
+                if not cands or not (0 <= label < len(cands)) or len(cands) < 2:
+                    continue
+                left = str(rec.get("left", ""))
+                right = str(rec.get("right", ""))
+                gold = str(cands[label])
+                if leak_filter.is_leaked(f"{left}{gold}{right}"):
+                    skipped_leak += 1
+                    continue
+                for _ in range(max(1, sumire_exact_upsample)):
+                    sumire_rows.append(
+                        _build_record(
+                            rec,
+                            style=_sample_v6_style_for_semantic_row(rng),
+                            label=label,
+                            keep_teacher=True,
+                        )
+                    )
+
+    all_train_rows = gen_train_rows + train_style_rows + bait_train_rows + replay_rows + sumire_rows
     rng.shuffle(all_train_rows)
 
     for out_p, rows in (
@@ -361,6 +393,8 @@ def build_v6_datasets(
         "train_bait_pct": round(len(bait_train_rows) / n_tot * 100.0, 1),
         "train_replay_rows": len(replay_rows),
         "train_replay_pct": round(len(replay_rows) / n_tot * 100.0, 1),
+        "train_sumire_exact_rows": len(sumire_rows),
+        "train_sumire_exact_pct": round(len(sumire_rows) / n_tot * 100.0, 1),
         "v6_gen_pillar_train_counts": dict(gen_pillar_train_counts),
         "replay_source_counts": dict(replay_source_counts),
         "style_val_rows": len(style_val_rows),
@@ -385,6 +419,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-style-val", type=Path, default=Path("data/bundle/stage3_v6_style_val.jsonl"))
     parser.add_argument("--output-bait-val", type=Path, default=Path("data/bundle/stage3_v6_bait_val.jsonl"))
     parser.add_argument("--output-gen-val", type=Path, default=Path("data/bundle/stage3_v6_gen_val.jsonl"))
+    parser.add_argument("--sumire-exact", type=Path, default=None)
+    parser.add_argument("--sumire-exact-upsample", type=int, default=3)
     parser.add_argument("--seed", type=int, default=606)
     return parser.parse_args()
 
@@ -400,6 +436,8 @@ def main() -> None:
         output_gen_val_path=args.output_gen_val,
         benchmark_paths=args.benchmarks,
         extra_exclude_paths=args.extra_exclude,
+        sumire_exact_path=args.sumire_exact,
+        sumire_exact_upsample=args.sumire_exact_upsample,
         seed=args.seed,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))

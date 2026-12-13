@@ -23,8 +23,37 @@ LOGGER = logging.getLogger(__name__)
 
 # Single-character Unicode ranges always preserved when present in the base vocabulary.
 _PROTECTED_SINGLE_CHAR_RE = re.compile(
-    r"^[\u0020-\u007E\u2581\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF01-\uFF60]$"
+    r"^[\u0020-\u007E\u2581\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF01-\uFF60"
+    r"\u2014\u2015\u2025\u2026\u203B\u25CB\u25CF\u2605\u2606\u30FB\u301C\uFF5E々ヶヵ]$"
 )
+
+
+def is_jis1_kanji(piece: str) -> bool:
+    """Return True if piece is a single JIS X 0208 Level 1 kanji (2,965 standard kanji)."""
+    if len(piece) != 1:
+        return False
+    code = ord(piece)
+    if not (0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF):
+        return False
+    try:
+        encoded = piece.encode("euc_jp")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) == 2 and 0xB0 <= encoded[0] <= 0xCF
+
+
+def is_jis2_kanji(piece: str) -> bool:
+    """Return True if piece is a single JIS X 0208 Level 2 kanji."""
+    if len(piece) != 1:
+        return False
+    code = ord(piece)
+    if not (0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF):
+        return False
+    try:
+        encoded = piece.encode("euc_jp")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) == 2 and 0xD0 <= encoded[0] <= 0xF4
 
 
 def is_byte_token(piece: str) -> bool:
@@ -156,12 +185,16 @@ def select_kept_token_ids(
             protected.append(idx)
             protected_set.add(idx)
 
-    # 2. Keep core single-character Japanese/ASCII/punctuation tokens.
+    # 2. Keep core single-character Japanese/ASCII/punctuation tokens and bare JIS Level 1 kanji.
     for idx, (piece, _score) in enumerate(vocab):
         if idx in protected_set:
             continue
         stripped = piece[1:] if piece.startswith("▁") and len(piece) == 2 else piece
-        if _PROTECTED_SINGLE_CHAR_RE.match(piece) or _PROTECTED_SINGLE_CHAR_RE.match(stripped):
+        if (
+            _PROTECTED_SINGLE_CHAR_RE.match(piece)
+            or _PROTECTED_SINGLE_CHAR_RE.match(stripped)
+            or is_jis1_kanji(piece)
+        ):
             protected.append(idx)
             protected_set.add(idx)
 

@@ -1002,7 +1002,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     val_rows = [row for path in config.val_input_paths for row in load_rows(path)]
     set_seed(config.seed)
     device = select_device(config.device)
-    dtype = torch.float16 if device.type == "mps" else get_default_dtype(device)
+    dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
     records = load_stage2_records(config.input_paths)
@@ -1027,9 +1027,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    # HF may restore BF16 checkpoint parameters even when CPU autocast is disabled.
-    # Keep the CPU optimizer updates in the requested FP32 precision.
-    model.to(device=device, dtype=torch.float32 if device.type == "cpu" else None)
+    # HF may restore BF16 checkpoint parameters; keep master optimizer weights in FP32
+    # on CPU/MPS (autocast handles BF16 compute without BF16 weight-update underflow).
+    model.to(device=device, dtype=torch.float32 if device.type in ("cpu", "mps") else None)
     model.train()
     num_params = count_parameters(model)
 

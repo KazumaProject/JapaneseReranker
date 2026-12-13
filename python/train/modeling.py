@@ -235,15 +235,18 @@ def save_hf_checkpoint(
         src_dir = Path(source_tokenizer_dir)
         # An offline HF load can toggle local_files_only on save. Preserve the
         # original bytes for strict WiSE-FT checks when tokenizer settings match.
-        original = src_dir / "tokenizer_config.json"
-        saved = out_path / original.name
-        if original.is_file() and saved.is_file() and original.resolve() != saved.resolve():
-            src_cfg = json.loads(original.read_text(encoding="utf-8"))
-            saved_cfg = json.loads(saved.read_text(encoding="utf-8"))
-            src_cfg.pop("local_files_only", None)
-            saved_cfg.pop("local_files_only", None)
-            if src_cfg == saved_cfg:
-                shutil.copyfile(original, saved)
+        for json_name in ("tokenizer_config.json", "tokenizer.json", "special_tokens_map.json"):
+            original = src_dir / json_name
+            saved = out_path / json_name
+            if original.is_file() and saved.is_file() and original.resolve() != saved.resolve():
+                src_cfg = json.loads(original.read_text(encoding="utf-8"))
+                saved_cfg = json.loads(saved.read_text(encoding="utf-8"))
+                if isinstance(src_cfg, dict) and isinstance(saved_cfg, dict):
+                    for transient_key in ("local_files_only", "is_local"):
+                        src_cfg.pop(transient_key, None)
+                        saved_cfg.pop(transient_key, None)
+                if src_cfg == saved_cfg:
+                    shutil.copyfile(original, saved)
         for filename in ("tokenizer.model", "tokenizer.vocab"):
             src_file = src_dir / filename
             dst_file = out_path / filename
