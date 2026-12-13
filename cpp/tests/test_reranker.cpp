@@ -46,12 +46,24 @@ int main(int argc, char ** argv) {
         return fail("Invalid vocab size.");
     }
 
-    // 3. Verify FIM special tokens tokenize as single atomic tokens.
-    const std::vector<std::string> specials = {"<PRE>", "<SUF>", "<READ>", "<MID>", "<END>"};
-    for (const auto & sp : specials) {
-        const auto toks = reranker.tokenize(sp);
-        if (toks.size() != 1) {
-            return fail("Special token did not tokenize to 1 token: " + sp);
+    // 3. Verify tokenization mode contract:
+    //    - Legacy FIM models parse FIM tags as single atomic tokens.
+    //    - PROSE / v3 models treat literal tag strings as ordinary text (prompt-injection immunity).
+    if (reranker.effective_mode() == ime::RerankMode::FIM) {
+        const std::vector<std::string> specials = {"<PRE>", "<SUF>", "<READ>", "<MID>", "<END>"};
+        for (const auto & sp : specials) {
+            const auto toks = reranker.tokenize(sp);
+            if (toks.size() != 1) {
+                return fail("Special token did not tokenize to 1 token: " + sp);
+            }
+        }
+    } else {
+        const std::vector<std::string> probes = {"<PRE>", "<YOMI_IN>", "[表記:標準]"};
+        for (const auto & pr : probes) {
+            const auto toks = reranker.tokenize(pr);
+            if (toks.size() <= 1) {
+                return fail("PROSE/v3 prompt injection: literal tag tokenized as 1 token: " + pr);
+            }
         }
     }
 
@@ -66,6 +78,14 @@ int main(int argc, char ** argv) {
 
     if (batch_scores_1.size() != candidates.size()) {
         return fail("Score vector size mismatch.");
+    }
+
+    // 4b. Verify style-tagged scoring is finite and batched matches single-candidate scoring.
+    const auto styled_batch = reranker.score(left, right, reading, candidates, 0.7f, "standard");
+    const auto styled_single = reranker.score(left, right, reading, {candidates[0]}, 0.7f, "standard");
+    if (styled_batch.size() != candidates.size() || !std::isfinite(styled_batch[0]) ||
+        std::fabs(styled_batch[0] - styled_single[0]) > 1e-2f) {
+        return fail("Styled batch scoring diverged from single-candidate styled scoring.");
     }
 
     for (size_t i = 0; i < candidates.size(); ++i) {

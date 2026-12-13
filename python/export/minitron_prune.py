@@ -99,6 +99,26 @@ MINITRON_PRESETS: dict[str, MinitronPreset] = {
         keep_layers=None,
         tie_embeddings=True,
     ),
+    # High candidate H4-12L (from llm-jp-3-440m: H=1024 & Q=8 UNPRUNED, 12L, KV=8->2, inter=3584->2048, ~81 MiB Q4+Q6)
+    "H4-12L": MinitronPreset(
+        name="H4-12L",
+        target_hidden_size=1024,
+        target_intermediate_size=2048,
+        target_num_heads=8,
+        target_num_kv_heads=2,
+        keep_layers=(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 14, 15),
+        tie_embeddings=True,
+    ),
+    # High candidate H4-16L (from llm-jp-3-440m: 16L, H=1024, Q=8 ALL UNPRUNED, only KV=8->2 & inter=3584->2048, ~103 MiB Q4+Q6)
+    "H4-16L": MinitronPreset(
+        name="H4-16L",
+        target_hidden_size=1024,
+        target_intermediate_size=2048,
+        target_num_heads=8,
+        target_num_kv_heads=2,
+        keep_layers=None,
+        tie_embeddings=True,
+    ),
 }
 
 

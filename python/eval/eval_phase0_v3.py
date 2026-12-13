@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from python.train.prose import clip_prose_left, clip_prose_right, encode_prose_s
 from python.train.v3_modes import (
     V3_CONVERT_MAX_LEFT_CHARS,
     V3_CONVERT_MAX_RIGHT_CHARS,
-    build_v3_convert_ids,
+    build_v3_convert_prompt_ids,
     build_v3_prose_ids,
     build_v3_spm_fim_ids,
     resolve_v3_control_ids,
@@ -113,12 +114,68 @@ def estimate_v3_gguf_mib(config) -> dict[str, float]:
     }
 
 
+def _parse_label(r: dict[str, Any]) -> int:
+    raw = r.get("label", 0)
+    if raw is None or isinstance(raw, bool):
+        return -1
+    return int(raw)
+
+
+def _resolve_gold_surface(r: dict[str, Any]) -> str:
+    gold = str(r.get("target") or "").strip()
+    if gold:
+        return gold
+    lbl = _parse_label(r)
+    cands = r.get("candidates") or []
+    if isinstance(cands, list) and 0 <= lbl < len(cands):
+        return str(cands[lbl] or "").strip()
+    return ""
+
+
+def paired_bootstrap_diff(
+    hits_a: Sequence[int],
+    hits_b: Sequence[int],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 606,
+) -> dict[str, float]:
+    """Paired bootstrap 95% CI for accuracy difference ``acc(A) - acc(B)`` on identical items."""
+    n = len(hits_a)
+    if n == 0 or n != len(hits_b):
+        raise ValueError(f"Expected equal non-empty hit sequences, got {len(hits_a)} vs {len(hits_b)}.")
+    if n_resamples < 1:
+        raise ValueError(f"n_resamples must be >= 1, got {n_resamples}")
+    diffs = [int(a) - int(b) for a, b in zip(hits_a, hits_b, strict=True)]
+    obs = sum(diffs) / float(n)
+    rng = random.Random(seed)
+    samples = []
+    for _ in range(n_resamples):
+        tot = 0
+        for _ in range(n):
+            tot += diffs[rng.randrange(n)]
+        samples.append(tot / float(n))
+    samples.sort()
+    lo = samples[int(0.025 * n_resamples)]
+    hi = samples[min(n_resamples - 1, int(0.975 * n_resamples))]
+    p_a_better = sum(1 for x in samples if x > 0.0) / float(n_resamples)
+    return {
+        "n": n,
+        "acc_a": sum(hits_a) / float(n),
+        "acc_b": sum(hits_b) / float(n),
+        "diff_a_minus_b": obs,
+        "ci95_low": lo,
+        "ci95_high": hi,
+        "prob_a_gt_b": p_a_better,
+    }
+
+
 def evaluate_v3_checkpoint(
     model_dir: str | Path,
     val_jsonl: str | Path,
     *,
     max_seq_len: int = 192,
     convert_samples: int = 128,
+    convert_debug_samples: int = 12,
     device_spec: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate PROSE, SPM-FIM, CONVERT greedy, Char-NLL, and injection safety on a dev JSONL."""
@@ -164,8 +221,11 @@ def evaluate_v3_checkpoint(
 
     prose_correct = 0
     prose_total = 0
+    prose_oracle_total = 0
+    sumire_top1_correct = 0
     prose_no_right_correct = 0
     prose_no_right_total = 0
+    prose_hits: list[int] = []
     gold_nll_sum = 0.0
     gold_char_sum = 0
     cursor = 0
@@ -174,19 +234,22 @@ def evaluate_v3_checkpoint(
         cursor += cnt
         if not cand_scores:
             continue
-        lbl = int(r.get("label", 0))
+        lbl = _parse_label(r)
         pred = max(range(len(cand_scores)), key=lambda i: cand_scores[i])
+        hit = int(lbl >= 0 and pred == lbl)
+        prose_hits.append(hit)
         prose_total += 1
-        if pred == lbl:
-            prose_correct += 1
-        if not str(r.get("right") or "").strip():
-            prose_no_right_total += 1
-            if pred == lbl:
-                prose_no_right_correct += 1
+        prose_correct += hit
         if 0 <= lbl < len(cand_scores):
+            prose_oracle_total += 1
+            if lbl == 0:
+                sumire_top1_correct += 1
             gold_text = str(r["candidates"][lbl]) + clip_prose_right(str(r.get("right") or ""))
             gold_nll_sum += -cand_scores[lbl]
             gold_char_sum += max(1, len(gold_text))
+        if not str(r.get("right") or "").strip():
+            prose_no_right_total += 1
+            prose_no_right_correct += hit
 
     # 3. Mode 3 (SPM-FIM) evaluation on all rows with right != "" (plus L=0, R!=0 subset).
     fim_rows = [r for r in rows if str(r.get("right") or "").strip()]
@@ -209,6 +272,8 @@ def evaluate_v3_checkpoint(
     )
     fim_correct = 0
     fim_total = 0
+    fim_oracle_total = 0
+    fim_hits: list[int] = []
     fim_l0_correct = 0
     fim_l0_total = 0
     cursor = 0
@@ -217,46 +282,48 @@ def evaluate_v3_checkpoint(
         cursor += cnt
         if not cand_scores:
             continue
-        lbl = int(r.get("label", 0))
+        lbl = _parse_label(r)
         pred = max(range(len(cand_scores)), key=lambda i: cand_scores[i])
+        hit = int(lbl >= 0 and pred == lbl)
+        fim_hits.append(hit)
         fim_total += 1
-        if pred == lbl:
-            fim_correct += 1
+        if 0 <= lbl < len(cand_scores):
+            fim_oracle_total += 1
+        fim_correct += hit
         if not str(r.get("left") or "").strip():
             fim_l0_total += 1
-            if pred == lbl:
-                fim_l0_correct += 1
+            fim_l0_correct += hit
 
     # 4. Mode 2 (CONVERT) greedy exact match & leading-space / leading-▁ / special-leak audit.
-    conv_rows = [r for r in rows if str(r.get("reading") or "").strip()][:convert_samples]
+    # Require both non-empty reading AND non-empty gold so missing-gold rows never count "" == "".
+    conv_items = [
+        (r, _resolve_gold_surface(r))
+        for r in rows
+        if str(r.get("reading") or "").strip() and _resolve_gold_surface(r)
+    ][:convert_samples]
     conv_exact = 0
+    conv_hits: list[int] = []
     conv_leading_space_bugs = 0
+    conv_special_leaks = 0
+    conv_samples_out: list[dict[str, Any]] = []
     special_id_set = ctrl_id_set | set(getattr(tokenizer, "all_special_ids", []) or [])
     with torch.inference_mode():
-        for r in conv_rows:
+        for r, gold in conv_items:
             left = str(r.get("left") or "")
             right = str(r.get("right") or "")
             reading = str(r.get("reading") or "")
-            gold = str(r.get("target") or "").strip()
-            if not gold:
-                lbl = int(r.get("label", 0))
-                cands = r.get("candidates") or []
-                gold = str(cands[lbl]) if 0 <= lbl < len(cands) else ""
 
-            # Build CONVERT prompt via the canonical v3_modes helper so max_seq_len truncation matches training.
-            full_ids, _ = build_v3_convert_ids(
+            prompt_ids, max_gen = build_v3_convert_prompt_ids(
                 tokenizer,
                 ctrl,
                 left,
                 right,
                 reading,
-                target=gold or "あ",
                 max_left_chars=V3_CONVERT_MAX_LEFT_CHARS,
                 max_right_chars=V3_CONVERT_MAX_RIGHT_CHARS,
                 max_seq_len=max_seq_len,
+                reserve_gen_tokens=32,
             )
-            prompt_ids = full_ids[: full_ids.index(ctrl.yomi_out) + 1]
-            max_gen = min(len(reading) + 4, 32, max(1, max_seq_len - len(prompt_ids)))
             cur = torch.tensor([prompt_ids], dtype=torch.long, device=device)
             gen_ids: list[int] = []
             with autocast_context(device, dtype):
@@ -268,6 +335,8 @@ def evaluate_v3_checkpoint(
                     gen_ids.append(nxt)
                     cur = torch.cat([cur, torch.tensor([[nxt]], dtype=torch.long, device=device)], dim=1)
             has_special_leak = any(i in special_id_set for i in gen_ids)
+            if has_special_leak:
+                conv_special_leaks += 1
             first_non_special = next((i for i in gen_ids if i not in special_id_set), None)
             first_piece = (
                 tokenizer.convert_ids_to_tokens(first_non_special)
@@ -278,18 +347,34 @@ def evaluate_v3_checkpoint(
             decoded = tokenizer.decode(gen_ids, skip_special_tokens=True)
             if has_leading_metaspace or decoded.startswith(" "):
                 conv_leading_space_bugs += 1
-            if (
+            is_exact = (
                 not has_special_leak
                 and not has_leading_metaspace
                 and not decoded.startswith(" ")
                 and decoded == gold
-            ):
+            )
+            conv_hits.append(int(is_exact))
+            if is_exact:
                 conv_exact += 1
+            if len(conv_samples_out) < convert_debug_samples:
+                conv_samples_out.append(
+                    {
+                        "left": left,
+                        "right": right,
+                        "reading": reading,
+                        "gold": gold,
+                        "generated": decoded,
+                        "first_piece": first_piece,
+                        "has_special_leak": has_special_leak,
+                        "exact": is_exact,
+                    }
+                )
 
     total_params = sum(p.numel() for p in model.parameters())
     size_est = estimate_v3_gguf_mib(model.config)
     return {
         "model_dir": str(model_dir),
+        "val_jsonl": str(val_jsonl),
         "total_params": total_params,
         "num_hidden_layers": int(model.config.num_hidden_layers),
         "hidden_size": int(model.config.hidden_size),
@@ -297,7 +382,11 @@ def evaluate_v3_checkpoint(
         "num_attention_heads": int(model.config.num_attention_heads),
         "num_key_value_heads": int(getattr(model.config, "num_key_value_heads", model.config.num_attention_heads)),
         **size_est,
+        "sumire_top1": sumire_top1_correct / max(1, prose_total),
+        "oracle_recall": prose_oracle_total / max(1, prose_total),
+        "oracle_total": prose_oracle_total,
         "prose_top1": prose_correct / max(1, prose_total),
+        "prose_top1_given_oracle": prose_correct / max(1, prose_oracle_total),
         "prose_correct": prose_correct,
         "prose_total": prose_total,
         "prose_no_right_top1": (
@@ -305,12 +394,89 @@ def evaluate_v3_checkpoint(
         ),
         "gold_char_nll": gold_nll_sum / max(1, gold_char_sum),
         "spm_fim_top1": fim_correct / max(1, fim_total) if fim_total else None,
+        "spm_fim_top1_given_oracle": (
+            fim_correct / max(1, fim_oracle_total) if fim_oracle_total else None
+        ),
         "spm_fim_total": fim_total,
         "spm_fim_l0_r1_top1": fim_l0_correct / max(1, fim_l0_total) if fim_l0_total else None,
         "spm_fim_l0_r1_total": fim_l0_total,
-        "convert_exact_match": conv_exact / max(1, len(conv_rows)) if conv_rows else None,
-        "convert_total": len(conv_rows),
+        "convert_exact_match": conv_exact / max(1, len(conv_items)) if conv_items else None,
+        "convert_total": len(conv_items),
         "convert_leading_space_bugs": conv_leading_space_bugs,
+        "convert_special_leaks": conv_special_leaks,
+        "convert_samples": conv_samples_out,
+        "prose_hits": prose_hits,
+        "spm_fim_hits": fim_hits,
+        "convert_hits": conv_hits,
+    }
+
+
+def evaluate_v3_gguf_prose(
+    gguf_path: str | Path,
+    val_jsonl: str | Path,
+    *,
+    cli_bin: str | Path | None = None,
+    threads: int = 4,
+    style: str = "none",
+) -> dict[str, Any]:
+    """Evaluate a quantized Nazuna v3 GGUF directly via ``ime_reranker_cli`` on ``val_jsonl``."""
+    from python.eval.scorer import ExternalCLIScorer
+
+    gpath = Path(gguf_path)
+    if not gpath.is_file():
+        raise FileNotFoundError(f"GGUF file not found: {gpath}")
+    if cli_bin is None:
+        cli_bin = Path(__file__).resolve().parents[2] / "cpp" / "build" / "ime_reranker_cli"
+    cli_path = Path(cli_bin)
+    if not cli_path.is_file():
+        raise FileNotFoundError(f"ime_reranker_cli binary not found: {cli_path}")
+
+    rows = [
+        json.loads(line)
+        for line in Path(val_jsonl).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    prose_correct = 0
+    prose_total = 0
+    oracle_total = 0
+    sumire_top1_correct = 0
+    prose_hits: list[int] = []
+
+    cmd = [str(cli_path), "-m", str(gpath), "-t", str(threads), "--mode", "prose", "--style", style]
+    with ExternalCLIScorer(cmd, alpha=0.0) as scorer:
+        for r in rows:
+            cands = [str(c) for c in (r.get("candidates") or [])]
+            if not cands:
+                continue
+            scores = scorer.score_candidates(
+                left=str(r.get("left") or ""),
+                right=str(r.get("right") or ""),
+                reading=str(r.get("reading") or ""),
+                candidates=cands,
+                style=style,
+            )
+            lbl = _parse_label(r)
+            pred = max(range(len(scores)), key=lambda i: scores[i])
+            hit = int(lbl >= 0 and pred == lbl)
+            prose_hits.append(hit)
+            prose_total += 1
+            prose_correct += hit
+            if 0 <= lbl < len(cands):
+                oracle_total += 1
+                if lbl == 0:
+                    sumire_top1_correct += 1
+
+    return {
+        "gguf_path": str(gpath),
+        "size_mib": round(gpath.stat().st_size / (1024.0 * 1024.0), 2),
+        "sumire_top1": sumire_top1_correct / max(1, prose_total),
+        "oracle_recall": oracle_total / max(1, prose_total),
+        "oracle_total": oracle_total,
+        "prose_top1": prose_correct / max(1, prose_total),
+        "prose_top1_given_oracle": prose_correct / max(1, oracle_total),
+        "prose_correct": prose_correct,
+        "prose_total": prose_total,
+        "prose_hits": prose_hits,
     }
 
 

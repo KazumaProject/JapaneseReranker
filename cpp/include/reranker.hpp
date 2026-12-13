@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -83,7 +84,7 @@ public:
         double timeout_ms = 0.0,
         const std::string & style = "");
 
-    /// Tokenize text using the loaded GGUF vocabulary (add_special=false, parse_special=true).
+    /// Tokenize text using the loaded GGUF vocabulary (add_special=false; parse_special=false on v3 models for prompt-injection immunity, true on legacy FIM models).
     std::vector<int32_t> tokenize(const std::string & text) const;
 
     int32_t vocab_size() const;
@@ -108,9 +109,11 @@ private:
     llama_batch_ext * batch_ = nullptr;
     RerankerOptions options_{};
     RerankMode effective_mode_ = RerankMode::FIM;
+    bool is_v3_model_ = false;
     int32_t pre_token_id_ = -1;
     int32_t bos_token_id_ = -1;
     int32_t unk_token_id_ = -1;
+    std::unordered_map<std::string, int32_t> v3_control_ids_;
     std::vector<int32_t> byte_token_ids_;  // size 256 when byte fallback tokens exist
 };
 

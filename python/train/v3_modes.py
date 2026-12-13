@@ -305,6 +305,69 @@ def build_v3_convert_ids(
     return ids, mask
 
 
+def build_v3_convert_prompt_ids(
+    tokenizer: PreTrainedTokenizerBase,
+    ctrl: V3ControlIds,
+    left: str,
+    right: str,
+    reading: str,
+    *,
+    style: str = "none",
+    max_left_chars: int = V3_CONVERT_MAX_LEFT_CHARS,
+    max_right_chars: int = V3_CONVERT_MAX_RIGHT_CHARS,
+    max_seq_len: int = 192,
+    reserve_gen_tokens: int = 32,
+) -> tuple[list[int], int]:
+    """Build gold-free Mode 2 (CONVERT) inference prompt ``[BOS][STYLE?]<YOMI_L>L<YOMI_R>R<YOMI_IN>reading<YOMI_OUT>``.
+
+    Reserves output budget strictly from ``reading`` / ``reserve_gen_tokens`` (never inspecting
+    ground-truth ``target``), returning ``(prompt_ids, max_gen_tokens)``.
+    """
+    style_ids = ctrl.style_token_ids(style)
+    clipped_left = clip_prose_left(left, max_left_chars)
+    clipped_right = clip_prose_right(right, max_right_chars)
+
+    left_ids = (
+        encode_prose_segment(tokenizer, clipped_left, with_dummy_prefix=True)
+        if clipped_left
+        else []
+    )
+    right_ids = (
+        encode_prose_segment(tokenizer, clipped_right, with_dummy_prefix=False)
+        if clipped_right
+        else []
+    )
+    reading_ids = (
+        encode_prose_segment(tokenizer, reading, with_dummy_prefix=True) if reading else []
+    )
+
+    overhead = 1 + len(style_ids) + 4 + 1  # BOS + style + 4 YOMI controls + END
+    budget_for_content = max(2, max_seq_len - overhead)
+    max_gen = min(max(4, len(reading) + 4), max(1, reserve_gen_tokens), max(1, budget_for_content // 2))
+    rem = max(0, budget_for_content - max_gen)
+    if len(reading_ids) > rem:
+        reading_ids = reading_ids[:rem]
+    rem = max(0, rem - len(reading_ids))
+    if len(right_ids) > rem:
+        right_ids = right_ids[:rem]
+    rem = max(0, rem - len(right_ids))
+    if len(left_ids) > rem:
+        left_ids = left_ids[-rem:] if rem > 0 else []
+
+    prompt_ids = [
+        ctrl.bos,
+        *style_ids,
+        ctrl.yomi_l,
+        *left_ids,
+        ctrl.yomi_r,
+        *right_ids,
+        ctrl.yomi_in,
+        *reading_ids,
+        ctrl.yomi_out,
+    ]
+    return prompt_ids, max(1, min(max_gen, max_seq_len - len(prompt_ids)))
+
+
 def inject_flick_typo(reading: str, rng: random.Random, *, max_edits: int = 2) -> str:
     """Apply 1..max_edits realistic 12-key Japanese flick or dakuten-omission errors to ``reading``."""
     chars = list(reading)

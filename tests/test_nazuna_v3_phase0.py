@@ -17,8 +17,9 @@ from sentencepiece import sentencepiece_model_pb2 as spm_pb2
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-from python.eval.eval_phase0_v3 import evaluate_v3_checkpoint
+from python.eval.eval_phase0_v3 import evaluate_v3_checkpoint, paired_bootstrap_diff
 from python.export.minitron_prune import (
+    MINITRON_PRESETS,
     cluster_heads_balanced,
     collect_calibration_importance,
     prune_model_minitron,
@@ -39,8 +40,10 @@ from python.train import precompute_teacher as teacher
 from python.train.prose import encode_prose_segment
 from python.train.stage15_distill import (
     Stage15Config,
+    _select_next_mode_by_deficit,
     align_prose_batch_for_kd,
     build_teacher_to_student_id,
+    compute_pure_ce_loss,
     compute_student_jsd_ce_loss,
     compute_teacher_marginal_probs,
     run_stage15_interleaved,
@@ -463,7 +466,7 @@ def test_stage15_oov_mapping_jsd_alignment_and_dual_student_step(tmp_path: Path)
     loss.backward()
     assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
 
-    # End-to-end dual-student 5:1:1 interleaved smoke run + Phase 0 evaluation smoke test.
+    # End-to-end dual-student 65:15:20 active-target-token interleaved smoke run + Phase 0.5 eval smoke test.
     conv_jsonl = tmp_path / "convert.jsonl"
     conv_rows = [
         {"left": "昨日", "right": "へ行った", "reading": "はし", "candidates": ["橋", "箸"], "label": 0},
@@ -480,25 +483,163 @@ def test_stage15_oov_mapping_jsd_alignment_and_dual_student_step(tmp_path: Path)
         output_dirs=(str(out_a), str(out_b)),
         prose_corpus_paths=(str(corpus),),
         convert_jsonl_paths=(str(conv_jsonl),),
-        target_tokens=120,
+        target_tokens=300,
         max_seq_len=64,
         batch_size=2,
-        grad_accum_cycles=1,
+        aux_batch_size=4,
+        micro_steps_per_opt=4,
+        task_target_ratios=(0.65, 0.15, 0.20),
+        task_loss_weights=(1.0, 1.0, 1.0),
         lm_head_chunk_size=16,
         log_every_steps=1,
+        save_every_tokens=0,
         save_every_steps=1,
+        keep_milestone_tokens=(150,),
         device_spec="cpu",
     )
     summary = run_stage15_interleaved(cfg)
     assert summary["opt_steps"] >= 1
     assert (out_a / "kept_ids.json").is_file()
     assert (out_b / "stage15_summary.json").is_file()
+    assert (out_a / "milestone_150" / "config.json").is_file()
+    spec = summary["loss_normalization_spec"]
+    assert spec["token_unit"] == "active_predicted_target_tokens"
+    assert spec["realized_target_token_counts"]["prose"] > 0
+    assert spec["realized_target_token_counts"]["spm_fim"] > 0
+    assert spec["realized_target_token_counts"]["convert"] > 0
+    assert len(summary["loss_history"]) >= 1
+
+    # Also verify 0-teacher pure-CONVERT mode works cleanly without loading any teacher model.
+    out_conv = tmp_path / "kd_conv_only"
+    cfg_conv = Stage15Config(
+        teacher_model="",
+        student_dirs=(str(student_a),),
+        output_dirs=(str(out_conv),),
+        prose_corpus_paths=(),
+        convert_jsonl_paths=(str(conv_jsonl),),
+        target_tokens=40,
+        max_seq_len=64,
+        batch_size=2,
+        aux_batch_size=4,
+        micro_steps_per_opt=2,
+        task_target_ratios=(0.0, 0.0, 1.0),
+        task_loss_weights=(1.0, 1.0, 1.0),
+        lm_head_chunk_size=16,
+        log_every_steps=1,
+        save_every_tokens=0,
+        save_every_steps=0,
+        resume=False,
+        device_spec="cpu",
+    )
+    conv_summary = run_stage15_interleaved(cfg_conv)
+    assert conv_summary["loss_normalization_spec"]["realized_target_token_counts"]["prose"] == 0
+    assert conv_summary["loss_normalization_spec"]["realized_target_token_counts"]["convert"] >= 40
+
+    # Verify cross-group resume mismatch is rejected loudly (prevents forged untrained checkpoints).
+    with pytest.raises(ValueError, match="resume mismatch"):
+        run_stage15_interleaved(
+            Stage15Config(
+                teacher_model="",
+                student_dirs=(str(student_a), str(student_b)),
+                output_dirs=(str(out_conv), str(tmp_path / "untrained_b")),
+                prose_corpus_paths=(),
+                convert_jsonl_paths=(str(conv_jsonl),),
+                target_tokens=40,
+                max_seq_len=64,
+                batch_size=2,
+                aux_batch_size=4,
+                micro_steps_per_opt=2,
+                task_target_ratios=(0.0, 0.0, 1.0),
+                resume=True,
+                device_spec="cpu",
+            )
+        )
+
+    # Verify eval handles label=null and missing-gold rows without crashing or counting "" == "".
+    null_eval = tmp_path / "null_eval.jsonl"
+    null_eval.write_text(
+        "\n".join(
+            [
+                json.dumps({"left": "昨日", "right": "へ行った", "reading": "はし", "candidates": ["橋", "箸"], "label": 0}, ensure_ascii=False),
+                json.dumps({"left": "", "right": "", "reading": "はし", "candidates": ["箸", "端"], "label": None}, ensure_ascii=False),
+                json.dumps({"left": "", "right": "", "reading": "すずき", "candidates": ["鈴木", "スズキ"], "label": -1}, ensure_ascii=False),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    null_res = evaluate_v3_checkpoint(out_a, null_eval, max_seq_len=64, convert_samples=10, device_spec="cpu")
+    assert null_res["prose_total"] == 3
+    assert null_res["oracle_total"] == 1
+    assert null_res["convert_total"] == 1  # Only row 0 has non-empty gold!
+    assert null_res["val_jsonl"] == str(null_eval)
 
     eval_res = evaluate_v3_checkpoint(out_a, conv_jsonl, max_seq_len=64, convert_samples=3, device_spec="cpu")
     assert 0.0 <= eval_res["prose_top1"] <= 1.0
     assert eval_res["spm_fim_l0_r1_total"] == 1
     assert eval_res["convert_total"] == 3
     assert eval_res["est_q4_k_mixed_q6_mib"] > 0
+    assert len(eval_res["prose_hits"]) == 3
+    assert len(eval_res["convert_samples"]) == 3
+
+    # Verify paired bootstrap CI helper and H4 presets.
+    pb = paired_bootstrap_diff([1, 1, 1, 0, 1, 1], [1, 0, 0, 0, 0, 1], n_resamples=400, seed=7)
+    assert pb["diff_a_minus_b"] == pytest.approx(0.5)
+    assert pb["ci95_low"] <= pb["diff_a_minus_b"] <= pb["ci95_high"]
+    assert "H4-12L" in MINITRON_PRESETS and "H4-16L" in MINITRON_PRESETS
+    assert MINITRON_PRESETS["H4-12L"].target_hidden_size == 1024
+    assert MINITRON_PRESETS["H4-16L"].target_num_heads == 8
+
+    # Verify HF-spec active-token gradient accumulation normalization:
+    # sum(loss_sum_k * (1 / N_step)) equals computing mean over the concatenated micro-batches.
+    s_model = LlamaForCausalLM.from_pretrained(student_a, dtype=torch.float32).train()
+    id_a, mask_a = build_v3_convert_ids(s_tok, ctrl, "昨日", "へ行った", "はし", "橋")
+    id_b, mask_b = build_v3_convert_ids(s_tok, ctrl, "", "を出した", "たいりょうとどけ", "退寮届")
+    max_l = max(len(id_a), len(id_b))
+    def _mk_tensor(pair):
+        ids, mk = pair
+        inp = torch.tensor([ids], dtype=torch.long)
+        att = torch.ones_like(inp)
+        sm = torch.tensor([mk], dtype=torch.bool)
+        return inp, att, sm
+
+    in1, at1, sm1 = _mk_tensor((id_a, mask_a))
+    in2, at2, sm2 = _mk_tensor((id_b, mask_b))
+    n_step = int(sm1.sum().item() + sm2.sum().item())
+    s_model.zero_grad(set_to_none=True)
+    l1, _ = compute_pure_ce_loss(s_model, in1, at1, sm1, device=torch.device("cpu"), dtype=torch.float32, reduction="sum")
+    l2, _ = compute_pure_ce_loss(s_model, in2, at2, sm2, device=torch.device("cpu"), dtype=torch.float32, reduction="sum")
+    ((l1 + l2) / float(n_step)).backward()
+    grad_accum = s_model.get_input_embeddings().weight.grad.detach().clone()
+
+    # Joint batch of both items with mean reduction must match exact token-normalized gradient.
+    s_model.zero_grad(set_to_none=True)
+    joint_in = torch.full((2, max_l), 3, dtype=torch.long)
+    joint_at = torch.zeros((2, max_l), dtype=torch.long)
+    joint_sm = torch.zeros((2, max_l - 1), dtype=torch.bool)
+    for row_i, (ids, mk) in enumerate(((id_a, mask_a), (id_b, mask_b))):
+        joint_in[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+        joint_at[row_i, : len(ids)] = 1
+        joint_sm[row_i, : len(mk)] = torch.tensor(mk, dtype=torch.bool)
+    l_joint, n_joint = compute_pure_ce_loss(
+        s_model, joint_in, joint_at, joint_sm, device=torch.device("cpu"), dtype=torch.float32, reduction="mean"
+    )
+    assert n_joint == n_step
+    l_joint.backward()
+    grad_joint = s_model.get_input_embeddings().weight.grad.detach().clone()
+    assert torch.allclose(grad_accum, grad_joint, atol=1e-5)
+
+    # Verify deficit mode scheduler converges tightly to 65:15:20 even with unequal batch sizes.
+    counts = {"prose": 0, "spm_fim": 0, "convert": 0}
+    desired = {"prose": 0.65, "spm_fim": 0.15, "convert": 0.20}
+    sizes = {"prose": 1500, "spm_fim": 160, "convert": 180}
+    for _ in range(300):
+        m = _select_next_mode_by_deficit(desired, counts)
+        counts[m] += sizes[m]
+    tot_c = sum(counts.values())
+    assert abs(counts["prose"] / tot_c - 0.65) < 0.02
+    assert abs(counts["spm_fim"] / tot_c - 0.15) < 0.02
+    assert abs(counts["convert"] / tot_c - 0.20) < 0.02
 
 
 def test_precompute_teacher_chunked_kv_parity_and_crash_resume(tmp_path: Path, monkeypatch) -> None:

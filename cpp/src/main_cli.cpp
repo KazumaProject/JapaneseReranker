@@ -16,6 +16,7 @@ void print_usage(const char * prog) {
               << "  -t, --threads <int>      CPU threads (default: 4)\n"
               << "  -ngl, --gpu-layers <int> GPU offload layers (default: 0)\n"
               << "  --alpha <float>          Default length penalty exponent (default: 0.7)\n"
+              << "  --mode <str>             Scoring mode: auto, prose, fim (default: auto)\n"
               << "  --style <str>            Default style prefix (e.g. standard, kana, formal, [表記:標準])\n"
               << "  --timeout-ms <double>    Per-request timeout in ms (0 = disabled, default: 0)\n"
               << "  --verbose                Enable llama.cpp stderr logs\n";
@@ -42,6 +43,18 @@ int main(int argc, char ** argv) {
             opts.n_gpu_layers = std::stoi(argv[++i]);
         } else if (arg == "--alpha" && i + 1 < argc) {
             default_alpha = std::stof(argv[++i]);
+        } else if (arg == "--mode" && i + 1 < argc) {
+            const std::string mode_str = argv[++i];
+            if (mode_str == "prose") {
+                opts.mode = ime::RerankMode::PROSE;
+            } else if (mode_str == "fim") {
+                opts.mode = ime::RerankMode::FIM;
+            } else if (mode_str == "auto") {
+                opts.mode = ime::RerankMode::AUTO;
+            } else {
+                std::cerr << "Unknown --mode value: " << mode_str << " (expected: auto, prose, fim)\n";
+                return 1;
+            }
         } else if (arg == "--style" && i + 1 < argc) {
             opts.default_style = argv[++i];
         } else if (arg == "--timeout-ms" && i + 1 < argc) {

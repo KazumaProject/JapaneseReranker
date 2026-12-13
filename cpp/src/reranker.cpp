@@ -147,11 +147,13 @@ FimReranker::FimReranker(FimReranker && other) noexcept
     : model_(std::exchange(other.model_, nullptr)),
       ctx_(std::exchange(other.ctx_, nullptr)),
       batch_(std::exchange(other.batch_, nullptr)),
-      options_(other.options_),
+      options_(std::move(other.options_)),
       effective_mode_(other.effective_mode_),
+      is_v3_model_(std::exchange(other.is_v3_model_, false)),
       pre_token_id_(other.pre_token_id_),
       bos_token_id_(other.bos_token_id_),
       unk_token_id_(other.unk_token_id_),
+      v3_control_ids_(std::move(other.v3_control_ids_)),
       byte_token_ids_(std::move(other.byte_token_ids_)) {}
 
 FimReranker & FimReranker::operator=(FimReranker && other) noexcept {
@@ -160,11 +162,13 @@ FimReranker & FimReranker::operator=(FimReranker && other) noexcept {
         model_ = std::exchange(other.model_, nullptr);
         ctx_ = std::exchange(other.ctx_, nullptr);
         batch_ = std::exchange(other.batch_, nullptr);
-        options_ = other.options_;
+        options_ = std::move(other.options_);
         effective_mode_ = other.effective_mode_;
+        is_v3_model_ = std::exchange(other.is_v3_model_, false);
         pre_token_id_ = other.pre_token_id_;
         bos_token_id_ = other.bos_token_id_;
         unk_token_id_ = other.unk_token_id_;
+        v3_control_ids_ = std::move(other.v3_control_ids_);
         byte_token_ids_ = std::move(other.byte_token_ids_);
     }
     return *this;
@@ -184,6 +188,8 @@ void FimReranker::unload() {
         model_ = nullptr;
     }
     effective_mode_ = RerankMode::FIM;
+    is_v3_model_ = false;
+    v3_control_ids_.clear();
     pre_token_id_ = -1;
     bos_token_id_ = -1;
     unk_token_id_ = -1;
@@ -280,16 +286,56 @@ bool FimReranker::load(const std::string & gguf_path, const RerankerOptions & op
     }
 
     pre_token_id_ = -1;
-    const auto pre_toks = tokenize("<PRE>");
-    if (pre_toks.size() == 1) {
-        const char * pre_txt = llama_vocab_get_text(vocab, pre_toks[0]);
-        if (pre_txt != nullptr && std::string(pre_txt) == "<PRE>") {
-            pre_token_id_ = pre_toks[0];
+    is_v3_model_ = false;
+    v3_control_ids_.clear();
+
+    {
+        char meta_buf[128] = {0};
+        const int32_t meta_len =
+            llama_model_meta_val_str(model_, "nazuna.v3.modes", meta_buf, sizeof(meta_buf));
+        if (meta_len > 0) {
+            is_v3_model_ = true;
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                const char * txt = llama_vocab_get_text(vocab, id);
+                if (txt == nullptr) {
+                    continue;
+                }
+                const std::string piece(txt);
+                if (piece == "<PRE>" || piece == "<SUF>" || piece == "<MID>" || piece == "<END>" ||
+                    piece == "<YOMI_L>" || piece == "<YOMI_R>" ||
+                    piece == "<YOMI_IN>" || piece == "<YOMI_OUT>" ||
+                    piece == "[表記:標準]" || piece == "[表記:かな]" || piece == "[表記:硬め]") {
+                    v3_control_ids_[piece] = id;
+                }
+            }
+            const auto it_pre = v3_control_ids_.find("<PRE>");
+            if (it_pre != v3_control_ids_.end()) {
+                pre_token_id_ = it_pre->second;
+            }
+        }
+    }
+
+    if (!is_v3_model_) {
+        const auto pre_toks = tokenize("<PRE>");
+        if (pre_toks.size() == 1) {
+            const char * pre_txt = llama_vocab_get_text(vocab, pre_toks[0]);
+            if (pre_txt != nullptr && std::string(pre_txt) == "<PRE>") {
+                pre_token_id_ = pre_toks[0];
+            }
         }
     }
 
     if (options_.mode == RerankMode::AUTO) {
-        effective_mode_ = (pre_token_id_ >= 0) ? RerankMode::FIM : RerankMode::PROSE;
+        if (is_v3_model_) {
+            effective_mode_ = RerankMode::PROSE;
+        } else {
+            effective_mode_ = (pre_token_id_ >= 0) ? RerankMode::FIM : RerankMode::PROSE;
+        }
+    } else if (is_v3_model_ && options_.mode == RerankMode::FIM) {
+        // Legacy v1/v2 FIM syntax (<PRE>...<READ>...<MID>) is incompatible with Nazuna v3 SPM-FIM.
+        // Fail loudly rather than silently scoring with literal ASCII tags.
+        unload();
+        return false;
     } else {
         effective_mode_ = options_.mode;
     }
@@ -306,7 +352,10 @@ int32_t FimReranker::vocab_size() const {
 
 namespace {
 
-std::vector<llama_token> raw_llama_tokenize(const llama_vocab * vocab, const std::string & text) {
+std::vector<llama_token> raw_llama_tokenize(
+    const llama_vocab * vocab,
+    const std::string & text,
+    bool parse_special) {
     if (text.empty()) {
         return {};
     }
@@ -320,7 +369,7 @@ std::vector<llama_token> raw_llama_tokenize(const llama_vocab * vocab, const std
         buf.data(),
         cap,
         /*add_special=*/false,
-        /*parse_special=*/true);
+        /*parse_special=*/parse_special);
 
     if (n < 0) {
         cap = -n;
@@ -332,7 +381,7 @@ std::vector<llama_token> raw_llama_tokenize(const llama_vocab * vocab, const std
             buf.data(),
             cap,
             /*add_special=*/false,
-            /*parse_special=*/true);
+            /*parse_special=*/parse_special);
     }
     if (n < 0) {
         throw std::runtime_error("llama_tokenize failed.");
@@ -351,7 +400,8 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
         return {};
     }
     const llama_vocab * vocab = llama_model_get_vocab(model_);
-    std::vector<llama_token> buf = raw_llama_tokenize(vocab, text);
+    const bool parse_special = !is_v3_model_;
+    std::vector<llama_token> buf = raw_llama_tokenize(vocab, text, parse_special);
 
     // Fast path: no unknown tokens or no byte-fallback table available.
     if (unk_token_id_ < 0 || byte_token_ids_.size() != 256 ||
@@ -370,7 +420,7 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
 
     auto flush_chunk = [&]() {
         if (!chunk.empty()) {
-            const auto part = raw_llama_tokenize(vocab, chunk);
+            const auto part = raw_llama_tokenize(vocab, chunk, parse_special);
             out.insert(out.end(), part.begin(), part.end());
             chunk.clear();
         }
@@ -378,13 +428,13 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
 
     size_t pos = 0;
     while (pos < text.size()) {
-        // Preserve FIM special tokens verbatim inside chunks (FIM mode only).
+        // Preserve FIM special tokens verbatim inside chunks (legacy FIM mode only).
         bool matched_special = false;
-        if (effective_mode_ == RerankMode::FIM) {
+        if (!is_v3_model_ && effective_mode_ == RerankMode::FIM) {
             for (const auto & sp : kSpecials) {
                 if (text.compare(pos, sp.size(), sp) == 0) {
                     flush_chunk();
-                    const auto sp_toks = raw_llama_tokenize(vocab, sp);
+                    const auto sp_toks = raw_llama_tokenize(vocab, sp, true);
                     out.insert(out.end(), sp_toks.begin(), sp_toks.end());
                     pos += sp.size();
                     matched_special = true;
@@ -401,7 +451,7 @@ std::vector<int32_t> FimReranker::tokenize(const std::string & text) const {
         decode_utf8_next(text, pos, cp);
         const std::string ch = text.substr(start, pos - start);
 
-        const auto probe = raw_llama_tokenize(vocab, ch);
+        const auto probe = raw_llama_tokenize(vocab, ch, parse_special);
         const bool is_oov =
             probe.empty() || std::find(probe.begin(), probe.end(), unk_token_id_) != probe.end();
         if (is_oov) {
@@ -586,8 +636,17 @@ ScoreResult FimReranker::score_with_metrics(
         const std::string clipped_right = clip_right_utf8(right, options_.max_prose_right_chars);
         const bool has_left = !clipped_left.empty();
 
-        const std::vector<llama_token> style_toks =
-            effective_style.empty() ? std::vector<llama_token>{} : tokenize(" " + effective_style);
+        std::vector<llama_token> style_toks;
+        if (!effective_style.empty()) {
+            if (is_v3_model_) {
+                const auto it_style = v3_control_ids_.find(effective_style);
+                if (it_style != v3_control_ids_.end()) {
+                    style_toks.push_back(it_style->second);
+                }
+            } else {
+                style_toks = tokenize(" " + effective_style);
+            }
+        }
         const size_t pinned_prefix_len = 1 + style_toks.size();
 
         prefix_tokens.push_back(bos_token_id_);
