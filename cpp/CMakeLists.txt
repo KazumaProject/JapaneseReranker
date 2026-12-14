@@ -9,8 +9,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # set -DIME_RERANKER_ENABLE_METAL=ON (or -DGGML_METAL=ON) to build with Metal acceleration on macOS.
 option(IME_RERANKER_ENABLE_METAL "Enable Apple Metal backend in llama.cpp" OFF)
 option(IME_RERANKER_ENABLE_BLAS "Enable external BLAS backend in llama.cpp (OFF avoids Accelerate threadpool contention on Apple Silicon)" OFF)
+option(IME_RERANKER_ENABLE_KLEIDIAI "Enable Arm KleidiAI CPU kernels in llama.cpp" OFF)
 if(DEFINED GGML_METAL)
     set(IME_RERANKER_ENABLE_METAL "${GGML_METAL}" CACHE BOOL "Enable Apple Metal backend in llama.cpp" FORCE)
+endif()
+if(DEFINED GGML_CPU_KLEIDIAI)
+    set(IME_RERANKER_ENABLE_KLEIDIAI "${GGML_CPU_KLEIDIAI}" CACHE BOOL "Enable Arm KleidiAI CPU kernels in llama.cpp" FORCE)
 endif()
 
 # Locate llama.cpp (pinned in configs/llama_cpp.env, overridable via -DLLAMA_CPP_DIR or ENV{LLAMA_CPP_DIR})
@@ -39,6 +43,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_BLAS "${IME_RERANKER_ENABLE_BLAS}" CACHE BOOL "" FORCE)
 set(GGML_METAL "${IME_RERANKER_ENABLE_METAL}" CACHE BOOL "" FORCE)
 set(GGML_METAL_EMBED_LIBRARY "${IME_RERANKER_ENABLE_METAL}" CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI "${IME_RERANKER_ENABLE_KLEIDIAI}" CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -78,6 +83,9 @@ target_compile_options(test_reranker PRIVATE -Wall -Wextra)
 
 add_executable(bench_reranker
     tests/bench_reranker.cpp
+)
+target_include_directories(bench_reranker PRIVATE
+    "${LLAMA_CPP_DIR}/vendor"
 )
 target_link_libraries(bench_reranker PRIVATE ime_reranker)
 target_compile_options(bench_reranker PRIVATE -Wall -Wextra)

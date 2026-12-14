@@ -538,8 +538,19 @@ def morphemes_to_ime_reading_with_abbrevs(morphemes: Sequence[Any]) -> str | Non
             return None
         if surf in ("、", "。", "？", "！", "・"):
             out.append(surf)
-        else:
-            out.append(kata_to_hira(rf))
+            i += 1
+            continue
+        # Reject Sudachi symbol/whitespace pseudo-readings (e.g. '♪', ':', '←', ' ' -> 'キゴウ'/'クウハク').
+        pos0 = (
+            morphemes[i].part_of_speech()[0]
+            if hasattr(morphemes[i], "part_of_speech") and morphemes[i].part_of_speech()
+            else ""
+        )
+        if pos0 in ("補助記号", "記号", "空白") or surf.isspace():
+            return None
+        if rf in ("キゴウ", "クウハク") and surf not in ("記号", "空白"):
+            return None
+        out.append(kata_to_hira(rf))
         i += 1
 
     joined = "".join(out)

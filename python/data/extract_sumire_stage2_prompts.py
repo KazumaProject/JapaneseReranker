@@ -148,12 +148,18 @@ def morphemes_to_ime_reading(morphemes) -> str | None:
         rf = m.reading_form()
         if not rf:
             return None
-        hira = kata_to_hira(rf)
         # Preserve punctuation verbatim if standard Japanese punctuation.
         if surf in ("、", "。", "？", "！", "・"):
             out.append(surf)
-        else:
-            out.append(hira)
+            continue
+        # Reject Sudachi symbol/whitespace pseudo-readings (e.g. '♪', ':', '←', ' ' -> 'キゴウ'/'クウハク').
+        pos0 = m.part_of_speech()[0] if hasattr(m, "part_of_speech") and m.part_of_speech() else ""
+        if pos0 in ("補助記号", "記号", "空白") or surf.isspace():
+            return None
+        if rf in ("キゴウ", "クウハク") and surf not in ("記号", "空白"):
+            return None
+        hira = kata_to_hira(rf)
+        out.append(hira)
     joined = "".join(out)
     if not _PURE_JA_READING_RE.match(joined):
         return None

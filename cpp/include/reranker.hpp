@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -20,8 +21,8 @@ enum class RerankMode : int32_t {
 struct RerankerOptions {
     int32_t n_threads = 4;
     int32_t n_gpu_layers = 0;
-    int32_t n_ctx = 1024;
-    int32_t n_batch = 512;
+    int32_t n_ctx = 384;
+    int32_t n_batch = 192;
     int32_t n_seq_max = 16;
     int32_t max_seq_len = 192;
     int32_t max_left_chars = 64;
@@ -30,13 +31,31 @@ struct RerankerOptions {
     RerankMode mode = RerankMode::AUTO;
     std::string default_style;
     bool quiet_logs = true;
+    /// True (default): Sumire production fast path (common_c hoisting + Prefix-Tree Trie + persistent KV).
+    /// False: Exact sequential single-candidate double-LSE reference path (for Phase 0.6a parity audit).
+    bool use_fast_trie_path = true;
+    /// When true, clears persistent KV cache before every score() call (for cold-cache benchmarking).
+    bool disable_kv_reuse = false;
+};
+
+struct ScoreBreakdown {
+    double tokenize_ms = 0.0;
+    double prefix_decode_ms = 0.0;
+    double trie_decode_ms = 0.0;
+    double lse_ms = 0.0;
+    int32_t decode_tokens = 0;
+    int32_t cached_tokens = 0;
+    int32_t tree_tokens = 0;
+    bool used_fast_path = false;
 };
 
 struct ScoreResult {
     std::vector<float> scores;
+    std::vector<int32_t> token_lengths;
+    std::vector<int32_t> byte_fallback_counts;
     double elapsed_ms = 0.0;
     bool timed_out = false;
-    std::vector<int32_t> token_lengths;
+    ScoreBreakdown breakdown{};
 };
 
 class FimReranker {
@@ -59,12 +78,12 @@ public:
     /// Release model, context, and batch resources.
     void unload();
 
+    /// Clear persistent KV cache state explicitly (useful for cold vs warm benchmarks).
+    void clear_kv_cache();
+
     bool is_loaded() const { return model_ != nullptr && ctx_ != nullptr; }
 
-    /// Score all candidates using shared-prefix KV cache (seq_id=0 -> seq_id=1..K) and
-    /// return length-normalized log-likelihoods: (1 / |c_k|^alpha) * sum log P(c_k).
-    /// When ``style`` is empty, falls back to ``options_.default_style``; pass ``"none"`` to
-    /// explicitly force untagged neutral scoring even when ``default_style`` is set.
+    /// Score all candidates using shared-prefix Trie + persistent KV cache.
     std::vector<float> score(
         const std::string & left,
         const std::string & right,
@@ -73,8 +92,7 @@ public:
         float length_penalty = 0.7f,
         const std::string & style = "");
 
-    /// Score candidates with timing metadata and optional timeout_ms (> 0 enables deadline abort).
-    /// When timed out, returns timed_out=true and falls back to monotonic baseline order scores.
+    /// Score candidates with timing/breakdown metadata, optional timeout_ms, and cooperative cancel.
     ScoreResult score_with_metrics(
         const std::string & left,
         const std::string & right,
@@ -82,14 +100,18 @@ public:
         const std::vector<std::string> & candidates,
         float length_penalty = 0.7f,
         double timeout_ms = 0.0,
-        const std::string & style = "");
+        const std::string & style = "",
+        const std::atomic<int64_t> * cancel_revision = nullptr,
+        int64_t expected_revision = 0);
 
-    /// Tokenize text using the loaded GGUF vocabulary (add_special=false; parse_special=false on v3 models for prompt-injection immunity, true on legacy FIM models).
+    /// Tokenize text using the loaded GGUF vocabulary (parse_special=!is_v3_model_).
     std::vector<int32_t> tokenize(const std::string & text) const;
 
     int32_t vocab_size() const;
     int32_t n_threads() const { return options_.n_threads; }
+    void set_n_threads(int32_t n_threads);
     RerankMode effective_mode() const { return effective_mode_; }
+    bool is_v3_model() const { return is_v3_model_; }
 
     /// Normalize a style alias or extensible prefix tag (e.g. "standard" -> "[表記:標準]").
     static std::string normalize_style_prefix(const std::string & style);
@@ -115,6 +137,14 @@ private:
     int32_t unk_token_id_ = -1;
     std::unordered_map<std::string, int32_t> v3_control_ids_;
     std::vector<int32_t> byte_token_ids_;  // size 256 when byte fallback tokens exist
+    std::vector<uint8_t> is_byte_token_;   // size n_vocab: 1 for <0x00>..<0xFF> byte fallback tokens
+    struct CachedLogitRow {
+        std::vector<float> logits;
+        double lse = 0.0;
+        bool valid = false;
+    };
+    std::vector<int32_t> cached_seq0_tokens_;
+    std::vector<CachedLogitRow> cached_seq0_rows_;
 };
 
 }  // namespace ime
