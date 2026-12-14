@@ -14,7 +14,6 @@ import math
 import os
 import random
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -711,7 +710,7 @@ def main():
         history.append({"epoch": ep, "loss": ep_loss / max(1, ep_steps), "elapsed_s": elapsed, "val": val_res})
         if pure_t1 > best_val_top1:
             best_val_top1 = pure_t1
-            torch.save({"model": model.state_dict(), "cfg": asdict(cfg), "val": val_res}, best_ckpt)
+            torch.save({"model": model.state_dict(), "cfg": dict(cfg), "val": val_res}, best_ckpt)
             with open(args.out_dir / f"{run_name}_val_bf16_scores.jsonl", "w", encoding="utf-8") as fs:
                 for idx_s, (sc_s, lb_s) in enumerate(zip(raw_scores_ep, raw_labels_ep)):
                     fs.write(json.dumps({"idx": idx_s, "label": lb_s, "scores": sc_s}) + "\n")
