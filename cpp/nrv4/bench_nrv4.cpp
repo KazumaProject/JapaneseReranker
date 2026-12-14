@@ -73,6 +73,7 @@ struct Req {
     std::string left;
     std::string right;
     std::vector<std::string> candidates;
+    std::vector<float> viterbi_costs;
 };
 
 std::vector<Req> make_synthetic_k(int32_t k_count) {
@@ -124,6 +125,15 @@ std::vector<Req> load_jsonl(const std::string & path, int32_t limit) {
         for (const auto & c : j["candidates"]) {
             if (c.is_string()) r.candidates.push_back(c.get<std::string>());
         }
+        if (j.contains("viterbi_costs") && j["viterbi_costs"].is_array()) {
+            for (const auto & v : j["viterbi_costs"]) {
+                if (v.is_number()) r.viterbi_costs.push_back(v.get<float>());
+            }
+        } else if (j.contains("viterbi_scores") && j["viterbi_scores"].is_array()) {
+            for (const auto & v : j["viterbi_scores"]) {
+                if (v.is_number()) r.viterbi_costs.push_back(-v.get<float>());
+            }
+        }
         if (!r.candidates.empty()) {
             out.push_back(std::move(r));
             if (limit > 0 && static_cast<int32_t>(out.size()) >= limit) break;
@@ -145,6 +155,7 @@ int main(int argc, char ** argv) {
     bool warm_cache = false;
     bool skip_crc = false;
     std::string kernel_str = "auto";
+    std::string out_scores_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -154,6 +165,7 @@ int main(int argc, char ** argv) {
         else if (a == "--warmup" && i + 1 < argc) warmup = std::stoi(argv[++i]);
         else if (a == "--num-candidates" && i + 1 < argc) num_cands = std::stoi(argv[++i]);
         else if (a == "--jsonl" && i + 1 < argc) jsonl_path = argv[++i];
+        else if (a == "--out-scores" && i + 1 < argc) out_scores_path = argv[++i];
         else if (a == "--cold") cold = true;
         else if (a == "--warm") warm_cache = true;
         else if (a == "--skip-crc") skip_crc = true;
@@ -192,19 +204,51 @@ int main(int argc, char ** argv) {
         (void)ranker.score(r.left, r.right, r.candidates, /*style_id=*/1);
     }
 
-    std::vector<double> lats, tok_ms, ctx_ms, cand_ms;
+    std::vector<double> lats, tok_ms, ctx_ms, cand_ms, bb_ms, hd_ms, fus_ms;
     lats.reserve(static_cast<size_t>(iters));
     double sum_ctx_tok = 0.0, sum_trie = 0.0, sum_sub = 0.0;
     int32_t hits = 0, overflows = 0;
 
+    std::ofstream out_scores_f;
+    if (!out_scores_path.empty()) {
+        out_scores_f.open(out_scores_path);
+        if (!out_scores_f) {
+            std::cerr << "Failed to open --out-scores: " << out_scores_path << "\n";
+            return 3;
+        }
+    }
+
+    volatile float sink_fused = 0.0f;
+    (void)sink_fused;
     for (int32_t it = 0; it < iters; ++it) {
         if (cold) ranker.invalidate_context_cache();
         const auto & r = reqs[static_cast<size_t>(it) % reqs.size()];
         const auto m = ranker.score(r.left, r.right, r.candidates, /*style_id=*/1);
+        const auto tf0 = Clock::now();
+        if (!r.viterbi_costs.empty() && r.viterbi_costs.size() >= m.scores.size()) {
+            float min_v = r.viterbi_costs[0];
+            for (size_t k = 1; k < m.scores.size(); ++k) {
+                if (r.viterbi_costs[k] < min_v) min_v = r.viterbi_costs[k];
+            }
+            float best_s = -1e30f;
+            for (size_t k = 0; k < m.scores.size(); ++k) {
+                const float f = m.scores[k] - 1.5f * ((r.viterbi_costs[k] - min_v) / 1000.0f);
+                if (f > best_s) best_s = f;
+            }
+            sink_fused = best_s;
+        }
+        const double f_ms = std::chrono::duration<double, std::milli>(Clock::now() - tf0).count();
+        if (out_scores_f) {
+            nlohmann::json row = {{"idx", it}, {"scores", m.scores}, {"elapsed_ms", m.elapsed_ms}};
+            out_scores_f << row.dump() << "\n";
+        }
         lats.push_back(m.elapsed_ms);
         tok_ms.push_back(m.tokenize_ms);
         ctx_ms.push_back(m.context_ms);
         cand_ms.push_back(m.candidate_ms);
+        bb_ms.push_back(m.backbone_ms);
+        hd_ms.push_back(m.head_ms);
+        fus_ms.push_back(f_ms);
         sum_ctx_tok += m.ctx_tokens;
         sum_trie += m.total_trie_nodes;
         sum_sub += m.sub_batches;
@@ -235,6 +279,9 @@ int main(int argc, char ** argv) {
         {"avg_tok_ms", avg(tok_ms)},
         {"avg_ctx_ms", avg(ctx_ms)},
         {"avg_cand_ms", avg(cand_ms)},
+        {"avg_backbone_ms", avg(bb_ms)},
+        {"avg_head_ms", avg(hd_ms)},
+        {"avg_fusion_ms", avg(fus_ms)},
         {"avg_ctx_tokens", sum_ctx_tok / n},
         {"avg_trie_nodes", sum_trie / n},
         {"avg_sub_batches", sum_sub / n},

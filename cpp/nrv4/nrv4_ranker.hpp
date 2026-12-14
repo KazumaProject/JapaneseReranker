@@ -67,6 +67,8 @@ struct ScoreMetrics {
     double tokenize_ms = 0.0;
     double context_ms = 0.0;
     double candidate_ms = 0.0;
+    double backbone_ms = 0.0;
+    double head_ms = 0.0;
     bool context_cache_hit = false;
     bool timed_out = false;
     bool fallback_overflow = false;
@@ -207,9 +209,19 @@ private:
     std::vector<CtxLayerView> ctx_layers_;
     std::vector<CandLayerView> cand_layers_;
     const float * final_norm_ = nullptr;
-    const float * w_score_ = nullptr;        // [H]
-    const float * e_style_head_ = nullptr;   // [n_styles, H]
+    const float * w_score_ = nullptr;        // [H] (v1 head)
+    const float * e_style_head_ = nullptr;   // [n_styles, H] (v1 head)
     float b_score_ = 0.0f;
+
+    // SN-TCDR head views (NRV4 flag 0x02)
+    bool is_sn_tcdr_ = false;
+    bool has_out_proj_ = false;
+    QuantLinearView w_out_proj_;             // [d_emb, H] when H != d_emb
+    const float * vocab_bias_ = nullptr;     // [V]
+    const float * logz_w1_ = nullptr;        // [32, H]
+    const float * logz_b1_ = nullptr;        // [32]
+    const float * logz_w2_ = nullptr;        // [32]
+    float logz_b2_ = 0.0f;
 
     // Precomputed RoPE cos/sin tables [max_pos, d_head/2]
     std::vector<float> rope_cos_;

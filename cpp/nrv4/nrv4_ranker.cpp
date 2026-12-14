@@ -762,11 +762,31 @@ bool DirectNeuralRanker::init_from_mapped_memory(const uint8_t * base, size_t le
     }
 
     final_norm_ = take_f32(H);
-    w_score_ = take_f32(H);
-    e_style_head_ = take_f32(static_cast<size_t>(hdr_.n_styles) * H);
-    const float * b_ptr = take_f32(1);
-    if (!final_norm_ || !w_score_ || !e_style_head_ || !b_ptr) return false;
-    b_score_ = *b_ptr;
+    if (!final_norm_) return false;
+    is_sn_tcdr_ = (hdr_.flags & 0x02u) != 0u;
+    has_out_proj_ = false;
+    if (is_sn_tcdr_) {
+        if (H != D) {
+            has_out_proj_ = true;
+            if (!take_linear(w_out_proj_, H, D)) return false;
+        }
+        vocab_bias_ = take_f32(hdr_.vocab_size);
+        logz_w1_ = take_f32(32u * H);
+        logz_b1_ = take_f32(32u);
+        logz_w2_ = take_f32(32u);
+        const float * lb2 = take_f32(1u);
+        if (!vocab_bias_ || !logz_w1_ || !logz_b1_ || !logz_w2_ || !lb2) return false;
+        logz_b2_ = *lb2;
+        w_score_ = nullptr;
+        e_style_head_ = nullptr;
+        b_score_ = 0.0f;
+    } else {
+        w_score_ = take_f32(H);
+        e_style_head_ = take_f32(static_cast<size_t>(hdr_.n_styles) * H);
+        const float * b_ptr = take_f32(1);
+        if (!w_score_ || !e_style_head_ || !b_ptr) return false;
+        b_score_ = *b_ptr;
+    }
 
     // Precompute RoPE tables
     const uint32_t d_head = H / hdr_.n_heads;
@@ -1059,10 +1079,13 @@ ScoreMetrics DirectNeuralRanker::score(
         std::vector<std::pair<int32_t, int32_t>> children;
     };
 
-    // Precompute effective style scoring vector w_eff = w_score + e_style_head[style_id]
-    std::vector<float> w_eff(H);
-    const float * es = e_style_head_ + static_cast<size_t>(style_id) * H;
-    for (uint32_t j = 0; j < H; ++j) w_eff[j] = w_score_[j] + es[j];
+    // Precompute effective style scoring vector w_eff = w_score + e_style_head[style_id] (v1 head only)
+    std::vector<float> w_eff;
+    if (!is_sn_tcdr_) {
+        w_eff.resize(H);
+        const float * es = e_style_head_ + static_cast<size_t>(style_id) * H;
+        for (uint32_t j = 0; j < H; ++j) w_eff[j] = w_score_[j] + es[j];
+    }
 
     size_t cand_cursor = 0;
     while (cand_cursor < K) {
@@ -1137,6 +1160,7 @@ ScoreMetrics DirectNeuralRanker::score(
 
         embed_tokens(trie_toks.data(), N);
 
+        const auto t_bb0 = Clock::now();
         for (uint16_t l = 0; l < hdr_.l_cand; ++l) {
             if (is_cancelled(cancel_revision, expected_revision, has_deadline, deadline)) {
                 out.timed_out = true;
@@ -1232,21 +1256,64 @@ ScoreMetrics DirectNeuralRanker::score(
             run_linear_int8(buf_ffn_, N, ly.w_down, buf_o_);
             add_residual_inplace(buf_x_, buf_o_, static_cast<size_t>(N) * H);
         }
+        const auto t_hd0 = Clock::now();
+        out.backbone_ms += std::chrono::duration<double, std::milli>(t_hd0 - t_bb0).count();
 
-        // 3d. Final RMSNorm + overflow-safe non-positive delta_v + path sum * score_scale
+        // 3d. Final RMSNorm + scoring head
         rms_norm(buf_x_, final_norm_, N, H, hdr_.rms_norm_eps, buf_norm_);
         std::vector<float> path_sum(static_cast<size_t>(N), 0.0f);
-        for (int32_t u = 1; u < N; ++u) {
-            const float * zu = buf_norm_ + static_cast<size_t>(u) * H;
-            const float logit = dot_f32(w_eff.data(), zu, H) + b_score_;
-            const float delta = neg_softplus(logit);
-            path_sum[static_cast<size_t>(u)] =
-                path_sum[static_cast<size_t>(nodes[static_cast<size_t>(u)].parent)] + delta;
+        if (is_sn_tcdr_) {
+            const float * u_base = buf_norm_;
+            if (has_out_proj_) {
+                run_linear_int8(buf_norm_, N, w_out_proj_, buf_emb_tmp_);
+                u_base = buf_emb_tmp_;
+            }
+            std::vector<float> logz(static_cast<size_t>(N), 0.0f);
+            float lz_hid[32];
+            for (int32_t u = 0; u < N; ++u) {
+                const float * hu = buf_norm_ + static_cast<size_t>(u) * H;
+                for (int32_t j = 0; j < 32; ++j) {
+                    lz_hid[j] = dot_f32(logz_w1_ + static_cast<size_t>(j) * H, hu, H) + logz_b1_[j];
+                }
+                gelu_inplace(lz_hid, 32);
+                logz[static_cast<size_t>(u)] = dot_f32(logz_w2_, lz_hid, 32) + logz_b2_;
+            }
+            auto eval_sn_tok = [&](int32_t node_idx, int32_t target_tok) -> float {
+                const uint32_t tid = (target_tok >= 0 && static_cast<uint32_t>(target_tok) < hdr_.vocab_size)
+                                         ? static_cast<uint32_t>(target_tok)
+                                         : static_cast<uint32_t>(kTokUnk);
+                const float * uv = u_base + static_cast<size_t>(node_idx) * D;
+                const int8_t * ew = emb_weights_ + static_cast<size_t>(tid) * D;
+                float acc = 0.0f;
+                for (uint32_t d = 0; d < D; ++d) {
+                    acc += uv[d] * static_cast<float>(ew[d]);
+                }
+                return acc * emb_scales_[tid] + vocab_bias_[tid] - logz[static_cast<size_t>(node_idx)];
+            };
+            for (int32_t u = 1; u < N; ++u) {
+                const int32_t par = nodes[static_cast<size_t>(u)].parent;
+                path_sum[static_cast<size_t>(u)] =
+                    path_sum[static_cast<size_t>(par)] + eval_sn_tok(par, nodes[static_cast<size_t>(u)].token);
+            }
+            for (size_t i = 0; i < batch_cands.size(); ++i) {
+                const int32_t leaf = batch_leaf[i];
+                out.scores[batch_cands[i]] =
+                    (path_sum[static_cast<size_t>(leaf)] + eval_sn_tok(leaf, kTokEos)) * hdr_.score_scale;
+            }
+        } else {
+            for (int32_t u = 1; u < N; ++u) {
+                const float * zu = buf_norm_ + static_cast<size_t>(u) * H;
+                const float logit = dot_f32(w_eff.data(), zu, H) + b_score_;
+                const float delta = neg_softplus(logit);
+                path_sum[static_cast<size_t>(u)] =
+                    path_sum[static_cast<size_t>(nodes[static_cast<size_t>(u)].parent)] + delta;
+            }
+            for (size_t i = 0; i < batch_cands.size(); ++i) {
+                out.scores[batch_cands[i]] =
+                    path_sum[static_cast<size_t>(batch_leaf[i])] * hdr_.score_scale;
+            }
         }
-        for (size_t i = 0; i < batch_cands.size(); ++i) {
-            out.scores[batch_cands[i]] =
-                path_sum[static_cast<size_t>(batch_leaf[i])] * hdr_.score_scale;
-        }
+        out.head_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_hd0).count();
     }
 
     out.candidate_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_cand0).count();
