@@ -21,6 +21,7 @@ import math
 import random
 import time
 from collections import defaultdict
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -277,7 +278,7 @@ def main():
             loss_acc = 0.0
 
     args.out_ckpt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": model.state_dict(), "cfg": cfg, "steps": args.steps}, args.out_ckpt)
+    torch.save({"model": model.state_dict(), "cfg": asdict(cfg), "steps": args.steps}, args.out_ckpt)
     print(f"Saved Span-Infill checkpoint: {args.out_ckpt}")
 
 
