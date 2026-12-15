@@ -312,23 +312,24 @@ class CompressedSNLM(nn.Module):
     def forward_lm(self, input_ids: torch.Tensor, targets: torch.Tensor, sn_lambda: float = 0.15) -> dict[str, torch.Tensor]:
         """Causal LM loss + exact logSumExp MSE supervision for SN-Head."""
         h, _ = self.forward_hidden(input_ids)
-        valid = targets != -100
-        h_v = h[valid].float()
-        y_v = targets[valid]
-        out_w = self.output_head_emb().full_weight().float()
-        logits = F.linear(h_v, out_w)
-        ce = F.cross_entropy(logits, y_v)
-        exact_lse = torch.logsumexp(logits, dim=-1)
-        pred_lse = self.predict_logz(h_v)
-        sn_mse = F.mse_loss(pred_lse, exact_lse)
-        return {
-            "loss": ce + sn_lambda * sn_mse,
-            "ce": ce.detach(),
-            "sn_mse": sn_mse.detach(),
-            "sn_mae": (pred_lse - exact_lse).detach().abs().mean(),
-            "logits": logits,
-            "exact_lse": exact_lse.detach(),
-        }
+        with torch.amp.autocast(device_type=input_ids.device.type, enabled=False):
+            valid = targets != -100
+            h_v = h[valid].float()
+            y_v = targets[valid]
+            out_w = self.output_head_emb().full_weight().float()
+            logits = F.linear(h_v, out_w)
+            ce = F.cross_entropy(logits, y_v)
+            exact_lse = torch.logsumexp(logits, dim=-1)
+            pred_lse = self.predict_logz(h_v)
+            sn_mse = F.mse_loss(pred_lse, exact_lse)
+            return {
+                "loss": ce + sn_lambda * sn_mse,
+                "ce": ce.detach(),
+                "sn_mse": sn_mse.detach(),
+                "sn_mae": (pred_lse - exact_lse).detach().abs().mean(),
+                "logits": logits,
+                "exact_lse": exact_lse.detach(),
+            }
 
     def score_candidates_batch(
         self,
@@ -376,32 +377,34 @@ class CompressedSNLM(nn.Module):
             h_all = h_last_pref
 
         o_emb = self.output_head_emb()
-        if mode == "sn":
-            num = o_emb.target_dot(h_all.float(), c_in)
-            logz = self.predict_logz(h_all)
-            step = (num - logz) * c_mask.float()
-            return step.sum(dim=-1), None
+        # Run scoring head strictly in FP32 (autocast disabled) to avoid BF16/FP32 dtype mismatches!
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            if mode == "sn":
+                num = o_emb.target_dot(h_all.float(), c_in).float()
+                logz = self.predict_logz(h_all.float()).float()
+                step = (num - logz) * c_mask.float()
+                return step.sum(dim=-1), None
 
-        # Exact softmax (or both)
-        h_flat = h_all[c_mask].float()
-        y_flat = c_in[c_mask]
-        out_w = o_emb.full_weight().float()
-        logits = F.linear(h_flat, out_w)
-        exact_lse = torch.logsumexp(logits, dim=-1)
-        num_flat = o_emb.target_dot(h_flat, y_flat)
-        step_ex = torch.zeros((K, max_c), dtype=torch.float32, device=device)
-        step_ex[c_mask] = num_flat - exact_lse
-        sc_ex = step_ex.sum(dim=-1)
-        if mode == "exact":
-            return sc_ex, None
+            # Exact softmax (or both)
+            h_flat = h_all[c_mask].float()
+            y_flat = c_in[c_mask]
+            out_w = o_emb.full_weight().float()
+            logits = F.linear(h_flat, out_w)
+            exact_lse = torch.logsumexp(logits, dim=-1).float()
+            num_flat = o_emb.target_dot(h_flat, y_flat).float()
+            step_ex = torch.zeros((K, max_c), dtype=torch.float32, device=device)
+            step_ex[c_mask] = (num_flat - exact_lse).float()
+            sc_ex = step_ex.sum(dim=-1)
+            if mode == "exact":
+                return sc_ex, None
 
-        # mode == 'both'
-        pred_lse = self.predict_logz(h_flat)
-        step_sn = torch.zeros((K, max_c), dtype=torch.float32, device=device)
-        step_sn[c_mask] = num_flat - pred_lse
-        sc_sn = step_sn.sum(dim=-1)
-        mae = (pred_lse - exact_lse).abs().mean()
-        return (sc_sn, sc_ex), mae
+            # mode == 'both'
+            pred_lse = self.predict_logz(h_flat).float()
+            step_sn = torch.zeros((K, max_c), dtype=torch.float32, device=device)
+            step_sn[c_mask] = (num_flat - pred_lse).float()
+            sc_sn = step_sn.sum(dim=-1)
+            mae = (pred_lse - exact_lse).abs().mean()
+            return (sc_sn, sc_ex), mae
 
 
 # ---------------------------------------------------------------------------
@@ -1030,10 +1033,14 @@ def main():
     ap.add_argument("--anthy-left-jsonl", default="")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--device", default="auto", help="auto|cuda|mps|cpu")
     args = ap.parse_args()
 
     set_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    else:
+        device = torch.device(args.device)
     hf_dir = Path(args.hf_dir)
     sp = spm.SentencePieceProcessor(model_file=str(hf_dir / "tokenizer.model"))
     out_dir = Path(args.out_dir)

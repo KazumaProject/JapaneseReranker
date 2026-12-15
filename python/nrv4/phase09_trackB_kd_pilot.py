@@ -338,13 +338,14 @@ def compute_method_loss(
         if not t_nm.any():
             # Fallback if no-ctx teacher scores not provided: distill centered candidate variance
             return listwise_kd_loss(temp=1.5)
-        ectx_ids = batch["ectx_ids"][t_nm].to(device)
-        ectx_mask = batch["ectx_mask"][t_nm].to(device)
+        ectx_ids = batch["ectx_ids"].to(device)[t_nm]
+        ectx_mask = batch["ectx_mask"].to(device)[t_nm]
+        t_noctx_dev = batch["t_noctx"].to(device)
         pm = pool_mask[t_nm]
         s_ctx = scores[t_nm]
         s_noctx = model.score_pools(ectx_ids, ectx_mask, cand_ids[t_nm], cand_mask[t_nm], mode="sn")
         s_delta = s_ctx - s_noctx
-        t_delta = t_scores[t_nm] - batch["t_noctx"][t_nm].to(device)
+        t_delta = t_scores[t_nm] - t_noctx_dev[t_nm]
         # Center deltas per pool (ranking depends only on relative delta across candidates)
         cnt = pm.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
         s_d = (s_delta - (s_delta * pm.float()).sum(dim=-1, keepdim=True) / cnt) * pm.float()
@@ -439,9 +440,13 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--tag", default="pilot")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--device", default="auto", help="auto|cuda|mps|cpu")
     args = ap.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    else:
+        device = torch.device(args.device)
     sp = spm.SentencePieceProcessor(model_file=args.tokenizer)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -527,6 +532,8 @@ def main():
         eval_res["elapsed_sec"] = round(time.time() - mt0, 1)
         eval_res["epoch_history"] = ep_logs
         report["methods"][method] = eval_res
+        # Persist incremental progress after every method so results are never lost
+        (out_dir / f"phase09_trackB_{args.tag}_partial.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
         v1_s = eval_res.get("AJIMEE_v1", {}).get("calib_fused", {}).get("top1_pct", -1.0)
         v2_s = eval_res.get("AJIMEE_v2_ALL", {}).get("calib_fused", {}).get("top1_pct", -1.0)
