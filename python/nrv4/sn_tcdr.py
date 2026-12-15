@@ -484,6 +484,70 @@ class SNTCDRModel(nn.Module):
         return file_size
 
 
+def get_gpu_telemetry(device: torch.device) -> dict[str, float | None]:
+    peak_vram_gb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 3)
+        if device.type == "cuda"
+        else None
+    )
+    gpu_util = None
+    if device.type == "cuda":
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=2,
+            ).strip()
+            gpu_util = float(out.splitlines()[0])
+        except Exception:
+            gpu_util = None
+    return {"peak_vram_gb": peak_vram_gb, "gpu_util_pct": gpu_util}
+
+
+class FlatTokenCorpus:
+    """Memory-efficient flat int32 + int64 offsets corpus (supports fast .npz caching)."""
+
+    def __init__(self, tokens: np.ndarray, offsets: np.ndarray):
+        self.tokens = tokens
+        self.offsets = offsets
+        self.n = len(offsets) - 1
+
+    def __len__(self) -> int:
+        return self.n
+
+    def get_line(self, idx: int) -> list[int]:
+        s = int(self.offsets[idx])
+        e = int(self.offsets[idx + 1])
+        return self.tokens[s:e].tolist()
+
+    @classmethod
+    def from_file_or_cache(
+        cls, corpus_path: Path, sp: spm.SentencePieceProcessor, max_lines: int = 0, cache_path: Path | None = None
+    ) -> "FlatTokenCorpus":
+        if cache_path is not None and cache_path.is_file() and max_lines == 0:
+            z = np.load(cache_path)
+            return cls(z["tokens"], z["offsets"])
+        toks_chunks: list[int] = []
+        offs: list[int] = [0]
+        with open(corpus_path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if len(s) < 6:
+                    continue
+                ids = sp.encode(s, out_type=int)
+                if len(ids) >= 4:
+                    toks_chunks.extend(ids)
+                    offs.append(len(toks_chunks))
+                    if max_lines > 0 and (len(offs) - 1) >= max_lines:
+                        break
+        tokens = np.asarray(toks_chunks, dtype=np.int32)
+        offsets = np.asarray(offs, dtype=np.int64)
+        if cache_path is not None and max_lines == 0:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(cache_path, tokens=tokens, offsets=offsets)
+        return cls(tokens, offsets)
+
+
 def load_clean_token_lines(corpus_path: Path, sp: spm.SentencePieceProcessor, max_lines: int = 0) -> list[list[int]]:
     toks_list: list[list[int]] = []
     with open(corpus_path, "r", encoding="utf-8") as f:
@@ -500,17 +564,21 @@ def load_clean_token_lines(corpus_path: Path, sp: spm.SentencePieceProcessor, ma
 
 
 def sample_lm_span_batch(
-    tok_lines: list[list[int]],
+    tok_lines: list[list[int]] | FlatTokenCorpus,
     cursor: int,
     batch_size: int,
     rng: random.Random,
     max_ctx_len: int = 128,
     max_span_len: int = 48,
+    perm: np.ndarray | None = None,
 ) -> tuple[dict[str, torch.Tensor], int]:
     ctxs, cins, ctgts = [], [], []
     n = len(tok_lines)
+    is_flat = isinstance(tok_lines, FlatTokenCorpus)
     for _ in range(batch_size):
-        ids = tok_lines[cursor % n]
+        raw_i = cursor % n
+        idx = int(perm[raw_i]) if perm is not None else raw_i
+        ids = tok_lines.get_line(idx) if is_flat else tok_lines[idx]
         cursor += 1
         L = len(ids)
         span_len = rng.randint(min(3, L), min(L, max_span_len))
@@ -721,6 +789,7 @@ def evaluate_sn_and_exact(
         per_item = []
         by_rlen = {k: [0, 0] for k in ("<=7", "8-15", "16-25", ">25")}
         by_tlen = {k: [0, 0] for k in ("<=4", "5-8", "9-12", ">12")}
+        by_dom: dict[str, list[int]] = {}
         for r, s, v, y in zip(val_raw_rows, sc_list, vits_all, labels_all):
             if y < 0 or y >= len(s):
                 per_item.append(0)
@@ -748,6 +817,12 @@ def evaluate_sn_and_exact(
             by_tlen[tb][0] += ok
             by_tlen[tb][1] += 1
 
+            dom = str(r.get("bucket") or "general")
+            if dom not in by_dom:
+                by_dom[dom] = [0, 0]
+            by_dom[dom][0] += ok
+            by_dom[dom][1] += 1
+
         res = {
             "beta": beta,
             "top1_all": round(100.0 * hits / max(1, n_total), 2),
@@ -755,11 +830,13 @@ def evaluate_sn_and_exact(
             "top5_all": round(100.0 * top5 / max(1, n_total), 2),
             "top1_oracle": round(100.0 * hits / max(1, n_oracle), 2),
             "oracle_at_16": round(100.0 * n_oracle / max(1, n_total), 2),
+            "mrr_all": round(mrr / max(1, n_total), 4),
             "mrr_oracle": round(mrr / max(1, n_oracle), 4),
             "mean_gold_rank": round(rank_sum / max(1, n_oracle), 3),
             "hits": hits,
             "by_reading_len_orac": {k: round(100.0 * v[0] / max(1, v[1]), 1) for k, v in by_rlen.items()},
             "by_tok_len_orac": {k: round(100.0 * v[0] / max(1, v[1]), 1) for k, v in by_tlen.items()},
+            "by_domain_orac": {k: round(100.0 * v[0] / max(1, v[1]), 1) for k, v in sorted(by_dom.items())},
             "ci_vs_sumire": paired_bootstrap_ci(per_item, sumire_hits),
         }
         if base_xsmall_hits is not None:
@@ -959,6 +1036,8 @@ def run_pretrain(args: argparse.Namespace) -> None:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     run_name = args.run_name or f"{args.arch}_sn_lm_{args.target_tokens // 1_000_000}M"
 
@@ -968,14 +1047,21 @@ def run_pretrain(args: argparse.Namespace) -> None:
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[PRETRAIN] {run_name} params={n_params/1e6:.2f}M device={device} target_tokens={args.target_tokens:,}")
 
-    all_lines = load_clean_token_lines(args.corpus, sp, max_lines=args.corpus_max_lines)
-    # Carve dedicated held-out prose validation slice (2,000 lines, or 10% for tiny smoke tests)
-    val_slice = min(2000, max(200, len(all_lines) // 10))
-    val_tok_lines = all_lines[-val_slice:]
-    tok_lines = all_lines[:-val_slice]
+    if args.val_corpus is not None and args.val_corpus.is_file():
+        tok_corpus = FlatTokenCorpus.from_file_or_cache(args.corpus, sp, max_lines=args.corpus_max_lines, cache_path=args.tok_cache)
+        val_tok_lines = load_clean_token_lines(args.val_corpus, sp, max_lines=4000)
+        corpus_total_unique_tokens = int(len(tok_corpus.tokens) + len(tok_corpus))
+    else:
+        all_lines = load_clean_token_lines(args.corpus, sp, max_lines=args.corpus_max_lines)
+        val_slice = min(2000, max(200, len(all_lines) // 10))
+        val_tok_lines = all_lines[-val_slice:]
+        tok_corpus = all_lines[:-val_slice]
+        corpus_total_unique_tokens = sum(len(x) + 1 for x in tok_corpus)
+
     rng = random.Random(args.seed)
-    rng.shuffle(tok_lines)
-    print(f"Loaded {len(tok_lines):,} train prose lines + {len(val_tok_lines):,} held-out prose val lines")
+    np_rng = np.random.default_rng(args.seed)
+    perm = np_rng.permutation(len(tok_corpus))
+    print(f"Loaded {len(tok_corpus):,} train prose lines ({corpus_total_unique_tokens/1e6:.2f}M unique tok) + {len(val_tok_lines):,} held-out val lines")
 
     val_raw_rows = [json.loads(l) for l in open(args.val_jsonl, "r", encoding="utf-8") if l.strip()]
     val_ds = PoolDataset(args.val_jsonl, sp, max_cands=16, filter_gold_present=False, assign_all_styles_train=False)
@@ -989,15 +1075,121 @@ def run_pretrain(args: argparse.Namespace) -> None:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.95))
     est_toks_per_step = max(1, args.batch_size * 20)
     est_steps = max(10, args.target_tokens // est_toks_per_step)
-    warmup = max(20, int(0.05 * est_steps))
+    warmup = max(20, int(0.03 * est_steps))
+
+    # Parse milestone checkpoint tokens (e.g. "10000000,50000000,100000000")
+    milestones = sorted({
+        int(x.strip()) for x in (args.checkpoint_tokens or "").split(",") if x.strip()
+    } | {args.target_tokens})
+    milestones = [m for m in milestones if 0 < m <= args.target_tokens]
 
     seen_tokens = 0
     step = 0
     cursor = 0
+    corpus_passes = 0
+    prior_elapsed = 0.0
+    pretrain_history = []
+    done_milestones: set[int] = set()
+
+    resume_path = args.out_dir / f"{run_name}_resume.pt"
+    if args.resume and resume_path.is_file():
+        st = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["optimizer"])
+        seen_tokens = int(st["seen_tokens"])
+        step = int(st["step"])
+        cursor = int(st["cursor"])
+        corpus_passes = int(st.get("corpus_passes", 0))
+        prior_elapsed = float(st.get("elapsed_s", 0.0))
+        pretrain_history = list(st.get("pretrain_history", []))
+        done_milestones = set(st.get("done_milestones", []))
+        if "rng_state" in st:
+            rng.setstate(st["rng_state"])
+        if "perm" in st:
+            perm = st["perm"]
+        print(f"[RESUME] Resumed {run_name} from step={step}, seen_tokens={seen_tokens:,}, done_milestones={sorted(done_milestones)}")
+
+    def save_milestone(m_tok: int, tag_name: str, total_elapsed: float) -> None:
+        calib_beta_sn = calibrate_fusion_beta(model, calib_loader, device, mode="sn")
+        calib_beta_ex = calibrate_fusion_beta(model, calib_loader, device, mode="exact")
+        ev = evaluate_sn_and_exact(
+            model, val_loader, val_raw_rows, sp, device,
+            run_exact=True, calib_beta_sn=calib_beta_sn, calib_beta_exact=calib_beta_ex,
+            base_xsmall_hits=bx_hits,
+        )
+        sn_raw = ev.pop("_sn_raw_scores")
+        lbls = ev.pop("_labels")
+        ckpt_path = args.out_dir / f"{tag_name}.pt"
+        torch.save({"model": model.state_dict(), "cfg": dict(cfg), "seen_tokens": seen_tokens, "val": ev}, ckpt_path)
+        nrv4_path = args.out_dir / f"{tag_name}.nrv4"
+        nrv4_bytes = model.export_nrv4_sn(nrv4_path, sp)
+        with open(args.out_dir / f"{tag_name}_val_bf16_scores.jsonl", "w", encoding="utf-8") as fs:
+            for i, (sc, lb) in enumerate(zip(sn_raw, lbls)):
+                fs.write(json.dumps({"idx": i, "label": lb, "scores": sc}) + "\n")
+        telem = get_gpu_telemetry(device)
+        rep = {
+            "run_name": tag_name,
+            "stage": "pretrain_exp_b",
+            "arch": args.arch,
+            "params": n_params,
+            "milestone_target_tokens": m_tok,
+            "seen_tokens": seen_tokens,
+            "corpus_unique_tokens": corpus_total_unique_tokens,
+            "unique_tokens_seen_est": min(seen_tokens, corpus_total_unique_tokens),
+            "corpus_passes": corpus_passes,
+            "effective_batch_size": args.batch_size,
+            "nrv4_mib": round(nrv4_bytes / (1024 * 1024), 2),
+            "gpu_telemetry": telem,
+            "provenance": {
+                "git_commit": get_git_commit(),
+                "seed": args.seed,
+                "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else str(device),
+                "config": dict(cfg),
+                "args": {k: str(v) for k, v in vars(args).items()},
+                "data_sha256": {
+                    "corpus": sha256_file_short(args.corpus),
+                    "val_corpus": sha256_file_short(args.val_corpus),
+                    "val": sha256_file_short(args.val_jsonl),
+                    "calib": sha256_file_short(args.calib_jsonl),
+                    "tokenizer": sha256_file_short(args.tokenizer),
+                },
+            },
+            "pretrain_history": pretrain_history,
+            "val": ev,
+            "total_sec": round(total_elapsed, 1),
+        }
+        (args.out_dir / f"{tag_name}_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n")
+        p = ev["exact_vs_sn_parity"]
+        print(
+            f"MILESTONE {tag_name} ({seen_tokens/1e6:.2f}M tok, {total_elapsed:.1f}s) | "
+            f"Exact: Pure={ev['exact']['pure']['top1_all']:.2f}% CalibFused={ev['exact']['calib_fused']['top1_all']:.2f}% | "
+            f"SN: Pure={ev['sn']['pure']['top1_all']:.2f}% CalibFused={ev['sn']['calib_fused']['top1_all']:.2f}% (b={calib_beta_sn}, MRR_all={ev['sn']['pure']['mrr_all']:.4f}/orac={ev['sn']['pure']['mrr_oracle']:.4f}) | "
+            f"Ex<->SN agree={p['top1_agree_pure_pct']:.2f}% logZ_MAE={p['logz_mae']:.4f} FusedDrop={p['calib_fused_drop_pt']:+.2f}pt",
+            flush=True,
+        )
+        model.train()
+
+    def save_resume(total_elapsed: float) -> None:
+        tmp = args.out_dir / f"{run_name}_resume.pt.tmp"
+        torch.save({
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "seen_tokens": seen_tokens,
+            "step": step,
+            "cursor": cursor,
+            "corpus_passes": corpus_passes,
+            "elapsed_s": total_elapsed,
+            "pretrain_history": pretrain_history,
+            "done_milestones": sorted(done_milestones),
+            "rng_state": rng.getstate(),
+            "perm": perm,
+        }, tmp)
+        tmp.replace(resume_path)
+
     t0 = time.time()
     ce_acc = sn_mae_acc = gn_acc = 0.0
     log_n = 0
-    pretrain_history = []
+    next_resume_tok = ((seen_tokens // 10_000_000) + 1) * 10_000_000
 
     model.train()
     while seen_tokens < args.target_tokens:
@@ -1011,9 +1203,10 @@ def run_pretrain(args: argparse.Namespace) -> None:
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
 
-        batch, cursor = sample_lm_span_batch(tok_lines, cursor, args.batch_size, rng)
-        if cursor >= len(tok_lines):
-            rng.shuffle(tok_lines)
+        batch, cursor = sample_lm_span_batch(tok_corpus, cursor, args.batch_size, rng, perm=perm)
+        if cursor >= len(tok_corpus):
+            corpus_passes += 1
+            perm = np_rng.permutation(len(tok_corpus))
             cursor = 0
 
         ctx_ids = batch["ctx_ids"].to(device, non_blocking=True)
@@ -1034,28 +1227,32 @@ def run_pretrain(args: argparse.Namespace) -> None:
         gn_acc += gn
         log_n += 1
 
+        total_elapsed = prior_elapsed + (time.time() - t0)
         if step % args.log_every == 0 or seen_tokens >= args.target_tokens:
             avg_ce = ce_acc / max(1, log_n)
             avg_mae = sn_mae_acc / max(1, log_n)
             avg_gn = gn_acc / max(1, log_n)
             val_lm = eval_lm_val_ppl(model, val_tok_lines, device, batch_size=args.batch_size, n_batches=8)
-            elapsed = time.time() - t0
-            tps = seen_tokens / max(0.1, elapsed)
+            tps = seen_tokens / max(0.1, total_elapsed)
+            telem = get_gpu_telemetry(device)
             rec = {
                 "step": step,
                 "seen_tokens": seen_tokens,
-                "elapsed_s": round(elapsed, 1),
+                "elapsed_s": round(total_elapsed, 1),
+                "tokens_per_sec": round(tps, 1),
+                "effective_batch_size": args.batch_size,
                 "lr": round(cur_lr, 7),
                 "grad_norm": round(avg_gn, 4),
                 "train_lm_loss": round(avg_ce, 4),
                 "train_ppl": round(math.exp(min(20.0, avg_ce)), 2),
                 "train_logz_mae": round(avg_mae, 4),
                 **val_lm,
+                **telem,
             }
             pretrain_history.append(rec)
             print(
                 f"[{run_name}] step={step} tok={seen_tokens/1e6:.2f}M/{args.target_tokens/1e6:.2f}M "
-                f"({elapsed:.1f}s, {tps/1e3:.1f}k/s) | lr={cur_lr:.2e} gn={avg_gn:.2f} | "
+                f"({total_elapsed:.1f}s, {tps/1e3:.1f}k/s, VRAM={telem['peak_vram_gb']}GB) | lr={cur_lr:.2e} gn={avg_gn:.2f} | "
                 f"trCE={avg_ce:.3f}(PPL={rec['train_ppl']:.1f}) valCE={val_lm['val_lm_loss']:.3f}(PPL={val_lm['val_ppl']:.1f}) "
                 f"| logZ_MAE={val_lm['val_logz_mae']:.4f}",
                 flush=True,
@@ -1063,57 +1260,25 @@ def run_pretrain(args: argparse.Namespace) -> None:
             ce_acc = sn_mae_acc = gn_acc = 0.0
             log_n = 0
 
-    calib_beta_sn = calibrate_fusion_beta(model, calib_loader, device, mode="sn")
-    calib_beta_ex = calibrate_fusion_beta(model, calib_loader, device, mode="exact")
-    ev = evaluate_sn_and_exact(
-        model, val_loader, val_raw_rows, sp, device,
-        run_exact=True, calib_beta_sn=calib_beta_sn, calib_beta_exact=calib_beta_ex,
-        base_xsmall_hits=bx_hits,
-    )
-    sn_raw = ev.pop("_sn_raw_scores")
-    lbls = ev.pop("_labels")
+        # Check milestones
+        for m_tok in milestones:
+            if seen_tokens >= m_tok and m_tok not in done_milestones:
+                done_milestones.add(m_tok)
+                tag = run_name if (m_tok == args.target_tokens and len(milestones) == 1) else f"{run_name}_{m_tok // 1_000_000}M"
+                save_milestone(m_tok, tag, prior_elapsed + (time.time() - t0))
+                save_resume(prior_elapsed + (time.time() - t0))
 
-    ckpt_path = args.out_dir / f"{run_name}.pt"
-    torch.save({"model": model.state_dict(), "cfg": dict(cfg), "seen_tokens": seen_tokens, "val": ev}, ckpt_path)
-    nrv4_path = args.out_dir / f"{run_name}.nrv4"
-    nrv4_bytes = model.export_nrv4_sn(nrv4_path, sp)
+        if seen_tokens >= next_resume_tok:
+            save_resume(prior_elapsed + (time.time() - t0))
+            next_resume_tok = ((seen_tokens // 10_000_000) + 1) * 10_000_000
 
-    with open(args.out_dir / f"{run_name}_val_bf16_scores.jsonl", "w", encoding="utf-8") as fs:
-        for i, (sc, lb) in enumerate(zip(sn_raw, lbls)):
-            fs.write(json.dumps({"idx": i, "label": lb, "scores": sc}) + "\n")
-
-    rep = {
-        "run_name": run_name,
-        "stage": "pretrain_exp_b",
-        "arch": args.arch,
-        "params": n_params,
-        "seen_tokens": seen_tokens,
-        "nrv4_mib": round(nrv4_bytes / (1024 * 1024), 2),
-        "provenance": {
-            "git_commit": get_git_commit(),
-            "seed": args.seed,
-            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else str(device),
-            "config": dict(cfg),
-            "args": {k: str(v) for k, v in vars(args).items()},
-            "data_sha256": {
-                "corpus": sha256_file_short(args.corpus),
-                "val": sha256_file_short(args.val_jsonl),
-                "calib": sha256_file_short(args.calib_jsonl),
-                "tokenizer": sha256_file_short(args.tokenizer),
-            },
-        },
-        "pretrain_history": pretrain_history,
-        "val": ev,
-        "total_sec": round(time.time() - t0, 1),
-    }
-    (args.out_dir / f"{run_name}_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n")
-    p = ev["exact_vs_sn_parity"]
-    print(
-        f"DONE {run_name} | Exact: Pure={ev['exact']['pure']['top1_all']:.2f}% CalibFused={ev['exact']['calib_fused']['top1_all']:.2f}% | "
-        f"SN: Pure={ev['sn']['pure']['top1_all']:.2f}% CalibFused={ev['sn']['calib_fused']['top1_all']:.2f}% (b={calib_beta_sn}) | "
-        f"Ex<->SN agree={p['top1_agree_pure_pct']:.2f}% logZ_MAE={p['logz_mae']:.4f} P95={p['logz_p95']:.4f} FusedDrop={p['calib_fused_drop_pt']:+.2f}pt",
-        flush=True,
-    )
+    # Ensure final target milestone saved if resumed at completion
+    if args.target_tokens not in done_milestones:
+        done_milestones.add(args.target_tokens)
+        tag = run_name if len(milestones) == 1 else f"{run_name}_{args.target_tokens // 1_000_000}M"
+        save_milestone(args.target_tokens, tag, prior_elapsed + (time.time() - t0))
+    if resume_path.is_file():
+        resume_path.unlink()
 
 
 def run_finetune(args: argparse.Namespace) -> None:
@@ -1351,8 +1516,12 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     # Pretrain args
     ap.add_argument("--corpus", type=Path, default=None)
+    ap.add_argument("--val-corpus", type=Path, default=None)
+    ap.add_argument("--tok-cache", type=Path, default=None)
     ap.add_argument("--corpus-max-lines", type=int, default=0)
     ap.add_argument("--target-tokens", type=int, default=10_000_000)
+    ap.add_argument("--checkpoint-tokens", type=str, default="")
+    ap.add_argument("--resume", action="store_true")
     ap.add_argument("--sn-lambda", type=float, default=0.10)
     ap.add_argument("--log-every", type=int, default=200)
     # Finetune args
