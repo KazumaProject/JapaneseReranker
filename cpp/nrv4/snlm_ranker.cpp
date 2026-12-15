@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -132,19 +133,18 @@ inline void quantize_act_q8_0(
     }
 }
 
-/// Batched Q4_0 x Q8_0 GEMM: Y[M, R] = X[M, K] @ W[R, K]^T
-/// Unpacks each weight row W[r] ONCE into L1 stack arrays and streams across all M tokens!
-void q4_0_gemm(
+/// Batched Q4_0 x Q8_0 GEMM slice over rows [r_start, r_end): Y[M, R] = X[M, K] @ W[R, K]^T
+void q4_0_gemm_range(
     const Q4MatrixView & W,
     const int8_t * xq, const float * xs,
     int32_t M,
+    int32_t r_start, int32_t r_end,
     float * Y) {
     const int32_t R = static_cast<int32_t>(W.rows);
     const int32_t K = static_cast<int32_t>(W.cols);
     const int32_t nb = K / 32;
     const int32_t row_bytes = K / 2;
 
-    // L1-resident unpacked row buffers (max K = 4096 -> 4 KiB + 512 B)
     int8_t w_ev_buf[2048];
     int8_t w_od_buf[2048];
     float ws_buf[128];
@@ -153,7 +153,7 @@ void q4_0_gemm(
     const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
     const int8x16_t bias_8 = vdupq_n_s8(8);
 
-    for (int32_t r = 0; r < R; ++r) {
+    for (int32_t r = r_start; r < r_end; ++r) {
         const uint8_t * wr = W.qs + static_cast<size_t>(r) * row_bytes;
         const uint16_t * wsr = W.sc + static_cast<size_t>(r) * nb;
         for (int32_t b = 0; b < nb; ++b) {
@@ -211,7 +211,7 @@ void q4_0_gemm(
         }
     }
 #else
-    for (int32_t r = 0; r < R; ++r) {
+    for (int32_t r = r_start; r < r_end; ++r) {
         const uint8_t * wr = W.qs + static_cast<size_t>(r) * row_bytes;
         const uint16_t * wsr = W.sc + static_cast<size_t>(r) * nb;
         for (int32_t b = 0; b < nb; ++b) {
@@ -242,6 +242,32 @@ void q4_0_gemm(
         }
     }
 #endif
+}
+
+void q4_0_gemm(
+    const Q4MatrixView & W,
+    const int8_t * xq, const float * xs,
+    int32_t M,
+    int32_t n_threads,
+    float * Y) {
+    const int32_t R = static_cast<int32_t>(W.rows);
+    if (n_threads <= 1 || M < 4 || R < 128) {
+        q4_0_gemm_range(W, xq, xs, M, 0, R, Y);
+        return;
+    }
+    const int32_t nt = std::min<int32_t>(n_threads, 4);
+    std::vector<std::thread> workers;
+    workers.reserve(nt - 1);
+    const int32_t chunk = (R + nt - 1) / nt;
+    for (int32_t t = 1; t < nt; ++t) {
+        const int32_t rs = t * chunk;
+        const int32_t re = std::min(R, rs + chunk);
+        if (rs < re) {
+            workers.emplace_back([&, rs, re]() { q4_0_gemm_range(W, xq, xs, M, rs, re, Y); });
+        }
+    }
+    q4_0_gemm_range(W, xq, xs, M, 0, std::min(R, chunk), Y);
+    for (auto & th : workers) th.join();
 }
 
 }  // namespace
@@ -578,9 +604,9 @@ void SnlmRanker::run_layers_batched(
         // 1. RMSNorm + Batched Q/K/V projections (Q4_0 x Q8_0 tiled-4 SDOT!)
         rms_norm_rows(buf_x_.data(), ly.norm1, buf_norm_.data(), n_toks, H, hdr_.rms_eps);
         quantize_act_q8_0(buf_norm_.data(), n_toks, H, buf_xq_.data(), buf_xs_.data());
-        q4_0_gemm(ly.wq, buf_xq_.data(), buf_xs_.data(), n_toks, buf_q_.data());
-        q4_0_gemm(ly.wk, buf_xq_.data(), buf_xs_.data(), n_toks, buf_k_.data());
-        q4_0_gemm(ly.wv, buf_xq_.data(), buf_xs_.data(), n_toks, buf_v_.data());
+        q4_0_gemm(ly.wq, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_q_.data());
+        q4_0_gemm(ly.wk, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_k_.data());
+        q4_0_gemm(ly.wv, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_v_.data());
 
         // 2. Apply RoPE
         for (int32_t t = 0; t < n_toks; ++t) {
@@ -664,20 +690,20 @@ void SnlmRanker::run_layers_batched(
 
         // 4. Output projection + residual
         quantize_act_q8_0(buf_att_.data(), n_toks, H, buf_xq_.data(), buf_xs_.data());
-        q4_0_gemm(ly.wo, buf_xq_.data(), buf_xs_.data(), n_toks, buf_proj_.data());
+        q4_0_gemm(ly.wo, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_proj_.data());
         for (size_t i = 0; i < buf_x_.size(); ++i) buf_x_[i] += buf_proj_[i];
 
         // 5. SwiGLU FFN + residual
         rms_norm_rows(buf_x_.data(), ly.norm2, buf_norm_.data(), n_toks, H, hdr_.rms_eps);
         quantize_act_q8_0(buf_norm_.data(), n_toks, H, buf_xq_.data(), buf_xs_.data());
-        q4_0_gemm(ly.w_gate, buf_xq_.data(), buf_xs_.data(), n_toks, buf_gate_.data());
-        q4_0_gemm(ly.w_up, buf_xq_.data(), buf_xs_.data(), n_toks, buf_up_.data());
+        q4_0_gemm(ly.w_gate, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_gate_.data());
+        q4_0_gemm(ly.w_up, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_up_.data());
         for (size_t i = 0; i < buf_gate_.size(); ++i) {
             const float g = buf_gate_[i];
             buf_gate_[i] = (g / (1.0f + std::exp(-g))) * buf_up_[i];
         }
         quantize_act_q8_0(buf_gate_.data(), n_toks, F, buf_xq_.data(), buf_xs_.data());
-        q4_0_gemm(ly.w_down, buf_xq_.data(), buf_xs_.data(), n_toks, buf_down_.data());
+        q4_0_gemm(ly.w_down, buf_xq_.data(), buf_xs_.data(), n_toks, n_threads_, buf_down_.data());
         for (size_t i = 0; i < buf_x_.size(); ++i) buf_x_[i] += buf_down_[i];
     }
 

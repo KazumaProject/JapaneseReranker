@@ -97,12 +97,14 @@ public:
         const std::vector<int32_t> & suffix_ids,
         bool allow_prefix_cache = true);
 
+    void set_threads(int32_t n_threads) { n_threads_ = (n_threads > 1) ? n_threads : 1; }
     void clear_prefix_cache();
 
     // Diagnostics / testing helpers
     std::string kernel_name() const;
 
 private:
+    int32_t n_threads_ = 1;
     void embed_lookup(int32_t tok_id, float * out_h) const;
     float target_dot(const float * h, int32_t tok_id) const;
     float predict_logz(const float * h) const;

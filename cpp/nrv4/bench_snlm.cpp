@@ -46,6 +46,8 @@ int main(int argc, char ** argv) {
     std::string dump_scores_path;
     int iters = 100;
     int warmup = 5;
+    int threads = 1;
+    int k_cap = 0;
     bool cold = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -55,6 +57,8 @@ int main(int argc, char ** argv) {
         else if (a == "--dump-scores" && i + 1 < argc) dump_scores_path = argv[++i];
         else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = std::stoi(argv[++i]);
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = std::stoi(argv[++i]);
+        else if (a == "--k-cap" && i + 1 < argc) k_cap = std::stoi(argv[++i]);
         else if (a == "--cold") cold = true;
     }
 
@@ -69,6 +73,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Failed to load SNLM model: %s\n", model_path.c_str());
         return 2;
     }
+    ranker.set_threads(threads);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
     struct Row {
@@ -86,6 +91,7 @@ int main(int argc, char ** argv) {
             Row r;
             r.prefix = j["prefix_ids"].get<std::vector<int32_t>>();
             r.cands = j["cand_ids"].get<std::vector<std::vector<int32_t>>>();
+            if (k_cap > 0 && static_cast<int>(r.cands.size()) > k_cap) r.cands.resize(static_cast<size_t>(k_cap));
             r.suffix = j.value("suffix_ids", std::vector<int32_t>{});
             rows.push_back(std::move(r));
         }
@@ -127,6 +133,8 @@ int main(int argc, char ** argv) {
     json rep;
     rep["model"] = model_path;
     rep["kernel"] = ranker.kernel_name();
+    rep["threads"] = threads;
+    rep["k_cap"] = k_cap;
     rep["load_ms"] = load_ms;
     rep["n_run"] = n_run;
     rep["cold"] = cold;
