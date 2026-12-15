@@ -324,6 +324,8 @@ class CompressedSNLM(nn.Module):
             sn_mse = F.mse_loss(pred_lse, exact_lse)
             return {
                 "loss": ce + sn_lambda * sn_mse,
+                "ce_tensor": ce,
+                "sn_mse_tensor": sn_mse,
                 "ce": ce.detach(),
                 "sn_mse": sn_mse.detach(),
                 "sn_mae": (pred_lse - exact_lse).detach().abs().mean(),
@@ -796,7 +798,8 @@ def score_dataset(
     for r in rows:
         cands = r.get("candidates") or []
         pref, c_ids, suff = encode_nazuna_prompt(sp, str(r.get("left") or ""), cands, str(r.get("right") or ""))
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        use_bf16 = (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             res, mae = model.score_candidates_batch(pref, c_ids, suff, mode=mode, device=device)
         if mode == "both":
             s_sn, s_ex = res
@@ -914,7 +917,8 @@ def train_recovery_stage(
             x, y = next(it)
         x, y = x.to(device), y.to(device)
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        use_bf16 = (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             out_s = student.forward_lm(x, y, sn_lambda=sn_lambda)
             loss = out_s["loss"]
             if teacher is not None:
@@ -923,7 +927,7 @@ def train_recovery_stage(
                     p_t = F.softmax(out_t["logits"] / 1.5, dim=-1)
                 log_p_s = F.log_softmax(out_s["logits"] / 1.5, dim=-1)
                 kd_tok = F.kl_div(log_p_s, p_t, reduction="batchmean") * (1.5 * 1.5)
-                loss = 0.5 * out_s["ce"] + 0.5 * kd_tok + sn_lambda * out_s["sn_mse"]
+                loss = 0.5 * out_s["ce_tensor"] + 0.5 * kd_tok + sn_lambda * out_s["sn_mse_tensor"]
         loss.backward()
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
         opt.step()
@@ -968,7 +972,8 @@ def train_sumire_kd_stage(
             if len(cands) < 2:
                 continue
             pref, c_ids, suff = encode_nazuna_prompt(sp, str(r.get("left") or ""), cands, str(r.get("right") or ""))
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            use_bf16 = (device.type == "cuda" and torch.cuda.is_bf16_supported())
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 scores, _ = student.score_candidates_batch(pref, c_ids, suff, mode="sn", device=device)
                 lbl = int(r.get("label", -1))
                 loss = scores.sum() * 0.0
@@ -987,7 +992,7 @@ def train_sumire_kd_stage(
                         gx = torch.tensor([g_seq[:-1]], dtype=torch.long, device=device)
                         gy = torch.tensor([g_seq[1:]], dtype=torch.long, device=device)
                         lm_o = student.forward_lm(gx, gy, sn_lambda=1.0)
-                        loss = loss + sn_recalib_lambda * (0.2 * lm_o["ce"] + lm_o["sn_mse"])
+                        loss = loss + sn_recalib_lambda * (0.2 * lm_o["ce_tensor"] + lm_o["sn_mse_tensor"])
             (loss / grad_accum).backward()
             losses.append(float(loss.item()))
             acc_cnt += 1

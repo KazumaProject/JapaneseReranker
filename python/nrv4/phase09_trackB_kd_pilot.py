@@ -188,7 +188,8 @@ def score_rows_sn(model: SNTCDRModel, rows: list[dict[str, Any]], sp: spm.Senten
         ctx_mask = batch["ctx_mask"].to(device)
         cand_ids = batch["cand_ids"].to(device)
         cand_mask = batch["cand_mask"].to(device)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        use_bf16 = (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             sc = model.score_pools(ctx_ids, ctx_mask, cand_ids, cand_mask, mode="sn").float().cpu().numpy()
         for b in range(sc.shape[0]):
             k = len(rows[idx]["candidates"])
@@ -506,7 +507,8 @@ def main():
             n_steps = 0
             for batch in dl:
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                use_bf16 = (device.type == "cuda" and torch.cuda.is_bf16_supported())
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     loss = compute_method_loss(method, model, batch, device)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
