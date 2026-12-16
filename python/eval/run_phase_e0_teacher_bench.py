@@ -667,12 +667,81 @@ def paired_comparison(
     }
 
 
-def _load_saved_scores(jsonl_path: Path, expected_n: int) -> list[list[float]]:
-    rows = [json.loads(l) for l in jsonl_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    if len(rows) != expected_n:
-        raise ValueError(f"Expected {expected_n} rows in {jsonl_path}, got {len(rows)}")
-    rows.sort(key=lambda r: int(r["row_idx"]))
-    return [list(map(float, r["raw_scores"])) for r in rows]
+def _load_saved_scores(
+    jsonl_path: Path,
+    source_rows: list[dict[str, Any]],
+) -> tuple[list[list[float]], dict[str, Any]]:
+    """Load saved per-row scores with strict row_idx/doc_hash/label/candidate-count integrity audit."""
+    expected_n = len(source_rows)
+    raw_lines = [l for l in jsonl_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if len(raw_lines) != expected_n:
+        raise ValueError(f"Expected {expected_n} rows in {jsonl_path}, got {len(raw_lines)}")
+
+    by_idx: dict[int, dict[str, Any]] = {}
+    dup_ids: list[int] = []
+    out_of_range_ids: list[int] = []
+    for line_no, line in enumerate(raw_lines):
+        rec = json.loads(line)
+        if "row_idx" not in rec:
+            raise ValueError(f"Missing 'row_idx' at line {line_no} in {jsonl_path}")
+        ridx = int(rec["row_idx"])
+        if not (0 <= ridx < expected_n):
+            out_of_range_ids.append(ridx)
+            continue
+        if ridx in by_idx:
+            dup_ids.append(ridx)
+            continue
+        by_idx[ridx] = rec
+
+    missing_ids = [i for i in range(expected_n) if i not in by_idx]
+    if dup_ids or out_of_range_ids or missing_ids:
+        raise ValueError(
+            f"Row ID integrity failure in {jsonl_path}: "
+            f"duplicates={len(dup_ids)} (sample={dup_ids[:5]}), "
+            f"out_of_range={len(out_of_range_ids)}, missing={len(missing_ids)}"
+        )
+
+    scores: list[list[float]] = []
+    doc_hash_mismatches = 0
+    label_mismatches = 0
+    cand_len_mismatches = 0
+    non_finite_scores = 0
+
+    for idx, src in enumerate(source_rows):
+        rec = by_idx[idx]
+        src_hash = src.get("doc_hash")
+        rec_hash = rec.get("doc_hash")
+        if src_hash is not None and rec_hash != src_hash:
+            doc_hash_mismatches += 1
+        if int(rec["label"]) != int(src["label"]):
+            label_mismatches += 1
+        scs = [float(x) for x in rec["raw_scores"]]
+        if len(scs) != len(src["candidates"]):
+            cand_len_mismatches += 1
+        if any(not math.isfinite(x) for x in scs):
+            non_finite_scores += 1
+        scores.append(scs)
+
+    if doc_hash_mismatches or label_mismatches or cand_len_mismatches or non_finite_scores:
+        raise ValueError(
+            f"Content alignment failure in {jsonl_path}: "
+            f"doc_hash_mismatches={doc_hash_mismatches}, label_mismatches={label_mismatches}, "
+            f"cand_len_mismatches={cand_len_mismatches}, non_finite_scores={non_finite_scores}"
+        )
+
+    audit = {
+        "file": str(jsonl_path),
+        "n_rows": expected_n,
+        "unique_row_ids": len(by_idx),
+        "duplicate_row_ids": 0,
+        "missing_row_ids": 0,
+        "doc_hash_mismatches": 0,
+        "label_mismatches": 0,
+        "cand_len_mismatches": 0,
+        "non_finite_scores": 0,
+        "passed": True,
+    }
+    return scores, audit
 
 
 def _combine_ensemble_scores(
@@ -823,8 +892,8 @@ def run_analyze(
         if not (sc_p.is_file() and bd_p.is_file()):
             uncompleted_singles.append(tid)
             continue
-        sc_scs = _load_saved_scores(sc_p, len(sc_rows))
-        bd_scs = _load_saved_scores(bd_p, len(bd_rows))
+        sc_scs, sc_audit = _load_saved_scores(sc_p, sc_rows)
+        bd_scs, bd_audit = _load_saved_scores(bd_p, bd_rows)
         loaded_calib[tid] = sc_scs
         loaded_bd[tid] = bd_scs
         completed_singles.append(tid)
@@ -843,6 +912,10 @@ def run_analyze(
             "calibration_on_strat_calib": cal,
             "pure": {k: v for k, v in ev_pure.items() if k != "hits_vec"},
             "fused": {k: v for k, v in ev_fused.items() if k != "hits_vec"},
+            "integrity_audit": {
+                "strat_calib": sc_audit,
+                "blind_dev": bd_audit,
+            },
             "score_files": {
                 "strat_calib_jsonl": str(sc_p),
                 "strat_calib_sha256": sha256_file(sc_p),
@@ -892,31 +965,38 @@ def run_analyze(
             comps[f"vs_{base}_fused"] = paired_comparison(hits_fused[tid], hits_fused[base])
         target_dict["paired_comparisons"] = comps
 
-    # 5. Objective replacement verdict (never force a winner if evidence is inconclusive)
+    # 5. Objective replacement verdict (must beat ALL completed existing teachers; never force a winner)
+    existing_present = [t for t in ("T0_llmjp_1_8b", "T0_qwen25_7b") if t in results]
+    new_present = [t for t in ("T1_qwen25_14b", "T2_qwen3_14b", "T3_llmjp31_13b") if t in results]
     verdict_decision = "INCONCLUSIVE_OR_INCOMPLETE"
     verdict_rationale = "Not all existing and candidate single teachers have completed yet."
-    if "T0_qwen25_7b" in results and any(t in results for t in ("T1_qwen25_14b", "T2_qwen3_14b", "T3_llmjp31_13b")):
+    if existing_present and new_present:
         sig_winners = []
-        for tid in ("T1_qwen25_14b", "T2_qwen3_14b", "T3_llmjp31_13b"):
-            if tid not in results:
-                continue
-            cmp_f = results[tid].get("paired_comparisons", {}).get("vs_T0_qwen25_7b_fused")
-            cmp_p = results[tid].get("paired_comparisons", {}).get("vs_T0_qwen25_7b_pure")
-            if cmp_f and cmp_f["delta_pt"] > 0 and cmp_f["ci95"][0] > 0 and cmp_f["mcnemar_p"] < 0.05:
-                sig_winners.append((tid, cmp_f["delta_pt"], cmp_p["delta_pt"] if cmp_p else 0.0))
+        for tid in new_present:
+            comps = results[tid].get("paired_comparisons", {})
+            beats_all = True
+            min_delta_f = float("inf")
+            for ex in existing_present:
+                cmp_f = comps.get(f"vs_{ex}_fused")
+                if not (cmp_f and cmp_f["delta_pt"] > 0 and cmp_f["ci95"][0] > 0 and cmp_f["mcnemar_p"] < 0.05):
+                    beats_all = False
+                    break
+                min_delta_f = min(min_delta_f, cmp_f["delta_pt"])
+            if beats_all:
+                sig_winners.append((tid, min_delta_f))
         if sig_winners:
             sig_winners.sort(key=lambda x: x[1], reverse=True)
-            best_id, df, dp = sig_winners[0]
-            verdict_decision = f"REPLACE_SUPPORTED_CANDIDATE:{best_id}"
+            best_id, min_df = sig_winners[0]
+            verdict_decision = f"REPLACE_ALL_EXISTING_SUPPORTED:{best_id}"
             verdict_rationale = (
-                f"{best_id} significantly outperforms existing T0_qwen25_7b on BlindDev 3k "
-                f"(Fused {df:+.2f}pt, Pure {dp:+.2f}pt, 95% CI > 0, McNemar p < 0.05)."
+                f"{best_id} significantly outperforms ALL existing teachers ({', '.join(existing_present)}) "
+                f"on BlindDev 3k (min Fused {min_df:+.2f}pt, 95% CI > 0, McNemar p < 0.05)."
             )
         else:
-            verdict_decision = "NO_CLEAR_SINGLE_WINNER_KEEP_EXISTING_OR_REVIEW"
+            verdict_decision = "NO_CLEAR_SINGLE_WINNER_OVER_ALL_EXISTING"
             verdict_rationale = (
-                "No new single teacher beat existing T0_qwen25_7b with 95% CI > 0 and McNemar p < 0.05 "
-                "on BlindDev 3k. Do not force a replacement without stronger evidence."
+                f"No new single teacher significantly outperformed ALL existing teachers ({', '.join(existing_present)}) "
+                "with 95% CI > 0 and McNemar p < 0.05 on BlindDev 3k. Do not force full single-teacher replacement."
             )
 
     report = {

@@ -1,17 +1,21 @@
 {
   "schema_version": "1.0.0",
   "cu_balance_status": {
-    "confirmed_live_balance": 2568.72,
-    "confirmed_at_utc": "2026-12-16T04:55:00Z",
-    "confirmed_source": "Colab UI Runtime -> View resources (kazumaproject7@gmail.com, Google AI Ultra, 0 active sessions)",
+    "confirmed_live_balance": 2560.41,
+    "confirmed_at_utc": "2026-12-16T10:21:20Z",
+    "confirmed_source": "Colab UI Runtime -> View resources after Phase E0 completion (kazumaproject7@gmail.com, Google AI Ultra, 0 active sessions)",
+    "phase_e0_actual_cu_consumed": 8.31,
     "last_user_reported_balance_before_p07_p09": 2731,
-    "blocking_requirement": "LIVE BALANCE CONFIRMED (2568.72 CU). Phase E0 hard cap <= 15.0 CU."
+    "blocking_requirement": "Post-E0 live balance confirmed (2560.41 CU). Next gate: Phase E1-mini controlled 2-arm distillation cap <= 12.0 CU."
   },
   "empirical_unit_rates_a100_80gb": {
-    "status": "ESTIMATED_PLACEHOLDER_TO_BE_REPLACED_IN_E0",
+    "status": "PHASE_E0_A100_80GB_EMPIRICALLY_MEASURED",
     "a100_cu_per_hour_est": 12.5,
-    "teacher_14b_flat_batch_rec_per_sec_K10_12_est": null,
-    "teacher_14b_flat_batch_rec_per_sec_K16_est": null,
+    "teacher_1_8b_k16_rec_per_sec_measured": 123.83,
+    "teacher_7b_k16_rec_per_sec_measured": 30.20,
+    "teacher_13b_k16_rec_per_sec_measured": 21.19,
+    "teacher_14b_k16_rec_per_sec_measured": 15.32,
+    "teacher_selective_13b_25pct_effective_cu_per_100k": 6.89,
     "cpt_lite_tok_per_sec_est": null,
     "cpt_high_tok_per_sec_est": null,
     "stage2_lite_rec_per_sec_est": null,

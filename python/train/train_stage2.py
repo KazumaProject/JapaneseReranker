@@ -1089,9 +1089,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    # HF may restore BF16 checkpoint parameters; keep master optimizer weights in FP32
-    # on CPU/MPS (autocast handles BF16 compute without BF16 weight-update underflow).
-    model.to(device=device, dtype=torch.float32 if device.type in ("cpu", "mps") else None)
+    # HF may restore BF16 checkpoint parameters; ALWAYS keep master optimizer weights in FP32
+    # (autocast handles BF16 compute on CUDA/MPS without BF16 weight-update underflow at lr=2e-5).
+    model.to(device=device, dtype=torch.float32)
     model.train()
     num_params = count_parameters(model)
 

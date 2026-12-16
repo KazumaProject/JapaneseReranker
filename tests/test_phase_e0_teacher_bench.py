@@ -81,7 +81,9 @@ def test_analyze_gating_ensembles_and_strat_calib_only(tmp_path: Path) -> None:
                 if prefer_gold and lbl >= 0:
                     scs = [-4.0, -4.0, -4.0]
                     scs[lbl] = -0.5
-                lines.append(json.dumps({"row_idx": idx, "label": lbl, "raw_scores": scs}))
+                lines.append(
+                    json.dumps({"row_idx": idx, "doc_hash": r["doc_hash"], "label": lbl, "raw_scores": scs})
+                )
             out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         (scores_dir / f"{tid}_run_meta.json").write_text(
             json.dumps({"teacher_id": tid, "model_load_s": 1.2, "est_cu_this_teacher": 0.5, "gpu_info": {"gpu_name": "A100", "is_a100": True}}),
@@ -162,3 +164,97 @@ def test_budget_guard_stops_before_exceeding_15cu(tmp_path: Path) -> None:
     )
     # Must NOT have created score files because budget guard stopped cleanly
     assert not (out_dir / "T0_llmjp_1_8b_blind_dev_3k_scores.jsonl").exists()
+
+
+def test_load_saved_scores_rejects_duplicates_and_mismatches(tmp_path: Path) -> None:
+    src = _make_sample_rows(3)
+
+    # 1. Duplicate row_idx (same total line count 3, missing row_idx=2) MUST fail
+    dup_p = tmp_path / "dup.jsonl"
+    dup_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"row_idx": 0, "doc_hash": "doc_0", "label": 0, "raw_scores": [-1.0, -2.0, -3.0]}),
+                json.dumps({"row_idx": 0, "doc_hash": "doc_0", "label": 0, "raw_scores": [-1.0, -2.0, -3.0]}),
+                json.dumps({"row_idx": 1, "doc_hash": "doc_1", "label": 0, "raw_scores": [-1.0, -2.0, -3.0]}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Row ID integrity failure"):
+        e0._load_saved_scores(dup_p, src)
+
+    # 2. doc_hash mismatch MUST fail
+    bad_hash_p = tmp_path / "bad_hash.jsonl"
+    bad_hash_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"row_idx": i, "doc_hash": ("WRONG" if i == 1 else f"doc_{i}"), "label": 0, "raw_scores": [-1.0, -2.0, -3.0]})
+                for i in range(3)
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="doc_hash_mismatches=1"):
+        e0._load_saved_scores(bad_hash_p, src)
+
+    # 3. label mismatch MUST fail
+    bad_lbl_p = tmp_path / "bad_lbl.jsonl"
+    bad_lbl_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"row_idx": i, "doc_hash": f"doc_{i}", "label": (2 if i == 0 else 0), "raw_scores": [-1.0, -2.0, -3.0]})
+                for i in range(3)
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="label_mismatches=1"):
+        e0._load_saved_scores(bad_lbl_p, src)
+
+    # 4. candidate count mismatch MUST fail
+    bad_len_p = tmp_path / "bad_len.jsonl"
+    bad_len_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"row_idx": i, "doc_hash": f"doc_{i}", "label": 0, "raw_scores": ([-1.0, -2.0] if i == 2 else [-1.0, -2.0, -3.0])})
+                for i in range(3)
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cand_len_mismatches=1"):
+        e0._load_saved_scores(bad_len_p, src)
+
+    # 5. Clean valid file passes and returns audit summary
+    ok_p = tmp_path / "ok.jsonl"
+    ok_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"row_idx": i, "doc_hash": f"doc_{i}", "label": 0, "raw_scores": [-1.0, -2.0, -3.0]})
+                for i in range(3)
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scs, audit = e0._load_saved_scores(ok_p, src)
+    assert len(scs) == 3 and audit["passed"] is True and audit["duplicate_row_ids"] == 0
+
+
+def test_selective_13b_margin_and_rule() -> None:
+    from python.eval import eval_phase_e0_selective_13b as sel
+
+    assert sel.top1_top2_margin([-1.0, -1.2, -5.0]) == pytest.approx(0.2)
+    assert sel.top1_top2_margin([-1.0]) == float("inf")
+
+    primary = [[-1.0, -1.3], [-1.0, -4.0]]  # margins 0.3 and 3.0
+    secondary = [[-2.0, -0.5], [-9.0, -0.1]]
+    out, esc = sel.apply_selective_rule(primary, secondary, tau=1.0, mode="replace")
+    assert esc == [True, False]
+    assert out[0] == secondary[0]
+    assert out[1] == primary[1]
