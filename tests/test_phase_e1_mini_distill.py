@@ -443,3 +443,13 @@ def test_render_e1_mini_markdown_arm_a_only() -> None:
     assert "Arm A (1.8B)" in md
     assert "Arm B" not in md
     assert "android_replay_scores_arm_a_1_8b_pure.jsonl" in md
+
+
+def test_notebook_defaults_to_arm_a_only_and_isolates_arm_mode() -> None:
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks/PhaseE1_Mini_Selective13B_2Arm_Distill.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    src = "".join(nb["cells"][1]["source"])
+    ast.parse(src)
+    assert "ARM_MODE = 'arm_a_only'" in src
+    assert "arm_mode=ARM_MODE" in src
+    assert "'--arms', ARM_MODE" in src
