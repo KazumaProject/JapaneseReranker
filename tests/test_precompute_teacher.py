@@ -53,7 +53,9 @@ def test_boundary_crossing_and_shifted_targets():
         device=torch.device("cpu"),
         dtype=torch.float32,
     )
-    assert scores[0] == pytest.approx([-2 * math.log(4)] * 2)
+    # Pool-level boundary-merge-invariant scoring: "あ東京駅" merges "東"+"京" so both candidates
+    # condition on shared pre-merge prefix "あ": "東京"+"駅" (2 toks) vs "東"+"町"+"駅" (3 toks).
+    assert scores[0] == pytest.approx([-2 * math.log(4), -3 * math.log(4)])
     assert scores[1] == pytest.approx([-2 * math.log(4)])
 
 

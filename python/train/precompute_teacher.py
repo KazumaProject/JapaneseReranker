@@ -102,6 +102,113 @@ def _chunked_lm_head_nll(
     return out
 
 
+def encode_teacher_pool(
+    tokenizer: PreTrainedTokenizerBase,
+    left: str,
+    candidates: Sequence[str],
+    right: str,
+    max_seq_len: int,
+) -> tuple[list[list[int]], list[list[bool]]]:
+    """Encode all ``K`` candidates of a pool with boundary-merge-invariant ``token_lcp`` masking.
+
+    Guarantees:
+      1. Uniform pool-level ``left`` trimming using the longest candidate so all ``K`` candidates
+         condition on the exact same left context.
+      2. Exact pairwise log-likelihood deltas even when a BPE/Unigram token merges across the
+         ``left | candidate`` boundary (e.g. ``"日本" + "語" -> "日本語"``):
+         every candidate scores ``log P(t[lcp:] | t[:lcp]) = log P(L + c_k + R) - log P(t[:lcp])``,
+         so the shared prefix constant cancels identically in ``s_i - s_j``.
+    """
+    if max_seq_len < 2:
+        raise ValueError("max_seq_len must leave space for an anchor and a target")
+    if not candidates:
+        return [], []
+    if len(candidates) == 1:
+        seq, mask = encode_teacher_sequence(tokenizer, left, candidates[0], right, max_seq_len)
+        return [seq], [mask]
+
+    anchor = _resolve_anchor_id(tokenizer)
+    cur_left = left
+
+    def _encode_all(left_str: str) -> tuple[list[list[int]], list[int]]:
+        out_seqs: list[list[int]] = []
+        first_cand_positions: list[int] = []
+        is_fast = bool(getattr(tokenizer, "is_fast", False))
+        for cand in candidates:
+            text = f"{left_str}{cand}{right}"
+            if is_fast:
+                enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
+                ids = [int(i) for i in enc["input_ids"]]
+                offsets = enc["offset_mapping"]
+                first_pos = len(ids)
+                for idx_o, (st, ed) in enumerate(offsets):
+                    if st < len(text) and ed > len(left_str) and ed > st:
+                        first_pos = idx_o
+                        break
+            else:
+                ids = [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+                first_pos = len(ids)
+            if not ids:
+                ids = [anchor]
+                first_pos = 1
+            if ids[0] != anchor or len(ids) == 1 or first_pos == 0:
+                ids = [anchor, *ids]
+                first_pos += 1
+            out_seqs.append(ids)
+            first_cand_positions.append(first_pos)
+        return out_seqs, first_cand_positions
+
+    seqs, first_cand_positions = _encode_all(cur_left)
+    while cur_left and max(len(s) for s in seqs) > max_seq_len:
+        excess = max(len(s) for s in seqs) - max_seq_len
+        step = max(1, min(len(cur_left), excess))
+        cur_left = cur_left[step:]
+        seqs, first_cand_positions = _encode_all(cur_left)
+
+    seqs = [s[:max_seq_len] if len(s) > max_seq_len else s for s in seqs]
+    min_len = min(len(s) for s in seqs)
+    if min_len < 2:
+        seqs = [s if len(s) >= 2 else [anchor, anchor] for s in seqs]
+        min_len = min(len(s) for s in seqs)
+
+    token_lcp = 0
+    for pos in range(min_len - 1):
+        tok0 = seqs[0][pos]
+        if all(s[pos] == tok0 for s in seqs[1:]):
+            token_lcp += 1
+        else:
+            break
+    # Anchor at min(token_lcp, min_first_cand_pos) so:
+    #  - without boundary merges, every candidate scores exact log P(c_k + R | L),
+    #  - with a left|cand merge, all K candidates back up to the same pre-merge token prefix.
+    min_first_cand = min(first_cand_positions) if first_cand_positions else token_lcp
+    shared_prefix_len = max(1, min(token_lcp, min_first_cand))
+
+    masks: list[list[bool]] = []
+    first_active = shared_prefix_len - 1
+    for s in seqs:
+        m_len = len(s) - 1
+        masks.append([pos >= first_active for pos in range(m_len)])
+    return seqs, masks
+
+
+def compute_teacher_record_hash(
+    left: str,
+    reading: str,
+    right: str,
+    candidates: Sequence[str],
+) -> str:
+    """Content-addressed SHA-256 key for persistent reusable teacher score caching."""
+    import hashlib
+
+    payload = json.dumps(
+        {"l": left, "r": reading, "rt": right, "c": list(candidates)},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _compute_safe_prefix_lcp(
     seqs: Sequence[Sequence[int]],
     masks: Sequence[Sequence[bool]],
@@ -323,12 +430,7 @@ def score_candidates_with_teacher_model(
         left = str(rec.get("left", ""))
         right = str(rec.get("right", ""))
         candidates = [str(c) for c in rec.get("candidates", [])]
-        seqs: list[list[int]] = []
-        masks: list[list[bool]] = []
-        for cand in candidates:
-            seq, active = encode_teacher_sequence(tokenizer, left, cand, right, max_seq_len)
-            seqs.append(seq)
-            masks.append(active)
+        seqs, masks = encode_teacher_pool(tokenizer, left, candidates, right, max_seq_len)
         per_rec_seqs.append(seqs)
         per_rec_masks.append(masks)
 
@@ -362,15 +464,28 @@ def score_candidates_with_teacher_model(
         flat_masks.extend(masks)
 
     if flat_seqs:
-        flat_scores = _score_flat_sequences(
-            model,
-            flat_seqs,
-            flat_masks,
-            pad_id=pad_id,
-            device=device,
-            dtype=dtype,
-            lm_head_chunk_size=lm_head_chunk_size,
-        )
+        # Length-sort flat sequences across records to minimize padding waste on GPU.
+        order = sorted(range(len(flat_seqs)), key=lambda i: len(flat_seqs[i]))
+        sorted_seqs = [flat_seqs[i] for i in order]
+        sorted_masks = [flat_masks[i] for i in order]
+        # Process in bounded length-homogeneous micro-chunks (<= 256 seqs/chunk).
+        sorted_scores: list[float] = []
+        chunk_seqs = 256
+        for start in range(0, len(sorted_seqs), chunk_seqs):
+            sorted_scores.extend(
+                _score_flat_sequences(
+                    model,
+                    sorted_seqs[start : start + chunk_seqs],
+                    sorted_masks[start : start + chunk_seqs],
+                    pad_id=pad_id,
+                    device=device,
+                    dtype=dtype,
+                    lm_head_chunk_size=lm_head_chunk_size,
+                )
+            )
+        flat_scores = [0.0] * len(flat_seqs)
+        for sorted_i, orig_i in enumerate(order):
+            flat_scores[orig_i] = sorted_scores[sorted_i]
         cursor = 0
         for rec_i, count in zip(fallback_rec_indices, fallback_counts, strict=True):
             grouped[rec_i] = flat_scores[cursor : cursor + count]

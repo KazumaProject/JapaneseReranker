@@ -19,7 +19,7 @@ enum class RerankMode : int32_t {
 };
 
 struct RerankerOptions {
-    int32_t n_threads = 4;
+    int32_t n_threads = 2;
     int32_t n_gpu_layers = 0;
     int32_t n_ctx = 384;
     int32_t n_batch = 192;
@@ -70,7 +70,7 @@ public:
     FimReranker & operator=(FimReranker && other) noexcept;
 
     /// Load a GGUF model with default options overridden by n_threads and n_gpu_layers.
-    bool load(const std::string & gguf_path, int32_t n_threads = 4, int32_t n_gpu_layers = 0);
+    bool load(const std::string & gguf_path, int32_t n_threads = 2, int32_t n_gpu_layers = 0);
 
     /// Load a GGUF model with explicit RerankerOptions.
     bool load(const std::string & gguf_path, const RerankerOptions & options);

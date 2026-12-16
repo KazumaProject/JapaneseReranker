@@ -81,14 +81,37 @@ def encode_prose_segment(
     return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
 
 
+def _is_v3_control_style_tokenizer(tokenizer: PreTrainedTokenizerBase) -> bool:
+    """Return True if tokenizer contains Nazuna v3 dedicated CONTROL tokens."""
+    vocab = tokenizer.get_vocab()
+    return (
+        "<PRE>" in vocab
+        and "<MID>" in vocab
+        and "[表記:標準]" in vocab
+        and "[表記:かな]" in vocab
+        and "[表記:硬め]" in vocab
+    )
+
+
 def build_prose_style_prefix_ids(
     tokenizer: PreTrainedTokenizerBase,
     style: str = "",
 ) -> list[int]:
-    """Encode an optional extensible style prefix tag (e.g. ``[表記:標準]``) with leading ``▁``."""
+    """Encode an optional extensible style prefix tag (e.g. ``[表記:標準]``).
+
+    Matches C++ ``reranker.cpp:900-912`` identically:
+      - On v3 models (with dedicated CONTROL tokens), built-in style tags map to their single
+        CONTROL token ID and unknown custom tags tokenize without a dummy prefix.
+      - On non-v3 models (e.g. v6 xsmall/small), style tags tokenize with a leading ``▁``.
+    """
     norm_style = normalize_style_prefix(style)
     if not norm_style:
         return []
+    if _is_v3_control_style_tokenizer(tokenizer):
+        vocab = tokenizer.get_vocab()
+        if norm_style in vocab:
+            return [int(vocab[norm_style])]
+        return encode_prose_segment(tokenizer, norm_style, with_dummy_prefix=False)
     return encode_prose_segment(tokenizer, norm_style, with_dummy_prefix=True)
 
 
@@ -122,10 +145,19 @@ def build_prose_candidate_ids(
     has_left: bool,
     max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
 ) -> list[int]:
-    """Encode ``candidate + clipped_right`` as continuation (if ``has_left``) or sentence start."""
+    """Encode ``candidate`` and ``clipped_right`` SEPARATELY then concatenate.
+
+    Matches C++ ``reranker.cpp:927-935`` bit-for-bit so characters across the cursor boundary
+    never fuse into unrelated tokens (e.g. ``この先`` + ``生き残るには`` fusing ``先``+``生``).
+    """
+    cand_ids = encode_prose_segment(tokenizer, candidate, with_dummy_prefix=not has_left)
     clipped_right = clip_prose_right(right, max_right_chars)
-    text = f"{candidate}{clipped_right}"
-    ids = encode_prose_segment(tokenizer, text, with_dummy_prefix=not has_left)
+    right_ids = (
+        encode_prose_segment(tokenizer, clipped_right, with_dummy_prefix=False)
+        if clipped_right
+        else []
+    )
+    ids = cand_ids + right_ids
     if not ids:
         unk_id = tokenizer.unk_token_id if tokenizer.unk_token_id is not None else 0
         return [int(unk_id)]

@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0.0",
+  "purpose": "Controlled single-factor ablation and scaling matrix separating causal effects without brute-force grid search.",
+  "design_principle": "Hold all non-target variables strictly constant in each block; advance only empirically validated winners to larger scale.",
+  "blocks": [
+    {
+      "block_id": "B0_HARDWARE_GATE",
+      "phase": "P0",
+      "status": "COMPLETED_0_CU_STRICT_REAUDIT",
+      "cu_cost": 0,
+      "factor": "Backbone geometry & quantization on Pixel 6 CPU (t=2 primary, t=4 audit) under strict all-5-criteria PASS/FAIL",
+      "arms": [
+        "L-A: 6L/512/2048/KV8/16000 tied (v6_xsmall) -> FULL PASS (K=5 & K=12): Q8_0 (34.2M, K5 18.85/64.52ms, K12 35.83ms, RSS K5=106.2M / K12=108.8M) & Q4_K_M (20.9M, K5 21.89/83.31ms, K12 43.25ms, RSS K5=83.8M / K12=86.5M)",
+        "L-B: 8L/512/1792/KV2/20480 tied v3 (L2) -> FULL PASS (Q8_0: 38.7M, K5 19.75/67.95ms, K12 43.42ms, RSS K5=117.9M / K12=121.2M); FAIL (Q4_0: K5 33.55/91.30ms, K12 60.48ms)",
+        "L-C: 6L/512/2048/KV8/24576 tied -> FAIL / DISQUALIFIED (Q8_0 K5 26.19ms > 25ms & K12 RSS 131.9M > 130M; Q4_0 K12 57.28ms > 50ms; Q4_K_M both FAIL)",
+        "H-A: 12L/512/2048/KV8/32000 untied (v6_small) -> FULL PASS (Q8_0: 85.0M, K5 40.62/105.19ms, K12 62.43ms, RSS K5=204.0M / K12=209.1M <= 210M); FAIL (Q4_K_M: K5 48.81/128.42ms)",
+        "H-B3 (legacy-vocab prototype, 12L/32768 tied v3): Q8_0 (68.8M) K=5 ONLY PROVISIONAL PASS (K5 36.58/107.69ms, K5 RSS=205.80M <= 210M) / K=12 FAIL (K12 RSS=210.83M > 210M); Q4_0 (40.9M) FULL PASS (K5 40.41/117.65ms, K12 72.92ms, RSS K5=156.4M / K12=161.4M <= 210M). NOTE: Clean-corpus rebuilt H-B3_32k_clean (tokenizer_json_sha256=cef82d9d...1110) swapped 21 tokens vs legacy H-B3 -> STRICTLY UNMEASURED (do NOT inherit legacy H-B3 parity or Pixel 6 numbers; kept completely separate from E0).",
+        "H-B2: 12L/512/2048/KV8/36864 tied v3 -> FAIL / DISQUALIFIED (RSS K5=216.4M / K12=222.0M > 210M)",
+        "H-B: 12L/512/2048/KV8/48128 tied v3 -> FAIL / DISQUALIFIED (Q8_0 K5 47.76ms & RSS 245.1M/252.4M; Q4_0 K5 56.74ms)",
+        "H-C: 8L/1024/2048/KV2/20480 tied v3 (H4-8L) -> FAIL / DISQUALIFIED (Q8_0 71.89ms/232M, Q4_0 96.01ms, Q4_K_M 100.74ms)"
+      ],
+      "decision": "Explicit K=5 vs K=12 RSS gate applied. Full K=5+K=12 PASS: Lite L-A (Q8_0/Q4_K_M), L-B (Q8_0); High H-A (Q8_0), H-B3 (Q4_0). K=5-only provisional PASS: H-B3 (Q8_0, K12 RSS 210.83M exceeds 210M cap). Disqualified at 0 CU: L-C, H-B2, H-B, H-C."
+    },
+    {
+      "block_id": "B1_TEACHER_UPPER_BOUND_AND_SPEED",
+      "phase": "E0",
+      "factor": "Teacher model identity & ensemble aggregation + real A100 throughput",
+      "fixed": "BlindDev 3k (K=16), boundary-invariant token_lcp scoring, Flat-Batch",
+      "arms": [
+        "T0: Existing llm-jp-3-1.8b & Qwen2.5-7B reference",
+        "T1: Qwen/Qwen3-14B-Base (Apache-2.0)",
+        "T2: Qwen/Qwen2.5-14B (Apache-2.0)",
+        "T3: llm-jp/llm-jp-3.1-13b (or llm-jp-3-13b, Apache-2.0)",
+        "T4: Best Qwen + llm-jp Linear Prob Mixture (MoE)",
+        "T5: Best Qwen + llm-jp Winsorized PoE (clip=-12.0)"
+      ],
+      "outputs": ["BlindDev 3k Pure/Fused Top-1, MRR, ECE", "Empirical rec/s by teacher x K={5,10,12,16} x len_bucket"]
+    },
+    {
+      "block_id": "B2_CAUSAL_ABLATION_SMALL_VS_XSMALL",
+      "phase": "E1",
+      "factor": "Isolate why v6_small trailed v6_xsmall on Pure LM (NO causal attribution from history alone)",
+      "fixed": "Same 75k clean stratified dataset, same seed, same optimizer/LR schedule",
+      "sub_experiments": [
+        {"id": "A1_MODEL_SIZE", "vary": "6L/16k vs 12L/32k from base llm-jp-3-150m", "hold": "0 CPT, same 75k Gold+T_best, Pure loss"},
+        {"id": "A2_CPT_SCALE", "vary": "CPT tokens in {0, 20M, 100M, 300M} (1B conditional)", "hold": "Same backbone, same 75k Stage-2"},
+        {"id": "A3_VOCAB_GRAFT_VS_CPT", "vary": "Embedding-only adaptation (~5M tok, frozen backbone) vs full CPT", "hold": "Strictly passing L-B (20.5k v3) / H-B3 (32.8k tied v3), same Stage-2"},
+        {"id": "A4_VITERBI_FUSION_TRAIN", "vary": "beta_train in {0.0 (Pure), 0.35 (Prod), 1.0 (Legacy-heavy)}", "hold": "Same backbone & data; measure Pure, JointCandidateFusion, H_bits, ECE"},
+        {"id": "A5_STYLE_CONDITIONING", "vary": "Style conditioning OFF (100% untagged) vs ON (65% std / 25% none / 5% kana / 5% formal)", "hold": "Same backbone & semantic data; check AJIMEE-like prose + Style Switch + Style-Bait"},
+        {"id": "A6_K_SUBSAMPLING", "vary": "Train with K=16 full vs K=10-12 hard-negative subset", "hold": "Same data & teacher raw scores; evaluate on K=5, K=12, K=16"},
+        {"id": "A7_REF_REGULARIZER", "vary": "No Ref-KL vs Gold-only Ref-KL vs Dual-RefKL + Forward ScoreAnchor", "hold": "Track H_bits collapse, ECE, CleanSentenceRegression"}
+      ]
+    },
+    {
+      "block_id": "B3_DISTILLATION_STRATEGY_ROI",
+      "phase": "E1",
+      "factor": "Distillation strategy accuracy gain per CU (Delta_pt / CU) & calibration safety",
+      "fixed": "150k stratified dataset, winning backbone/loss from B2",
+      "arms": [
+        "D0: Gold-only (0 teacher CU)",
+        "D1: Reused existing 1.8B/7B teacher cache (0 teacher CU on legacy pool)",
+        "D2: Single best 13B-14B teacher (all rows)",
+        "D3: Dual-family 13B-14B ensemble (all rows)",
+        "D4: Difficulty-stratified selective (Easy=Gold, Med=Single/Cache, Hard=Dual Ensemble; all easy rows retained)",
+        "D5: Active teacher-disagreement re-scoring (Single teacher all -> 2nd 14B only on high-entropy / mismatch)"
+      ]
+    },
+    {
+      "block_id": "B4_CANDIDATE_GEN_X_RERANKER_2X2",
+      "phase": "E1/E3",
+      "factor": "Joint candidate generation + reranker contribution separation",
+      "pools": ["Old_Legacy_K16", "Current_B5_HYBRID_K16", "New_A3_K16", "Integrated_A3_Hybrid_12_4_K16"],
+      "metrics": ["Oracle@5/12/16/50", "Gold Missing Rate", "Conditional Top-1", "Pure LM Top-1", "Fused Top-1", "E2E Top-1", "MRR"]
+    },
+    {
+      "block_id": "B5_DATA_SCALING_CURVE",
+      "phase": "E2",
+      "factor": "Nested unique dataset size (separate saturation curves for Lite & High)",
+      "rungs": [15000, 75000, 300000, 600000, 1200000, 2400000, 4800000],
+      "controls": [
+        "Strict nested subsets S_15k < S_75k < ... < S_4.8M with identical domain/length/difficulty/typo/style ratios",
+        "Step-vs-Data control: compare 150k x 2ep vs 300k x 1ep at identical optimizer steps",
+        "Track unique (reading, gold), unique doc_hash, active target tokens, and cumulative presentations"
+      ],
+      "stop_rule": "Stop doubling when next rung gain <= 0.25pt OR Paired Bootstrap 95% CI includes 0 OR Phase E2 CU cap reached."
+    },
+    {
+      "block_id": "B6_FINAL_TRAINING_QUANT_REPRO",
+      "phase": "E3/E4/E5",
+      "arms": [
+        "2-seed final training for Lite winner & High winner at empirically optimal (CPT, D*, N*)",
+        "Quantization audit: F16 vs Q8_0 vs Q4_0 vs Q4_K_M (+ imatrix)",
+        "Read-only frozen official evaluation (AJIMEE v1, v2 dev/test, Anthy Bidir/Left) + isolated Holdout_P0 2k",
+        "Clean-env end-to-end reproduction run (E5)"
+      ]
+    }
+  ]
+}

@@ -89,6 +89,8 @@ class Stage2Config:
     teacher_kd_lambda: float = 0.0
     teacher_tau: float = 1.0
     ref_kl_lambda: float = 0.0
+    score_anchor_lambda: float = 0.0
+    score_anchor_tau: float = 1.0
     style_margin: float = 0.0
     style_margin_lambda: float = 1.0
     hard_neg_margin: float = 0.0
@@ -161,6 +163,8 @@ class Stage2Config:
             teacher_kd_lambda=float(raw.get("teacher_kd_lambda", cls.teacher_kd_lambda)),
             teacher_tau=float(raw.get("teacher_tau", cls.teacher_tau)),
             ref_kl_lambda=float(raw.get("ref_kl_lambda", cls.ref_kl_lambda)),
+            score_anchor_lambda=float(raw.get("score_anchor_lambda", cls.score_anchor_lambda)),
+            score_anchor_tau=float(raw.get("score_anchor_tau", cls.score_anchor_tau)),
             style_margin=float(raw.get("style_margin", cls.style_margin)),
             style_margin_lambda=float(raw.get("style_margin_lambda", cls.style_margin_lambda)),
             hard_neg_margin=float(raw.get("hard_neg_margin", cls.hard_neg_margin)),
@@ -395,6 +399,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             )
             pinned_prefix_len = 1 + len(style_ids)
             max_suffix_len = max(1, self._seq_len - pinned_prefix_len)
+            suffix_id_lists: list[list[int]] = []
             for cand in candidates:
                 suffix_ids = build_prose_candidate_ids(
                     self._tokenizer,
@@ -405,13 +410,17 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 )
                 if len(suffix_ids) > max_suffix_len:
                     suffix_ids = suffix_ids[:max_suffix_len]
-                trimmed_prefix = truncate_prose_prefix_for_candidate(
-                    prefix_ids,
-                    cand_len=len(suffix_ids),
-                    seq_len=self._seq_len,
-                    bos_id=self._bos_id,
-                    pinned_prefix_len=pinned_prefix_len,
-                )
+                suffix_id_lists.append(suffix_ids)
+            max_cand_len = max((len(s) for s in suffix_id_lists), default=1)
+            # Pool-level uniform prefix truncation matching C++ `reranker.cpp:945` bit-for-bit.
+            trimmed_prefix = truncate_prose_prefix_for_candidate(
+                prefix_ids,
+                cand_len=max_cand_len,
+                seq_len=self._seq_len,
+                bos_id=self._bos_id,
+                pinned_prefix_len=pinned_prefix_len,
+            )
+            for suffix_ids in suffix_id_lists:
                 cand_sequences.append(trimmed_prefix + suffix_ids)
                 cand_prefix_lens.append(len(trimmed_prefix))
         else:
@@ -628,12 +637,26 @@ def _compute_viterbi_prior(
             delta_cost = torch.where(valid_slots, delta_cost, 0.0)
             prior = prior + row_beta.unsqueeze(-1) * delta_cost
         else:
-            delta_cost = ((viterbi_scores - viterbi_scores[:, :1]) / scale).clamp(-20.0, 20.0)
+            masked_vit = torch.where(valid_slots, viterbi_scores, -1e9)
+            anchor_vit = masked_vit.max(dim=-1, keepdim=True).values
+            delta_cost = ((viterbi_scores - anchor_vit) / scale).clamp(-20.0, 20.0)
             if viterbi_mask is not None:
                 delta_cost = delta_cost * viterbi_mask.float().unsqueeze(-1)
             delta_cost = torch.where(valid_slots, delta_cost, 0.0)
             prior = prior + fusion_cost_weight * delta_cost
     return prior
+
+
+def _masked_log_softmax(scores: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Numerically stable masked log-softmax with zero -inf/NaN in forward and backward."""
+    has_valid = valid_mask.any(dim=-1, keepdim=True)
+    neg_inf = torch.tensor(-torch.inf, dtype=scores.dtype, device=scores.device)
+    row_max = torch.where(valid_mask, scores, neg_inf).max(dim=-1, keepdim=True).values
+    row_max = torch.where(has_valid, row_max, torch.zeros_like(row_max)).detach()
+    shifted = torch.where(valid_mask, scores - row_max, torch.zeros_like(scores))
+    exp_valid = torch.where(valid_mask, torch.exp(shifted), torch.zeros_like(scores))
+    log_denom = torch.log(exp_valid.sum(dim=-1, keepdim=True).clamp_min(1e-12))
+    return torch.where(valid_mask, shifted - log_denom, torch.zeros_like(scores))
 
 
 def _compute_hard_negative_margin_loss(
@@ -649,16 +672,20 @@ def _compute_hard_negative_margin_loss(
     if hard_neg_margin <= 0.0:
         return None
     batch_size, k_max = fused_scores.shape
+    has_gold = (labels >= 0) & (labels < k_max)
+    if not bool(has_gold.any()):
+        return None
+    safe_labels = labels.clamp(0, k_max - 1)
     neg_mask = valid_slots.clone()
-    neg_mask[torch.arange(batch_size, device=fused_scores.device), labels] = False
+    neg_mask[torch.arange(batch_size, device=fused_scores.device), safe_labels] = False
     if style_alt_mask is not None:
         neg_mask = neg_mask & (~style_alt_mask)
-    has_neg = neg_mask.any(dim=-1)
+    has_neg = neg_mask.any(dim=-1) & has_gold
     if not bool(has_neg.any()):
         return None
     neg_scores = torch.where(neg_mask, fused_scores, pad_mask_value)
     hardest_neg = neg_scores.max(dim=-1).values
-    pos_scores = fused_scores.gather(1, labels.unsqueeze(1)).squeeze(1)
+    pos_scores = fused_scores.gather(1, safe_labels.unsqueeze(1)).squeeze(1)
     hinge = F.relu(hard_neg_margin - (pos_scores - hardest_neg))
     return hinge[has_neg].mean()
 
@@ -719,6 +746,9 @@ def compute_stage2_loss_from_active_logits(
     style_margin_lambda: float = 1.0,
     hard_neg_margin: float = 0.0,
     hard_neg_margin_lambda: float = 0.0,
+    ref_scores: torch.Tensor | None = None,
+    score_anchor_lambda: float = 0.0,
+    score_anchor_tau: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Memory- and compute-efficient Stage 2 loss operating strictly on active candidate logits."""
     if tau <= 0.0:
@@ -784,21 +814,26 @@ def compute_stage2_loss_from_active_logits(
         )
         fused_scores = torch.where(valid_slots, score_matrix + prior, pad_mask_value)
 
+    has_gold = (labels >= 0) & (labels < k_max)
+    safe_labels = labels.clamp(0, k_max - 1)
     use_capped_style = (
         style_margin > 0.0
         and style_alt_mask is not None
         and bool(style_alt_mask.any())
     )
-    if use_capped_style:
-        assert style_alt_mask is not None
-        semantic_scores = torch.where(style_alt_mask, pad_mask_value, fused_scores)
-        listwise_loss = F.cross_entropy(semantic_scores / tau, labels)
+    if bool(has_gold.any()):
+        if use_capped_style:
+            assert style_alt_mask is not None
+            semantic_scores = torch.where(style_alt_mask, pad_mask_value, fused_scores)
+            listwise_loss = F.cross_entropy(semantic_scores[has_gold] / tau, safe_labels[has_gold])
+        else:
+            listwise_loss = F.cross_entropy(fused_scores[has_gold] / tau, safe_labels[has_gold])
+        is_positive = (cand_indices == safe_labels[sample_indices]) & has_gold[sample_indices]
+        pos_nll = (-cand_sum_logp[is_positive]) / cand_lengths[is_positive]
+        lm_loss = pos_nll.mean() if pos_nll.numel() > 0 else score_matrix.new_tensor(0.0)
     else:
-        listwise_loss = F.cross_entropy(fused_scores / tau, labels)
-
-    is_positive = cand_indices == labels[sample_indices]
-    pos_nll = (-cand_sum_logp[is_positive]) / cand_lengths[is_positive]
-    lm_loss = pos_nll.mean()
+        listwise_loss = score_matrix.new_tensor(0.0)
+        lm_loss = score_matrix.new_tensor(0.0)
 
     total_loss = listwise_loss + lm_lambda * lm_loss
 
@@ -814,16 +849,17 @@ def compute_stage2_loss_from_active_logits(
         if margin_loss is not None:
             total_loss = total_loss + hard_neg_margin_lambda * margin_loss
 
-    if use_capped_style:
+    if use_capped_style and bool(has_gold.any()):
         assert style_alt_mask is not None
-        pos_scores = fused_scores.gather(1, labels.unsqueeze(1))
+        pos_scores = fused_scores.gather(1, safe_labels.unsqueeze(1))
         hinge = F.relu(style_margin - (pos_scores - fused_scores))
         alt_f = style_alt_mask.float()
         alt_counts = alt_f.sum(dim=-1)
-        has_alt = alt_counts > 0.5
-        per_row_hinge = (hinge * alt_f).sum(dim=-1) / alt_counts.clamp(min=1.0)
-        style_hinge_loss = per_row_hinge[has_alt].mean()
-        total_loss = total_loss + style_margin_lambda * style_hinge_loss
+        has_alt = (alt_counts > 0.5) & has_gold
+        if bool(has_alt.any()):
+            per_row_hinge = (hinge * alt_f).sum(dim=-1) / alt_counts.clamp(min=1.0)
+            style_hinge_loss = per_row_hinge[has_alt].mean()
+            total_loss = total_loss + style_margin_lambda * style_hinge_loss
 
     if (
         teacher_kd_lambda > 0.0
@@ -832,21 +868,41 @@ def compute_stage2_loss_from_active_logits(
         and bool(teacher_mask.any())
     ):
         valid = valid_slots[teacher_mask]
-        t_sel = teacher_scores[teacher_mask].float().masked_fill(~valid, -torch.inf)
-        s_sel = score_matrix[teacher_mask]
-        t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
-        s_logp = F.log_softmax(s_sel / tau, dim=-1)
+        t_logp = _masked_log_softmax(
+            teacher_scores[teacher_mask].float() / max(float(teacher_tau), 1e-4), valid
+        )
+        t_probs = torch.where(valid, torch.exp(t_logp), torch.zeros_like(t_logp))
+        s_logp = _masked_log_softmax(score_matrix[teacher_mask] / tau, valid)
         weights = teacher_weights(
             t_probs,
-            labels[teacher_mask],
+            safe_labels[teacher_mask],
             valid,
-            stop_on_mismatch=stop_teacher_on_confident_mismatch,
+            stop_on_mismatch=stop_teacher_on_confident_mismatch and bool(has_gold[teacher_mask].all()),
             threshold=teacher_mismatch_threshold,
             entropy_weighting=teacher_entropy_weighting,
         )
-        per_row_kl = F.kl_div(s_logp, t_probs, reduction="none").sum(-1)
-        kd_loss = (weights * per_row_kl).mean()
-        total_loss = total_loss + teacher_kd_lambda * kd_loss
+        per_row_kl = torch.where(
+            valid, t_probs * (t_logp - s_logp), torch.zeros_like(s_logp)
+        ).sum(dim=-1)
+        weight_sum = weights.sum()
+        if float(weight_sum.item()) > 1e-6:
+            kd_loss = (weights * per_row_kl).sum() / weight_sum.clamp_min(1e-6)
+            total_loss = total_loss + teacher_kd_lambda * kd_loss
+
+    if score_anchor_lambda > 0.0 and ref_scores is not None:
+        # Forward KL(p_ref || p_theta) over valid candidate slots only:
+        # mass-covering, bounded gradient (p - p_ref in [-1, 1]), safe for variable-K batches.
+        anc_tau = max(float(score_anchor_tau), 1e-4)
+        r_logp = _masked_log_softmax(ref_scores.float().detach() / anc_tau, valid_slots)
+        r_probs = torch.where(valid_slots, torch.exp(r_logp), torch.zeros_like(r_logp))
+        s_anc_logp = _masked_log_softmax(score_matrix / anc_tau, valid_slots)
+        per_row_anc_kl = torch.where(
+            valid_slots, r_probs * (r_logp - s_anc_logp), torch.zeros_like(s_anc_logp)
+        ).sum(dim=-1)
+        has_any_valid = valid_slots.any(dim=-1)
+        if bool(has_any_valid.any()):
+            anc_kl = per_row_anc_kl[has_any_valid].mean()
+            total_loss = total_loss + score_anchor_lambda * anc_kl
 
     if ref_kl_lambda > 0.0 and ref_active_logits is not None and active_logits_f.numel() > 0:
         s_tok_lp = F.log_softmax(active_logits_f, dim=-1)
@@ -889,8 +945,11 @@ def compute_stage2_loss(
     style_alt_mask: torch.Tensor | None = None,
     style_margin: float = 0.0,
     style_margin_lambda: float = 1.0,
+    ref_scores: torch.Tensor | None = None,
+    score_anchor_lambda: float = 0.0,
+    score_anchor_tau: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute Stage 2 Listwise CE (+ optional Viterbi fusion, Teacher KD, Ref KL) + positive LM loss."""
+    """Compute Stage 2 Listwise CE (+ optional Viterbi fusion, Teacher KD, Ref KL, ScoreAnchor) + positive LM loss."""
     active = cand_mask > 0.5
     return compute_stage2_loss_from_active_logits(
         logits[:, :-1, :][active],
@@ -923,6 +982,9 @@ def compute_stage2_loss(
         style_alt_mask=style_alt_mask,
         style_margin=style_margin,
         style_margin_lambda=style_margin_lambda,
+        ref_scores=ref_scores,
+        score_anchor_lambda=score_anchor_lambda,
+        score_anchor_tau=score_anchor_tau,
     )
 
 
@@ -1034,7 +1096,8 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     num_params = count_parameters(model)
 
     ref_model: LlamaForCausalLM | None = None
-    if config.ref_kl_lambda > 0.0 or val_rows:
+    need_ref_train = config.ref_kl_lambda > 0.0 or config.score_anchor_lambda > 0.0
+    if need_ref_train or val_rows:
         ref_model = (
             copy.deepcopy(model)
             if not config.resume_from_checkpoint
@@ -1052,7 +1115,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     ref_hits = []
     if val_rows:
         ref_hits = validation_hits(ref_model, tokenizer, val_rows, config, fusion, device, dtype)
-        if config.ref_kl_lambda <= 0:
+        if not need_ref_train:
             ref_model = None
 
     steps_per_epoch = max(
@@ -1159,6 +1222,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
 
             active_mask = cand_mask > 0.5
             ref_active_logits: torch.Tensor | None = None
+            ref_scores: torch.Tensor | None = None
             if ref_model is not None:
                 with torch.no_grad(), autocast_context(device, dtype):
                     ref_hidden = ref_model.model(
@@ -1167,6 +1231,27 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                         use_cache=False,
                     ).last_hidden_state[:, :-1, :]
                     ref_active_logits = ref_model.lm_head(ref_hidden[active_mask])
+                if config.score_anchor_lambda > 0.0:
+                    with torch.no_grad():
+                        ref_targets = input_ids[:, 1:][active_mask]
+                        ref_neg_logp = F.cross_entropy(
+                            ref_active_logits.float(), ref_targets, reduction="none"
+                        )
+                        ref_tok_logp = torch.zeros_like(cand_mask, dtype=torch.float32)
+                        ref_tok_logp[active_mask] = -ref_neg_logp
+                        ref_cand_sum = ref_tok_logp.sum(dim=-1)
+                        ref_cand_lens = cand_mask.float().sum(dim=-1).clamp(min=1.0)
+                        ref_flat = ref_cand_sum / torch.pow(
+                            ref_cand_lens, config.length_penalty_alpha
+                        )
+                        k_max_ref = int(cand_indices.max().item()) + 1
+                        ref_scores = torch.full(
+                            (labels.size(0), k_max_ref),
+                            PAD_SCORE_MASK,
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        ref_scores[sample_indices, cand_indices] = ref_flat
 
             with autocast_context(device, dtype):
                 stu_hidden = model.model(
@@ -1216,6 +1301,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     style_margin_lambda=config.style_margin_lambda,
                     hard_neg_margin=config.hard_neg_margin,
                     hard_neg_margin_lambda=config.hard_neg_margin_lambda,
+                    ref_scores=ref_scores,
+                    score_anchor_lambda=config.score_anchor_lambda,
+                    score_anchor_tau=config.score_anchor_tau,
                 )
 
             if not torch.isfinite(total_loss):
@@ -1388,6 +1476,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lm-lambda", type=float, default=None)
     parser.add_argument("--teacher-kd-lambda", type=float, default=None)
     parser.add_argument("--ref-kl-lambda", type=float, default=None)
+    parser.add_argument("--score-anchor-lambda", type=float, default=None)
+    parser.add_argument("--score-anchor-tau", type=float, default=None)
     parser.add_argument("--use-viterbi-fusion", action="store_true", default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
@@ -1446,6 +1536,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         overrides["teacher_kd_lambda"] = args.teacher_kd_lambda
     if args.ref_kl_lambda is not None:
         overrides["ref_kl_lambda"] = args.ref_kl_lambda
+    if args.score_anchor_lambda is not None:
+        overrides["score_anchor_lambda"] = args.score_anchor_lambda
+    if args.score_anchor_tau is not None:
+        overrides["score_anchor_tau"] = args.score_anchor_tau
     if args.use_viterbi_fusion is not None:
         overrides["use_viterbi_fusion"] = args.use_viterbi_fusion
     if args.batch_size is not None:

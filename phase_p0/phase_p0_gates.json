@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0.0",
+  "status": "ACTIVE_DRAFT_V4",
+  "policy": {
+    "no_gold_force_insertion_in_eval": true,
+    "official_benchmarks_read_only_post_freeze": true,
+    "no_tuning_internal_val_to_force_model_order": true,
+    "no_overwriting_existing_models_or_benchmarks": true
+  },
+  "tie_breaking_rule": {
+    "description": "Higher score wins; scores within tie_tolerance_nat are treated as exact ties and broken deterministically by lower candidate index (Sumire Viterbi order).",
+    "tie_tolerance_nat": 1e-5
+  },
+  "parity_vs_quantization_separation": {
+    "same_precision_parity_pyF32_vs_cppF16": {
+      "max_raw_mae_nat_notrie": 0.005,
+      "max_centered_mae_nat_trie_and_notrie": 0.005,
+      "note_trie_common_c_hoisting": "When --trie is enabled, reranker.cpp hoists the all-K shared candidate prefix constant log P(C|prefix), shifting all K candidates identically; therefore centered_mae (pairwise invariant) is the parity metric for --trie while raw_mae applies to --no-trie.",
+      "min_top1_match_pct": 99.5,
+      "min_full_rank_match_pct": 95.0,
+      "must_cover": ["non_v3_none", "non_v3_standard", "v3_none", "v3_standard"]
+    },
+    "cpp_trie_vs_notrie_parity": {
+      "max_centered_mae_nat": 0.001,
+      "min_top1_match_pct": 100.0,
+      "min_full_rank_match_pct": 100.0
+    },
+    "quantization_degradation_limits_vs_f16": {
+      "Q8_0_max_pure_drop_pt": 0.3,
+      "Q8_0_max_fused_drop_pt": 0.3,
+      "Q8_0_min_top1_match_pct": 98.5,
+      "Q4_max_pure_drop_pt": 1.0,
+      "Q4_max_fused_drop_pt": 0.5,
+      "Q4_min_top1_match_pct": 96.0
+    }
+  },
+  "hardware_gates_pixel6_cpu_offline": {
+    "device": "Pixel 6 (Google Tensor G1, ARM64 KleidiAI, CPU-only, offline)",
+    "threads_primary": 2,
+    "threads_legacy_audit": 4,
+    "rss_scope_policy": "Full production PASS requires meeting BOTH max_k5_peak_rss_mib AND max_k12_peak_rss_mib. A model passing K=5 only (e.g., H-B3 Q8_0: 205.80 MiB at K=5 vs 210.83 MiB at K=12) is classified strictly as K5_ONLY_PROVISIONAL_PASS / K12_FAIL.",
+    "lite": {
+      "max_model_size_mib": 40.0,
+      "max_k5_p50_ms": 25.0,
+      "max_k5_p95_ms": 85.0,
+      "max_k12_p50_ms": 50.0,
+      "max_k5_peak_rss_mib": 130.0,
+      "max_k12_peak_rss_mib": 130.0
+    },
+    "high": {
+      "max_model_size_mib": 100.0,
+      "max_k5_p50_ms": 45.0,
+      "max_k5_p95_ms": 120.0,
+      "max_k12_p50_ms": 90.0,
+      "max_k5_peak_rss_mib": 210.0,
+      "max_k12_peak_rss_mib": 210.0
+    },
+    "e2e_ui_and_thermal": {
+      "thermal_p0_gate_sustained_minutes": 5,
+      "thermal_p0_gate_max_p50_drift_pct": 25.0,
+      "unplugged_battery_power_mwh_gate_phase": "E4",
+      "unplugged_battery_power_deferral_reason": "Phase E0 is teacher comparison on Colab and does not deploy to Pixel 6; unplugged battery mWh baseline is explicitly moved from P0->E0 to E4 prior to final release freeze.",
+      "release_ui_drawn_frame_gate_phase": "E4_AND_SEPARATE_A3_TRACK",
+      "measure_action_up_to_candidate_bar_drawn_frame": true,
+      "measure_same_frame_update_rate": true
+    }
+  },
+  "statistical_testing": {
+    "paired_bootstrap_resamples": 4000,
+    "confidence_level": 0.95,
+    "mcnemar_alpha": 0.05,
+    "require_ci95_gt_zero_for_promotion": true
+  },
+  "reproducibility_tolerances": {
+    "fixed_seed_eval_exact_match": true,
+    "clean_env_retrain_max_dev_top1_delta_pt": 0.35,
+    "clean_env_retrain_max_val_ppl_rel_delta_pct": 1.0,
+    "gguf_export_max_score_mae_nat": 0.002
+  },
+  "phase_transition_gates": {
+    "P0_to_E0": [
+      "All P0 unit/contract tests pass (pytest including mixed-K ScoreAnchor + extraction coverage, and Sumire Full/Lite Gradle)",
+      "Same-precision PyTorch<->C++ parity PASS for non-v3 and v3 x none/standard",
+      "BlindDev 3k, StratCalib 2k, isolated Holdout 2k frozen AND CPT/Vocab/Stage-2 training input files separately audited to 0 leaks against P0 splits + Style vals (candidates[label] & style_alt_indices) + all official benchmarks (including raw original_text/sentence) + LM vals, with per-file SHA-256 and extraction coverage recorded",
+      "Pixel 6 t=2 hardware gate completed with explicit K=5 vs K=12 RSS scope (H-B3 Q8_0 explicitly recorded as K=5 provisional pass / K=12 FAIL at 210.83 MiB)",
+      "Pixel 6 5-min sustained thermal/throttling baseline measured (unplugged battery power mWh explicitly moved to E4; A3 drawn-frame UI test kept on separate independent track)",
+      "Actual Colab CU balance confirmed by user before any CU spend",
+      "Explicit user approval to run Phase E0 ONLY (teacher comparison & throughput, <=15 CU; NO CPT or full Stage-2 training yet)"
+    ],
+    "E0_to_E1": [
+      "Real A100 throughput (rec/s by teacher x K x input_len) measured and plugged into CU model",
+      "Existing vs new teachers evaluated on identical frozen candidate pool (BlindDev 3k)",
+      "Explicit user review & approval required before starting any CPT or E1 training"
+    ],
+    "E1_to_E2": [
+      "Single-factor causal ablations (CPT, Teacher D0-D5, Viterbi fusion, Vocab grafting, Style, K) completed",
+      "Selected configuration beats current v6 on BlindDev 3k (Pure & JointCandidateFusion mirror, 95% CI > 0) with 0 Suite D / CleanSentenceRegression harm"
+    ],
+    "E2_to_E3": [
+      "Empirical scaling curves (15k -> 75k -> 300k -> 600k -> 1.2M -> 2.4M -> conditional 4.8M) measured separately for Lite and High",
+      "Stop doubling rung whenever marginal gain <= 0.25pt OR 95% CI includes 0 OR CU cap reached"
+    ],
+    "E3_to_E4": [
+      "2-seed full training + imatrix GGUF export complete with BF16<->GGUF degradation within quantization limits",
+      "Freeze final models BEFORE running read-only official AJIMEE v1/v2 + Anthy + isolated Holdout evaluation"
+    ],
+    "E4_to_E5": [
+      "Official benchmarks + Pixel 6 Release-APK E2E drawn-frame UI latency + Pixel 6 unplugged battery power (mWh) & thermal audit + Sumire Full/Lite regression suite all audited",
+      "Clean-environment single-command reproduction run passes reproducibility_tolerances"
+    ]
+  }
+}

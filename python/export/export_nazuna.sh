@@ -45,6 +45,8 @@ IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/bin/llama-imatrix"
 [[ -x "${IMATRIX_BIN}" ]] || IMATRIX_BIN="${LLAMA_CPP_BUILD_DIR}/llama-imatrix"
 USE_MIXED_HEAD_Q8="${USE_MIXED_HEAD_Q8:-1}"
 USE_V3_MIXED_Q6="${USE_V3_MIXED_Q6:-0}"
+EXPORT_Q4_0="${EXPORT_Q4_0:-0}"
+EXPORT_Q6_K="${EXPORT_Q6_K:-0}"
 if [[ -n "${IMATRIX_CORPUS:-}" && -n "${IMATRIX_FILE:-}" ]]; then
   echo "Specify either IMATRIX_CORPUS or IMATRIX_FILE" >&2
   exit 1
@@ -79,4 +81,19 @@ elif [[ "${USE_MIXED_HEAD_Q8}" == 1 ]]; then
   q4_cmd+=(--output-tensor-type Q8_0 --token-embedding-type Q8_0)
 fi
 "${q4_cmd[@]}" "${BASE_GGUF}" "${Q4_GGUF}" Q4_K_M
-ls -lh "${BASE_GGUF}" "${Q8_GGUF}" "${Q4_GGUF}"
+OUT_LIST=("${BASE_GGUF}" "${Q8_GGUF}" "${Q4_GGUF}")
+if [[ "${EXPORT_Q4_0}" == 1 ]]; then
+  Q4_0_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-q4_0.gguf"
+  q40_cmd=("${QUANTIZE_BIN}")
+  [[ -n "${IMATRIX_FILE:-}" ]] && q40_cmd+=(--imatrix "${IMATRIX_FILE}")
+  "${q40_cmd[@]}" "${BASE_GGUF}" "${Q4_0_GGUF}" Q4_0
+  OUT_LIST+=("${Q4_0_GGUF}")
+fi
+if [[ "${EXPORT_Q6_K}" == 1 ]]; then
+  Q6_K_GGUF="${OUTPUT_DIR}/${MODEL_NAME}-q6_k.gguf"
+  q6k_cmd=("${QUANTIZE_BIN}")
+  [[ -n "${IMATRIX_FILE:-}" ]] && q6k_cmd+=(--imatrix "${IMATRIX_FILE}")
+  "${q6k_cmd[@]}" "${BASE_GGUF}" "${Q6_K_GGUF}" Q6_K
+  OUT_LIST+=("${Q6_K_GGUF}")
+fi
+ls -lh "${OUT_LIST[@]}"

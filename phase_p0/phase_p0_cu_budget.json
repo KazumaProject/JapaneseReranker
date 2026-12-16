@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0.0",
+  "cu_balance_status": {
+    "confirmed_live_balance": 2568.72,
+    "confirmed_at_utc": "2026-12-16T04:55:00Z",
+    "confirmed_source": "Colab UI Runtime -> View resources (kazumaproject7@gmail.com, Google AI Ultra, 0 active sessions)",
+    "last_user_reported_balance_before_p07_p09": 2731,
+    "blocking_requirement": "LIVE BALANCE CONFIRMED (2568.72 CU). Phase E0 hard cap <= 15.0 CU."
+  },
+  "empirical_unit_rates_a100_80gb": {
+    "status": "ESTIMATED_PLACEHOLDER_TO_BE_REPLACED_IN_E0",
+    "a100_cu_per_hour_est": 12.5,
+    "teacher_14b_flat_batch_rec_per_sec_K10_12_est": null,
+    "teacher_14b_flat_batch_rec_per_sec_K16_est": null,
+    "cpt_lite_tok_per_sec_est": null,
+    "cpt_high_tok_per_sec_est": null,
+    "stage2_lite_rec_per_sec_est": null,
+    "stage2_high_rec_per_sec_est": null
+  },
+  "phase_budget_caps_cu": {
+    "Phase_P0_local_and_pixel6": {
+      "cap_cu": 0,
+      "reserve_cu": 0,
+      "stop_condition": "0 CU strictly enforced"
+    },
+    "Phase_E0_teacher_and_throughput_bench": {
+      "cap_cu": 15,
+      "reserve_cu": 5,
+      "stop_condition": "Abort if any 14B teacher OOMs or throughput < 5 rec/s without batch optimization"
+    },
+    "Phase_E1_controlled_causal_ablations": {
+      "cap_cu": 160,
+      "reserve_cu": 40,
+      "scope": "B2 causal ablations (CPT 0/20M/100M/300M, vocab graft, fusion, style, K, Ref-KL) + B3 D0-D5 on 150k",
+      "stop_condition": "Pause and report if cumulative E1 burn hits 80% of cap or if no arm beats v6 on BlindDev 3k"
+    },
+    "Phase_E2_data_scaling_curves": {
+      "cap_cu": 550,
+      "reserve_cu": 150,
+      "scope": "Lite & High independent scaling curves (15k -> 75k -> 300k -> 600k -> 1.2M -> 2.4M -> conditional 4.8M) using winning D* strategy",
+      "stop_condition": "Stop doubling for a tier once delta <= 0.25pt or 95% CI includes 0; hard stop at cap"
+    },
+    "Phase_E3_final_2seed_and_imatrix": {
+      "cap_cu": 450,
+      "reserve_cu": 100,
+      "scope": "Final Lite & High 2-seed production runs (+ conditional 1B CPT only if E1 100M->300M shows strong ROI)",
+      "stop_condition": "Hard stop on NaN, calibration collapse (ECE/H_bits), or Suite D regression"
+    },
+    "Phase_E4_E5_validation_and_clean_repro": {
+      "cap_cu": 150,
+      "reserve_cu": 50,
+      "scope": "Clean-environment reproduction verification of winning pipeline",
+      "stop_condition": "Fail E5 if deviation exceeds reproducibility_tolerances"
+    },
+    "total_planned_cap_cu": 1325,
+    "total_reserve_cu": 345,
+    "grand_ceiling_cu": 1670,
+    "note": "Leaves ~880 CU headroom (if ~2,550 CU confirmed) for optional 4.8M scaling or 1B CPT ONLY if empirical curves justify it. All caps will be recalculated after live CU check + E0 real throughput measurement."
+  },
+  "cu_log_schema": {
+    "required_fields": [
+      "run_id",
+      "phase",
+      "git_commit",
+      "gpu_type",
+      "start_utc",
+      "end_utc",
+      "wall_minutes",
+      "cu_before",
+      "cu_after",
+      "cu_consumed",
+      "records_or_tokens_processed",
+      "throughput_per_sec",
+      "exit_code"
+    ]
+  }
+}
