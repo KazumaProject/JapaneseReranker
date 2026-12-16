@@ -61,6 +61,7 @@ class Stage2TrainResult(Stage1TrainResult):
     lm_loss_history: list[float] = ()  # type: ignore[assignment]
     validation_history: list[dict] = field(default_factory=list)
     best_step: int | None = None
+    stopped_by_wall_budget: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,7 @@ class Stage2Config:
     teacher_mismatch_threshold: float = 0.2
     teacher_entropy_weighting: bool = True
     fusion_config_path: Path | None = None
+    max_wall_seconds: float | None = None
 
     @classmethod
     def from_yaml(
@@ -1192,6 +1194,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     best_score = -1.0
     stale = 0
     stopped = False
+    stopped_by_wall_budget = False
     while global_step < total_steps and not stopped:
         for batch in dataloader:
             input_ids = batch["input_ids"].to(device)
@@ -1395,6 +1398,19 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                         stale += 1
                         stopped = stale >= config.early_stop_patience
 
+                if (
+                    config.max_wall_seconds is not None
+                    and (time.perf_counter() - train_start_time) >= float(config.max_wall_seconds)
+                ):
+                    stopped_by_wall_budget = True
+                    stopped = True
+                    print(
+                        f"[stage2] WALL_BUDGET_STOP at step={global_step}/{total_steps} "
+                        f"(elapsed={time.perf_counter() - train_start_time:.1f}s >= limit={config.max_wall_seconds:.1f}s). "
+                        "Saving resumable checkpoint and stopping.",
+                        flush=True,
+                    )
+
                 if stopped or global_step >= total_steps:
                     break
 
@@ -1421,6 +1437,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         lm_loss_history=lm_history,
         best_step=best_step,
         validation_history=validation_history,
+        stopped_by_wall_budget=stopped_by_wall_budget,
     )
 
 

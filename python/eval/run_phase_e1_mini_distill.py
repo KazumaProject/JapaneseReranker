@@ -1,30 +1,39 @@
 """Phase E1-mini: Controlled 2-Arm Small-Scale Distillation Comparison (Arm A: 1.8B Pure vs Arm B: 1.8B + Selective 13B Pure Blend).
 
-Strict Scientific Contract (ZERO Viterbi double-counting):
-  1. Hard-case routing rule (ONLY decides WHICH rows invoke 13B):
-       f_1.8b = s_1.8b_pure - BETA_ROUTE * (viterbi_costs - min(viterbi_costs)) / 1000.0
-       escalate = (top1(f_1.8b) - top2(f_1.8b)) < TAU_ROUTE
-     with BETA_ROUTE = 0.95 and TAU_ROUTE = 1.90 frozen strictly from E0 StratCalib 2k.
-     ``viterbi_costs`` is NEVER written into ``teacher_scores``.
-  2. Distilled teacher targets (100% Pure LM log-likelihoods, ZERO dictionary cost inside):
-       - Arm A (Control):   teacher_scores = s_1.8b_pure on 100% of rows
-       - Arm B (Treatment): teacher_scores = 0.5 * s_1.8b_pure + 0.5 * s_13b_pure if escalate else s_1.8b_pure
-  3. Student Stage-2 training (identical candidate pool, student init, data, seed, budget, optimizer):
-       - ``use_viterbi_fusion = False`` -> BOTH Gold Listwise CE and Teacher KL train the student's
-         Pure LM ``score_matrix`` directly, making dictionary-cost double-counting impossible.
-  4. Inference / Evaluation (Viterbi applied EXACTLY ONCE):
-       - Calibrate student inference ``beta`` and temperature ``T`` STRICTLY on ``strat_calib_2k``.
-       - Evaluate Pure (beta=0) and Single-Layer Fused on unused ``e1_mini_val_unused_2k``,
-         ``blind_dev_3k``, and official held-out benchmarks (AJIMEE v1, AJIMEE v2 all/dev/test,
-         Anthy bidirectional, Anthy left-only). Never tune on held-out benchmarks.
+Hardened Engineering Guarantees:
+  1. Strict Benchmark Completeness (NO silent drops):
+       - Maps AJIMEE v2 splits ``v1`` (200), ``v2_dev``/``dev`` (298), ``v2_test``/``test`` (130),
+         ``ajimee_v2_all`` (628), ``anthy_bidir`` (1,747), ``anthy_left`` (1,747),
+         ``unused_val_2k`` (2,000), ``blind_dev_3k`` (3,000).
+       - In full mode, asserts exact counts for every benchmark and fails fast on any mismatch.
+       - Reports BOTH K=16 and production K=5 candidate limits (0 extra GPU passes).
+  2. Cryptographic Fingerprint-Guarded Resume & Run Isolation:
+       - Every run writes into an isolated ``<output_dir>/<run_id>/`` directory.
+       - Resumed teacher score JSONLs (both 1.8B full and 13B sparse escalated) MUST match sidecar
+         metadata (dataset fingerprint, teacher repo & revision, scoring conditions, routing rule)
+         AND per-row (row_idx uniqueness, doc_hash, label, candidate count, candidate-order hash).
+       - Resumed trained students MUST match exact ``train_fingerprint`` (train file SHA-256,
+         student base weights SHA-256, full Stage2Config) AND ``model.safetensors`` SHA-256.
+         Stale markers or mismatched score files ALWAYS fail fast instead of silently reusing.
+  3. True Mid-Stage Wall-Clock / CU Budget Guard (Exit Code 42):
+       - Enforced before every scoring chunk (1.8B & 13B), at every optimizer step inside
+         ``train_stage2`` (with periodic checkpoints + resumable budget-stop save), and before
+         every benchmark in ``eval_all``.
+  4. Zero Viterbi Double-Counting Contract:
+       - Routing rule ONLY decides which rows invoke 13B (``margin_fused_1.8b < 1.90``, ``beta=0.95``).
+       - ``teacher_scores`` contains 100% Pure LM log-likelihoods (ZERO Viterbi cost).
+       - Stage-2 training uses ``use_viterbi_fusion=False``; Viterbi is applied ONCE at inference.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
+import hashlib
 import json
 import math
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -36,8 +45,8 @@ from python.eval.run_phase_e0_teacher_bench import (
     E0_TEACHER_SPECS,
     FROZEN_BLIND_DEV_SHA256,
     FROZEN_STRAT_CALIB_SHA256,
+    SCORING_CONDITIONS,
     _fuse_linear,
-    _load_saved_scores,
     _rank_of_label,
     _softmax,
     _top1_idx,
@@ -48,11 +57,13 @@ from python.eval.run_phase_e0_teacher_bench import (
     load_frozen_split,
     load_teacher,
     paired_comparison,
-    score_full_split_resumable,
     score_records_chunked,
     sha256_file,
 )
 from python.train.train_stage2 import Stage2Config, train_stage2
+
+# Dedicated exit code when the hard CU / wall-clock budget ceiling stops execution cleanly
+EXIT_CODE_BUDGET_STOP = 42
 
 # Frozen E0 StratCalib-calibrated routing & teacher parameters (NEVER re-tuned on BlindDev/Benchmarks)
 BETA_ROUTE_1_8B = 0.95
@@ -60,6 +71,105 @@ TAU_ROUTE_1_8B = 1.90
 TEACHER_BETA_ARM_A = 0.95
 TEACHER_BETA_ARM_B = 0.15
 TEACHER_TEMP_PURE = 1.4
+
+EXPECTED_FULL_BENCHMARK_COUNTS: dict[str, int] = {
+    "unused_val_2k": 2000,
+    "blind_dev_3k": 3000,
+    "ajimee_v1": 200,
+    "ajimee_v2_all": 628,
+    "ajimee_v2_dev": 298,
+    "ajimee_v2_test": 130,
+    "anthy_bidir": 1747,
+    "anthy_left": 1747,
+}
+
+
+class BudgetStopException(RuntimeError):
+    """Raised when the hard CU or wall-clock budget ceiling is reached cleanly."""
+
+
+class BudgetClock:
+    """Enforces hard CU and wall-clock ceilings across all stages (with checkpoint safety margin)."""
+
+    def __init__(
+        self,
+        *,
+        cu_budget_limit: float = 0.0,
+        cu_per_hour: float = 12.5,
+        session_start_epoch: float = 0.0,
+        max_wall_seconds: float = 0.0,
+        safety_margin_s: float = 90.0,
+    ) -> None:
+        self.cu_budget_limit = float(cu_budget_limit)
+        self.cu_per_hour = max(float(cu_per_hour), 1e-6)
+        self.session_start_epoch = float(session_start_epoch) if session_start_epoch > 0 else time.time()
+        self.max_wall_seconds = float(max_wall_seconds)
+        self.safety_margin_s = float(safety_margin_s)
+
+    def effective_limit_s(self) -> float | None:
+        limits: list[float] = []
+        if self.cu_budget_limit > 0:
+            limits.append((self.cu_budget_limit / self.cu_per_hour) * 3600.0)
+        if self.max_wall_seconds > 0:
+            limits.append(self.max_wall_seconds)
+        if not limits:
+            return None
+        return min(limits)
+
+    def elapsed_s(self) -> float:
+        return max(0.0, time.time() - self.session_start_epoch)
+
+    def est_cu_used(self) -> float:
+        return round((self.elapsed_s() / 3600.0) * self.cu_per_hour, 3)
+
+    def remaining_s(self) -> float | None:
+        lim = self.effective_limit_s()
+        if lim is None:
+            return None
+        return lim - self.safety_margin_s - self.elapsed_s()
+
+    def check_or_raise(self, context: str, out_dir: Path) -> None:
+        rem = self.remaining_s()
+        if rem is not None and rem <= 0.0:
+            state = {
+                "status": "BUDGET_LIMIT_REACHED",
+                "context": context,
+                "elapsed_s": round(self.elapsed_s(), 1),
+                "est_cu_used": self.est_cu_used(),
+                "cu_budget_limit": self.cu_budget_limit,
+                "max_wall_seconds": self.max_wall_seconds,
+                "safety_margin_s": self.safety_margin_s,
+            }
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "budget_stop_state.json").write_text(
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            raise BudgetStopException(
+                f"Budget ceiling reached at {context}: elapsed={state['elapsed_s']}s, "
+                f"est_cu={state['est_cu_used']} / limit={self.cu_budget_limit}"
+            )
+
+
+def row_cand_hash(rec: dict[str, Any]) -> str:
+    """Deterministic 16-char hash of exact candidate list and order."""
+    payload = json.dumps([str(c) for c in rec["candidates"]], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def dataset_fingerprint(rows: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over exact row order, doc_hash, label, candidates, and viterbi_costs."""
+    h = hashlib.sha256()
+    for idx, r in enumerate(rows):
+        item = {
+            "i": idx,
+            "h": r.get("doc_hash"),
+            "l": int(r.get("label", -1)),
+            "c": [str(c) for c in r["candidates"]],
+            "v": [float(v) for v in r["viterbi_costs"]],
+        }
+        h.update(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 def compute_routing_mask(
@@ -103,59 +213,134 @@ def build_pure_teacher_targets(
     return arm_a, arm_b
 
 
-def _score_sparse_escalated_resumable(
-    model: Any,
-    tokenizer: Any,
+def _verify_and_load_resumed_score_map(
+    jsonl_path: Path,
+    meta_path: Path,
     rows: list[dict[str, Any]],
-    escalate_indices: list[int],
+    expected_indices: set[int],
+    expected_meta: dict[str, Any],
+) -> dict[int, list[float]]:
+    """Strictly verify sidecar metadata AND every resumed row's doc_hash/label/cand_hash/count/finiteness."""
+    if not jsonl_path.is_file():
+        return {}
+    if not meta_path.is_file():
+        raise ValueError(
+            f"Refusing to resume {jsonl_path}: missing required fingerprint sidecar {meta_path}. "
+            "Use a fresh --run-id to avoid mixing stale results."
+        )
+    saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for key in ("dataset_fingerprint", "teacher_repo", "teacher_revision", "scoring_conditions", "routing_rule"):
+        if saved_meta.get(key) != expected_meta.get(key):
+            raise ValueError(
+                f"Refusing stale resume for {jsonl_path}: sidecar mismatch on '{key}' "
+                f"(saved={saved_meta.get(key)!r} != expected={expected_meta.get(key)!r})."
+            )
+
+    loaded: dict[int, list[float]] = {}
+    for line_no, line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines()):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        ridx = int(rec["row_idx"])
+        if ridx not in expected_indices:
+            raise ValueError(
+                f"Stale/unexpected row_idx={ridx} at line {line_no} in {jsonl_path} (not in expected target set)."
+            )
+        if ridx in loaded:
+            raise ValueError(f"Duplicate row_idx={ridx} at line {line_no} in {jsonl_path}.")
+        src = rows[ridx]
+        if src.get("doc_hash") is not None and rec.get("doc_hash") != src.get("doc_hash"):
+            raise ValueError(
+                f"Stale resume doc_hash mismatch at row_idx={ridx} in {jsonl_path}: "
+                f"saved={rec.get('doc_hash')} != expected={src.get('doc_hash')}"
+            )
+        if int(rec["label"]) != int(src["label"]):
+            raise ValueError(
+                f"Stale resume label mismatch at row_idx={ridx} in {jsonl_path}: "
+                f"saved={rec['label']} != expected={src['label']}"
+            )
+        exp_chash = row_cand_hash(src)
+        if rec.get("cand_hash") != exp_chash:
+            raise ValueError(
+                f"Stale resume candidate-order hash mismatch at row_idx={ridx} in {jsonl_path}: "
+                f"saved={rec.get('cand_hash')} != expected={exp_chash}"
+            )
+        scs = [float(x) for x in rec["raw_scores"]]
+        if len(scs) != len(src["candidates"]) or any(not math.isfinite(x) for x in scs):
+            raise ValueError(f"Invalid/non-finite raw_scores at row_idx={ridx} in {jsonl_path}.")
+        loaded[ridx] = scs
+    return loaded
+
+
+def score_indices_verified_resumable(
+    model_loader_fn: Any,
+    rows: list[dict[str, Any]],
+    target_indices: list[int],
     out_jsonl: Path,
     *,
+    expected_meta: dict[str, Any],
     device: torch.device,
+    clock: BudgetClock,
+    run_dir: Path,
     max_batch_seqs: int = 64,
     chunk_records: int = 128,
 ) -> tuple[dict[int, list[float]], dict[str, Any]]:
-    """Score ONLY the escalated row indices with 13B, saving resumable JSONL."""
+    """Score ``target_indices`` with fingerprint-verified resume and per-chunk budget guard."""
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    loaded: dict[int, list[float]] = {}
-    if out_jsonl.is_file():
-        for line in out_jsonl.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            loaded[int(rec["row_idx"])] = [float(x) for x in rec["raw_scores"]]
-
-    todo = [idx for idx in escalate_indices if idx not in loaded]
+    meta_path = out_jsonl.with_suffix(".meta.json")
+    loaded = _verify_and_load_resumed_score_map(
+        out_jsonl, meta_path, rows, set(target_indices), expected_meta
+    )
+    todo = [idx for idx in target_indices if idx not in loaded]
+    load_s = 0.0
     scoring_s = 0.0
-    if todo:
-        with out_jsonl.open("a", encoding="utf-8") as fout:
-            for start in range(0, len(todo), chunk_records):
-                chunk_ids = todo[start : start + chunk_records]
-                chunk_rows = [rows[i] for i in chunk_ids]
-                scs_list, dt = score_records_chunked(
-                    model, tokenizer, chunk_rows, device=device, max_batch_seqs=max_batch_seqs, k_limit=None
-                )
-                scoring_s += dt
-                for ridx, rec, scs in zip(chunk_ids, chunk_rows, scs_list, strict=True):
-                    assert len(scs) == len(rec["candidates"])
-                    loaded[ridx] = [float(x) for x in scs]
-                    fout.write(
-                        json.dumps(
-                            {
-                                "row_idx": ridx,
-                                "doc_hash": rec.get("doc_hash"),
-                                "label": int(rec["label"]),
-                                "raw_scores": scs,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-                fout.flush()
 
+    if todo:
+        clock.check_or_raise(f"before_load:{out_jsonl.name}", run_dir)
+        if not meta_path.is_file():
+            meta_path.write_text(json.dumps(expected_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        model, tok, load_s = model_loader_fn()
+        try:
+            with out_jsonl.open("a", encoding="utf-8") as fout:
+                for start in range(0, len(todo), chunk_records):
+                    clock.check_or_raise(f"scoring:{out_jsonl.name}@chunk={start}/{len(todo)}", run_dir)
+                    chunk_ids = todo[start : start + chunk_records]
+                    chunk_rows = [rows[i] for i in chunk_ids]
+                    scs_list, dt = score_records_chunked(
+                        model, tok, chunk_rows, device=device, max_batch_seqs=max_batch_seqs, k_limit=None
+                    )
+                    scoring_s += dt
+                    for ridx, rec, scs in zip(chunk_ids, chunk_rows, scs_list, strict=True):
+                        assert len(scs) == len(rec["candidates"])
+                        loaded[ridx] = [float(x) for x in scs]
+                        fout.write(
+                            json.dumps(
+                                {
+                                    "row_idx": ridx,
+                                    "doc_hash": rec.get("doc_hash"),
+                                    "cand_hash": row_cand_hash(rec),
+                                    "label": int(rec["label"]),
+                                    "raw_scores": scs,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                    fout.flush()
+        finally:
+            del model
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    # Final post-condition integrity check
+    assert len(loaded) == len(target_indices)
     meta = {
         "out_jsonl": str(out_jsonl),
-        "n_escalated_total": len(escalate_indices),
+        "n_target_total": len(target_indices),
+        "n_resumed_verified": len(target_indices) - len(todo),
         "n_newly_scored": len(todo),
+        "model_load_s": load_s,
         "scoring_s": round(scoring_s, 3),
         "rec_per_s": round(len(todo) / max(scoring_s, 1e-6), 2) if todo else None,
     }
@@ -176,14 +361,71 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+def build_and_validate_benchmark_sets(
+    unused_val_rows: list[dict[str, Any]],
+    bd_rows: list[dict[str, Any]],
+    aj_all_rows: list[dict[str, Any]],
+    anthy_bi_rows: list[dict[str, Any]],
+    anthy_left_rows: list[dict[str, Any]],
+    *,
+    max_rows_smoke: int = 0,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build all 8 benchmark sets with exact AJIMEE split mapping (v1 / v2_dev / v2_test) & strict count assertions."""
+    if max_rows_smoke > 0:
+        unused_val_rows = unused_val_rows[:max_rows_smoke]
+        bd_rows = bd_rows[:max_rows_smoke]
+        anthy_bi_rows = anthy_bi_rows[:max_rows_smoke]
+        anthy_left_rows = anthy_left_rows[:max_rows_smoke]
+        # Stratified smoke slice across v1 / v2_dev / v2_test so ALL 4 AJIMEE splits are exercised
+        per_sp = max(2, max_rows_smoke // 3)
+        aj_v1 = [r for r in aj_all_rows if str(r.get("split", "")) == "v1"][:per_sp]
+        aj_dev = [r for r in aj_all_rows if str(r.get("split", "")) in ("v2_dev", "dev")][:per_sp]
+        aj_test = [r for r in aj_all_rows if str(r.get("split", "")) in ("v2_test", "test")][:per_sp]
+        aj_all_rows = aj_v1 + aj_dev + aj_test
+    else:
+        aj_v1 = [r for r in aj_all_rows if str(r.get("split", "")) == "v1"]
+        aj_dev = [r for r in aj_all_rows if str(r.get("split", "")) in ("v2_dev", "dev")]
+        aj_test = [r for r in aj_all_rows if str(r.get("split", "")) in ("v2_test", "test")]
+
+    bench_sets: dict[str, list[dict[str, Any]]] = {
+        "unused_val_2k": unused_val_rows,
+        "blind_dev_3k": bd_rows,
+        "ajimee_v1": aj_v1,
+        "ajimee_v2_all": aj_all_rows,
+        "ajimee_v2_dev": aj_dev,
+        "ajimee_v2_test": aj_test,
+        "anthy_bidir": anthy_bi_rows,
+        "anthy_left": anthy_left_rows,
+    }
+
+    # NEVER silently drop empty sets!
+    for name, items in bench_sets.items():
+        if not items:
+            raise ValueError(f"Benchmark split '{name}' is EMPTY! Refusing to continue with missing evaluation.")
+    if max_rows_smoke == 0:
+        mismatches = {
+            name: (len(bench_sets[name]), exp)
+            for name, exp in EXPECTED_FULL_BENCHMARK_COUNTS.items()
+            if len(bench_sets[name]) != exp
+        }
+        if mismatches:
+            raise ValueError(f"Strict benchmark count validation failed (actual, expected): {mismatches}")
+        if len(aj_v1) + len(aj_dev) + len(aj_test) != len(aj_all_rows):
+            raise ValueError(
+                f"AJIMEE split partition mismatch: v1({len(aj_v1)}) + dev({len(aj_dev)}) + test({len(aj_test)}) != all({len(aj_all_rows)})"
+            )
+    return bench_sets
+
+
 def evaluate_multi_expected_split(
     rows: list[dict[str, Any]],
     scores_list: list[list[float]],
     *,
     beta: float,
     temp: float = 1.0,
+    k_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Evaluate official benchmark rows where gold may be ``expected: list[str]`` or ``label: int``."""
+    """Evaluate benchmark rows supporting ``expected: list[str]`` or ``label: int`` and optional ``k_limit`` (e.g. K=5)."""
     n = len(rows)
     gp = 0
     hits_vec: list[int] = []
@@ -195,7 +437,12 @@ def evaluate_multi_expected_split(
     for r, raw in zip(rows, scores_list, strict=True):
         cands = list(r["candidates"])
         vit = [float(c) for c in r["viterbi_costs"]]
-        eff = _fuse_linear(raw, vit, beta)
+        raw_use = list(raw)
+        if k_limit is not None:
+            cands = cands[:k_limit]
+            vit = vit[:k_limit]
+            raw_use = raw_use[:k_limit]
+        eff = _fuse_linear(raw_use, vit, beta)
         pred = _top1_idx(eff)
         probs = _softmax(eff, temp=temp)
 
@@ -231,17 +478,38 @@ def evaluate_multi_expected_split(
     }
 
 
+def compute_train_fingerprint(
+    train_file: Path,
+    student_base: Path,
+    cfg: Stage2Config,
+) -> str:
+    """Cryptographic fingerprint binding train data, student base weights, and exact Stage2Config."""
+    base_weights = student_base / "model.safetensors"
+    base_sha = sha256_file(base_weights) if base_weights.is_file() else str(student_base)
+    cfg_dict = dataclasses.asdict(cfg)
+    # Exclude non-semantic runtime paths/wall-clock limit so legitimate resume after budget stop matches
+    for k in ("output_dir", "resume_from_checkpoint", "device", "max_wall_seconds", "save_every_steps"):
+        cfg_dict.pop(k, None)
+    cfg_norm = json.loads(json.dumps(cfg_dict, default=str, sort_keys=True))
+    payload = {
+        "train_file_sha256": sha256_file(train_file),
+        "student_base_safetensors_sha256": base_sha,
+        "stage2_config": cfg_norm,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
     lines = [
-        "# Phase E1-mini: Controlled 2-Arm Distillation Report (1.8B Pure vs 1.8B + Selective 13B Pure Blend)",
+        f"# Phase E1-mini Report (`run_id={report['run_id']}`)",
         "",
         "## Fixed Scientific Contract (Zero Viterbi Double-Counting)",
-        "- **Hard-case routing**: `margin_fused_1.8b < 1.90` (`beta_route=0.95`, fixed from E0 `StratCalib 2k`; `viterbi_costs` used ONLY in boolean routing mask).",
+        "- **Hard-case routing**: `margin_fused_1.8b < 1.90` (`beta_route=0.95`; `viterbi_costs` used ONLY in routing mask).",
         "- **Arm A teacher target**: 100% Pure `llm-jp-3-1.8b` log-likelihoods (ZERO Viterbi cost).",
         "- **Arm B teacher target**: 100% Pure `0.5 * 1.8B + 0.5 * 13B` on escalated rows, `1.8B` elsewhere (ZERO Viterbi cost).",
-        "- **Stage-2 student training**: Identical `v6_xsmall`, identical 30k pool, identical seed/optimizer/budget, `use_viterbi_fusion=False` (Viterbi applied ONCE at inference).",
+        "- **Stage-2 student training**: Identical `v6_xsmall`, identical data/seed/budget, `use_viterbi_fusion=False` (Viterbi applied ONCE at inference).",
         "",
-        "## Student Comparison Table (Arm A vs Arm B vs Base `v6_xsmall`)",
+        "## Student Comparison Table — K=16 (Arm B vs Arm A vs Base `v6_xsmall`)",
         "",
         "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A Pure / CalibFused | Arm B Pure / CalibFused | Arm B vs Arm A Pure (`+imp/-reg`, Δ, p) | Arm B vs Arm A Fused (`+imp/-reg`, Δ, p) | Arm B vs Base Fused (Δ, p) |",
         "|---|---|---|---|---|---|---|",
@@ -272,19 +540,52 @@ def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## Student Calibration (Strictly on `StratCalib 2k` Only)",
+        "## Production Candidate Count Check — K=5 (CalibFused, 0 extra GPU passes)",
         "",
+        "| Benchmark (`n`, Oracle@5) | Base K=5 | Arm A K=5 | Arm B K=5 | Arm B vs Arm A K=5 | Arm B vs Base K=5 |",
+        "|---|---:|---:|---:|---|---|",
     ])
+    for bname, bdata in report["benchmarks"].items():
+        m_base = bdata["models"]["base_v6_xsmall"]["k5_calib_fused"]
+        m_a = bdata["models"]["arm_a_1_8b_pure"]["k5_calib_fused"]
+        m_b = bdata["models"]["arm_b_sel13b_pure"]["k5_calib_fused"]
+        c_ba = bdata["comparisons"]["arm_b_vs_arm_a_k5_calib_fused"]
+        c_bb = bdata["comparisons"]["arm_b_vs_base_k5_calib_fused"]
+        lines.append(
+            f"| `{bname}` (`{m_base['n']}`, {m_base['oracle_pct']:.2f}%) "
+            f"| {m_base['top1_pct']:.2f}% | {m_a['top1_pct']:.2f}% | **{m_b['top1_pct']:.2f}%** "
+            f"| {_fmt_cmp(c_ba)} | {_fmt_cmp(c_bb)} |"
+        )
+
+    lines.extend(["", "## Student Calibration (Strictly on `StratCalib 2k` Only)", ""])
     for mname, cal in report["student_calibrations_on_strat_calib"].items():
         lines.append(f"- `{mname}`: `beta={cal['beta']:.2f}`, `temp_pure={cal['temp_pure']:.1f}`, `temp_fused={cal['temp_fused']:.1f}`")
     lines.append("")
     return "\n".join(lines)
 
 
+def _resolve_run_dir(args: argparse.Namespace) -> Path:
+    run_id = str(args.run_id).strip()
+    if not run_id:
+        raise ValueError("--run-id must be non-empty so each experiment writes to an isolated directory.")
+    return args.output_dir / run_id
+
+
+def _make_clock(args: argparse.Namespace) -> BudgetClock:
+    return BudgetClock(
+        cu_budget_limit=args.cu_budget_limit,
+        cu_per_hour=args.cu_per_hour,
+        session_start_epoch=args.session_start_epoch,
+        max_wall_seconds=args.max_wall_seconds,
+        safety_margin_s=args.budget_safety_margin_s,
+    )
+
+
 def stage_score_teachers(args: argparse.Namespace) -> None:
     device, gpu_info = detect_device_and_gpu_info(args.device)
-    out = args.output_dir
-    out.mkdir(parents=True, exist_ok=True)
+    run_dir = _resolve_run_dir(args)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    clock = _make_clock(args)
 
     train_rows = _load_jsonl(args.train_pool)
     val_rows = _load_jsonl(args.unused_val)
@@ -293,36 +594,51 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
         val_rows = val_rows[: args.max_rows_smoke]
 
     t1_repo = args.teacher_1_8b_override or E0_TEACHER_SPECS["T0_llmjp_1_8b"]["repo_id"]
-    t1_rev = None if args.teacher_1_8b_override else E0_TEACHER_SPECS["T0_llmjp_1_8b"]["revision"]
+    t1_rev = "local_override" if args.teacher_1_8b_override else E0_TEACHER_SPECS["T0_llmjp_1_8b"]["revision"]
     t2_repo = args.teacher_13b_override or E0_TEACHER_SPECS["T3_llmjp31_13b"]["repo_id"]
-    t2_rev = None if args.teacher_13b_override else E0_TEACHER_SPECS["T3_llmjp31_13b"]["revision"]
+    t2_rev = "local_override" if args.teacher_13b_override else E0_TEACHER_SPECS["T3_llmjp31_13b"]["revision"]
 
-    # 1. Score 100% of unused_val + train_30k with primary teacher (1.8B)
-    tr_1_8_p = out / "t_1_8b_train_scores.jsonl"
-    va_1_8_p = out / "t_1_8b_unused_val_scores.jsonl"
-    need_1_8 = not (
-        tr_1_8_p.is_file()
-        and va_1_8_p.is_file()
-        and sum(1 for l in tr_1_8_p.read_text(encoding="utf-8").splitlines() if l.strip()) == len(train_rows)
-        and sum(1 for l in va_1_8_p.read_text(encoding="utf-8").splitlines() if l.strip()) == len(val_rows)
+    tr_fp = dataset_fingerprint(train_rows)
+    va_fp = dataset_fingerprint(val_rows)
+    routing_rule = {"beta_route": BETA_ROUTE_1_8B, "tau_route": TAU_ROUTE_1_8B}
+
+    def _meta_for(fp: str, n: int, repo: str, rev: str) -> dict[str, Any]:
+        return {
+            "dataset_fingerprint": fp,
+            "n_rows": n,
+            "teacher_repo": repo,
+            "teacher_revision": rev,
+            "scoring_conditions": SCORING_CONDITIONS,
+            "routing_rule": routing_rule,
+        }
+
+    # 1. Score 100% of unused_val + train with primary 1.8B teacher (fingerprint-verified resume + chunk budget guard)
+    va_s1_map, va_m1 = score_indices_verified_resumable(
+        lambda: load_teacher(t1_repo, None if t1_rev == "local_override" else t1_rev, device, local_files_only=args.local_files_only),
+        val_rows,
+        list(range(len(val_rows))),
+        run_dir / "t_1_8b_unused_val_scores.jsonl",
+        expected_meta=_meta_for(va_fp, len(val_rows), t1_repo, t1_rev),
+        device=device,
+        clock=clock,
+        run_dir=run_dir,
+        max_batch_seqs=args.bs_1_8b,
+        chunk_records=256,
     )
-    meta_1_8: dict[str, Any] = {"skipped_already_complete": not need_1_8}
-    if need_1_8:
-        model1, tok1, load1_s = load_teacher(t1_repo, t1_rev, device, local_files_only=args.local_files_only)
-        va_m1 = score_full_split_resumable(
-            model1, tok1, val_rows, va_1_8_p, device=device, max_batch_seqs=args.bs_1_8b, chunk_records=256
-        )
-        tr_m1 = score_full_split_resumable(
-            model1, tok1, train_rows, tr_1_8_p, device=device, max_batch_seqs=args.bs_1_8b, chunk_records=256
-        )
-        meta_1_8 = {"model_load_s": load1_s, "unused_val": va_m1, "train": tr_m1}
-        del model1
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-    tr_s1, tr_aud1 = _load_saved_scores(tr_1_8_p, train_rows)
-    va_s1, va_aud1 = _load_saved_scores(va_1_8_p, val_rows)
+    tr_s1_map, tr_m1 = score_indices_verified_resumable(
+        lambda: load_teacher(t1_repo, None if t1_rev == "local_override" else t1_rev, device, local_files_only=args.local_files_only),
+        train_rows,
+        list(range(len(train_rows))),
+        run_dir / "t_1_8b_train_scores.jsonl",
+        expected_meta=_meta_for(tr_fp, len(train_rows), t1_repo, t1_rev),
+        device=device,
+        clock=clock,
+        run_dir=run_dir,
+        max_batch_seqs=args.bs_1_8b,
+        chunk_records=256,
+    )
+    tr_s1 = [tr_s1_map[i] for i in range(len(train_rows))]
+    va_s1 = [va_s1_map[i] for i in range(len(val_rows))]
 
     # 2. Apply frozen hard-case routing mask (margin_fused_1.8b < 1.90)
     tr_esc = compute_routing_mask(train_rows, tr_s1)
@@ -335,27 +651,38 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    # 3. Score ONLY escalated rows with 13B
-    tr_13_p = out / "t_13b_train_escalated_scores.jsonl"
-    va_13_p = out / "t_13b_unused_val_escalated_scores.jsonl"
-    model2, tok2, load2_s = load_teacher(t2_repo, t2_rev, device, local_files_only=args.local_files_only)
-    va_s2_map, va_m2 = _score_sparse_escalated_resumable(
-        model2, tok2, val_rows, va_esc_idxs, va_13_p, device=device, max_batch_seqs=args.bs_13b
+    # 3. Score ONLY escalated rows with 13B (fingerprint-verified resume + chunk budget guard)
+    va_s2_map, va_m2 = score_indices_verified_resumable(
+        lambda: load_teacher(t2_repo, None if t2_rev == "local_override" else t2_rev, device, local_files_only=args.local_files_only),
+        val_rows,
+        va_esc_idxs,
+        run_dir / "t_13b_unused_val_escalated_scores.jsonl",
+        expected_meta=_meta_for(va_fp, len(val_rows), t2_repo, t2_rev),
+        device=device,
+        clock=clock,
+        run_dir=run_dir,
+        max_batch_seqs=args.bs_13b,
+        chunk_records=128,
     )
-    tr_s2_map, tr_m2 = _score_sparse_escalated_resumable(
-        model2, tok2, train_rows, tr_esc_idxs, tr_13_p, device=device, max_batch_seqs=args.bs_13b
+    tr_s2_map, tr_m2 = score_indices_verified_resumable(
+        lambda: load_teacher(t2_repo, None if t2_rev == "local_override" else t2_rev, device, local_files_only=args.local_files_only),
+        train_rows,
+        tr_esc_idxs,
+        run_dir / "t_13b_train_escalated_scores.jsonl",
+        expected_meta=_meta_for(tr_fp, len(train_rows), t2_repo, t2_rev),
+        device=device,
+        clock=clock,
+        run_dir=run_dir,
+        max_batch_seqs=args.bs_13b,
+        chunk_records=128,
     )
-    del model2
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
 
     # 4. Build PURE LM teacher targets (ZERO Viterbi in teacher_scores!)
     tr_arm_a, tr_arm_b = build_pure_teacher_targets(tr_s1, tr_s2_map, tr_esc)
     va_arm_a, va_arm_b = build_pure_teacher_targets(va_s1, va_s2_map, va_esc)
 
-    arm_a_path = out / "arm_a_train_distill.jsonl"
-    arm_b_path = out / "arm_b_train_distill.jsonl"
+    arm_a_path = run_dir / "arm_a_train_distill.jsonl"
+    arm_b_path = run_dir / "arm_b_train_distill.jsonl"
     sha_a = _write_distill_jsonl(train_rows, tr_arm_a, arm_a_path)
     sha_b = _write_distill_jsonl(train_rows, tr_arm_b, arm_b_path)
 
@@ -369,9 +696,12 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
 
     teacher_rep = {
         "stage": "score_teachers",
+        "run_id": args.run_id,
         "gpu_info": gpu_info,
-        "routing_rule": {"beta_route": BETA_ROUTE_1_8B, "tau_route": TAU_ROUTE_1_8B},
+        "routing_rule": routing_rule,
         "teacher_target_contract": "PURE_LM_ONLY_ZERO_VITERBI_IN_TEACHER_SCORES",
+        "train_dataset_fingerprint": tr_fp,
+        "unused_val_dataset_fingerprint": va_fp,
         "train_stats": {
             "n_total": len(train_rows),
             "n_escalated_13b": len(tr_esc_idxs),
@@ -392,10 +722,13 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
             "arm_b_vs_arm_a_pure": cmp_p,
             "arm_b_vs_arm_a_fused": cmp_f,
         },
-        "timing": {"t_1_8b": meta_1_8, "t_13b": {"model_load_s": load2_s, "unused_val": va_m2, "train": tr_m2}},
-        "integrity_audits": {"train_1_8b": tr_aud1, "unused_val_1_8b": va_aud1},
+        "timing": {
+            "t_1_8b": {"unused_val": va_m1, "train": tr_m1},
+            "t_13b": {"unused_val": va_m2, "train": tr_m2},
+            "est_cu_used": clock.est_cu_used(),
+        },
     }
-    (out / "teacher_unused_val_report.json").write_text(
+    (run_dir / "teacher_unused_val_report.json").write_text(
         json.dumps(teacher_rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(
@@ -409,22 +742,19 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
 
 def stage_train_2arms(args: argparse.Namespace) -> None:
     device, gpu_info = detect_device_and_gpu_info(args.device)
-    out = args.output_dir
-    train_summary: dict[str, Any] = {"stage": "train_2arms", "gpu_info": gpu_info, "arms": {}}
+    run_dir = _resolve_run_dir(args)
+    clock = _make_clock(args)
+    train_summary: dict[str, Any] = {"stage": "train_2arms", "run_id": args.run_id, "gpu_info": gpu_info, "arms": {}}
 
     for arm_name, train_file in (
-        ("arm_a_1_8b_pure", out / "arm_a_train_distill.jsonl"),
-        ("arm_b_sel13b_pure", out / "arm_b_train_distill.jsonl"),
+        ("arm_a_1_8b_pure", run_dir / "arm_a_train_distill.jsonl"),
+        ("arm_b_sel13b_pure", run_dir / "arm_b_train_distill.jsonl"),
     ):
-        arm_out = out / f"student_{arm_name}"
-        marker = arm_out / "train_complete.json"
-        if marker.is_file():
-            print(f"[E1-mini-train] SKIP {arm_name} (already complete: {marker})", flush=True)
-            train_summary["arms"][arm_name] = json.loads(marker.read_text(encoding="utf-8"))
-            continue
+        arm_out = run_dir / f"student_{arm_name}"
         if not train_file.is_file():
             raise FileNotFoundError(f"Distill training file missing: {train_file}")
 
+        rem_s = clock.remaining_s()
         cfg = Stage2Config(
             input_paths=(train_file,),
             tokenizer_dir=args.student_base,
@@ -458,7 +788,7 @@ def stage_train_2arms(args: argparse.Namespace) -> None:
             max_steps=args.max_steps if args.max_steps > 0 else None,
             epochs=args.epochs,
             max_grad_norm=1.0,
-            save_every_steps=0,
+            save_every_steps=args.save_every_steps,
             device=str(device),
             seed=args.seed,
             embed_lr_scale=0.25,
@@ -466,13 +796,66 @@ def stage_train_2arms(args: argparse.Namespace) -> None:
             stop_teacher_on_confident_mismatch=True,
             teacher_mismatch_threshold=0.2,
             teacher_entropy_weighting=True,
+            max_wall_seconds=rem_s,
         )
+        fp = compute_train_fingerprint(train_file, args.student_base, cfg)
+        marker = arm_out / "train_complete.json"
+        if marker.is_file():
+            saved = json.loads(marker.read_text(encoding="utf-8"))
+            weights_p = arm_out / "model.safetensors"
+            if saved.get("train_fingerprint") != fp:
+                raise ValueError(
+                    f"Refusing stale student skip for {arm_name}: train_complete.json fingerprint "
+                    f"{saved.get('train_fingerprint')} != expected {fp}. Use a fresh --run-id."
+                )
+            if not weights_p.is_file() or sha256_file(weights_p) != saved.get("model_safetensors_sha256"):
+                raise ValueError(
+                    f"Refusing stale student skip for {arm_name}: model.safetensors missing or SHA-256 mismatch."
+                )
+            print(f"[E1-mini-train] SKIP {arm_name} (verified fingerprint={fp[:12]} & weights SHA-256)", flush=True)
+            train_summary["arms"][arm_name] = saved
+            continue
+
+        # Check for valid mid-run resumable checkpoint with matching fingerprint
+        partial_meta_p = arm_out / "train_partial_fingerprint.json"
+        if (arm_out / "training_state.pt").is_file() and partial_meta_p.is_file():
+            pmeta = json.loads(partial_meta_p.read_text(encoding="utf-8"))
+            if pmeta.get("train_fingerprint") != fp:
+                raise ValueError(
+                    f"Refusing stale partial checkpoint resume for {arm_name}: fingerprint mismatch."
+                )
+            cfg = dataclasses.replace(cfg, resume_from_checkpoint=arm_out)
+            print(f"[E1-mini-train] RESUME {arm_name} from partial checkpoint {arm_out} (fp={fp[:12]})", flush=True)
+
+        clock.check_or_raise(f"before_train:{arm_name}", run_dir)
+        arm_out.mkdir(parents=True, exist_ok=True)
+        partial_meta_p.write_text(json.dumps({"train_fingerprint": fp}, indent=2) + "\n", encoding="utf-8")
+
         t0 = time.perf_counter()
-        print(f"[E1-mini-train] START {arm_name} from {args.student_base} on {device}", flush=True)
+        print(f"[E1-mini-train] START {arm_name} from {args.student_base} on {device} (fp={fp[:12]}, rem_s={rem_s})", flush=True)
         res = train_stage2(cfg)
         dt = time.perf_counter() - t0
+        if res.stopped_by_wall_budget:
+            state = {
+                "status": "BUDGET_LIMIT_REACHED_MID_TRAIN",
+                "arm": arm_name,
+                "global_step": res.global_step,
+                "train_fingerprint": fp,
+                "elapsed_s": round(clock.elapsed_s(), 1),
+                "est_cu_used": clock.est_cu_used(),
+            }
+            (run_dir / "budget_stop_state.json").write_text(
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            raise BudgetStopException(
+                f"Training stopped cleanly mid-run at step={res.global_step} for {arm_name} (checkpoint saved)."
+            )
+
+        weights_sha = sha256_file(arm_out / "model.safetensors")
         info = {
             "arm": arm_name,
+            "train_fingerprint": fp,
+            "model_safetensors_sha256": weights_sha,
             "train_file": str(train_file),
             "student_base": str(args.student_base),
             "output_dir": str(arm_out),
@@ -496,14 +879,15 @@ def stage_train_2arms(args: argparse.Namespace) -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    (out / "train_2arms_summary.json").write_text(
+    (run_dir / "train_2arms_summary.json").write_text(
         json.dumps(train_summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
 
 def stage_eval_all(args: argparse.Namespace) -> None:
     device, gpu_info = detect_device_and_gpu_info(args.device)
-    out = args.output_dir
+    run_dir = _resolve_run_dir(args)
+    clock = _make_clock(args)
 
     sc_rows, sc_sha = load_frozen_split(args.strat_calib, expected_sha256=FROZEN_STRAT_CALIB_SHA256)
     bd_rows, bd_sha = load_frozen_split(args.blind_dev, expected_sha256=FROZEN_BLIND_DEV_SHA256)
@@ -514,69 +898,73 @@ def stage_eval_all(args: argparse.Namespace) -> None:
 
     if args.max_rows_smoke > 0:
         sc_rows = sc_rows[: args.max_rows_smoke]
-        bd_rows = bd_rows[: args.max_rows_smoke]
-        unused_val_rows = unused_val_rows[: args.max_rows_smoke]
-        aj_all_rows = aj_all_rows[: args.max_rows_smoke]
-        anthy_bi_rows = anthy_bi_rows[: args.max_rows_smoke]
-        anthy_left_rows = anthy_left_rows[: args.max_rows_smoke]
 
-    bench_sets: dict[str, list[dict[str, Any]]] = {
-        "unused_val_2k": unused_val_rows,
-        "blind_dev_3k": bd_rows,
-        "ajimee_v1": [r for r in aj_all_rows if str(r.get("split", "")) == "v1"] or aj_all_rows,
-        "ajimee_v2_all": aj_all_rows,
-        "ajimee_v2_dev": [r for r in aj_all_rows if str(r.get("split", "")) == "dev"],
-        "ajimee_v2_test": [r for r in aj_all_rows if str(r.get("split", "")) == "test"],
-        "anthy_bidir": anthy_bi_rows,
-        "anthy_left": anthy_left_rows,
-    }
-    bench_sets = {k: v for k, v in bench_sets.items() if v}
+    bench_sets = build_and_validate_benchmark_sets(
+        unused_val_rows,
+        bd_rows,
+        aj_all_rows,
+        anthy_bi_rows,
+        anthy_left_rows,
+        max_rows_smoke=args.max_rows_smoke,
+    )
 
     model_dirs = {
         "base_v6_xsmall": args.student_base,
-        "arm_a_1_8b_pure": out / "student_arm_a_1_8b_pure",
-        "arm_b_sel13b_pure": out / "student_arm_b_sel13b_pure",
+        "arm_a_1_8b_pure": run_dir / "student_arm_a_1_8b_pure",
+        "arm_b_sel13b_pure": run_dir / "student_arm_b_sel13b_pure",
     }
+    # Verify trained students actually completed before evaluating
+    for mname in ("arm_a_1_8b_pure", "arm_b_sel13b_pure"):
+        if not (model_dirs[mname] / "train_complete.json").is_file():
+            raise FileNotFoundError(f"Cannot run eval_all: {mname} has no train_complete.json in {model_dirs[mname]}")
 
     calibrations: dict[str, dict[str, float]] = {}
     bench_hits: dict[str, dict[str, dict[str, list[int]]]] = {b: {} for b in bench_sets}
     bench_metrics: dict[str, dict[str, Any]] = {b: {"models": {}} for b in bench_sets}
 
     for mname, mdir in model_dirs.items():
+        clock.check_or_raise(f"eval_model:{mname}", run_dir)
         print(f"[E1-mini-eval] Scoring model={mname} path={mdir} on {device}", flush=True)
-        model, tok, load_s = load_teacher(str(mdir), None, device, local_files_only=True)
+        model, tok, _ = load_teacher(str(mdir), None, device, local_files_only=True)
+        try:
+            # 1. Calibrate inference beta & T STRICTLY on StratCalib 2k
+            sc_scs, _ = score_records_chunked(model, tok, sc_rows, device=device, max_batch_seqs=args.eval_batch_seqs)
+            cal = calibrate_on_strat_calib(sc_rows, sc_scs)
+            calibrations[mname] = cal
 
-        # 1. Calibrate inference beta & T STRICTLY on StratCalib 2k
-        sc_scs, _ = score_records_chunked(model, tok, sc_rows, device=device, max_batch_seqs=args.eval_batch_seqs)
-        cal = calibrate_on_strat_calib(sc_rows, sc_scs)
-        calibrations[mname] = cal
+            # 2. Score each benchmark ONCE, evaluate K=16 (Pure/CalibFused/b035/b130) & production K=5
+            for bname, brows in bench_sets.items():
+                clock.check_or_raise(f"eval:{mname}:{bname}", run_dir)
+                b_scs, dt = score_records_chunked(model, tok, brows, device=device, max_batch_seqs=args.eval_batch_seqs)
+                ev_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"])
+                ev_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"])
+                ev_b035 = evaluate_multi_expected_split(brows, b_scs, beta=0.35, temp=cal["temp_fused"])
+                ev_b130 = evaluate_multi_expected_split(brows, b_scs, beta=1.30, temp=cal["temp_fused"])
+                ev_k5_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"], k_limit=5)
+                ev_k5_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"], k_limit=5)
 
-        # 2. Score each benchmark ONCE, evaluate Pure + Calib-Fused + Prod-Fused (0.35 / 1.30)
-        for bname, brows in bench_sets.items():
-            b_scs, dt = score_records_chunked(model, tok, brows, device=device, max_batch_seqs=args.eval_batch_seqs)
-            ev_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"])
-            ev_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"])
-            ev_b035 = evaluate_multi_expected_split(brows, b_scs, beta=0.35, temp=cal["temp_fused"])
-            ev_b130 = evaluate_multi_expected_split(brows, b_scs, beta=1.30, temp=cal["temp_fused"])
-
-            bench_hits[bname][mname] = {
-                "pure": ev_pure["hits_vec"],
-                "calib_fused": ev_cf["hits_vec"],
-                "fused_b035": ev_b035["hits_vec"],
-                "fused_b130": ev_b130["hits_vec"],
-            }
-            bench_metrics[bname]["models"][mname] = {
-                "scoring_s": round(dt, 3),
-                "pure": {k: v for k, v in ev_pure.items() if k != "hits_vec"},
-                "calib_fused": {k: v for k, v in ev_cf.items() if k != "hits_vec"},
-                "fused_b035": {k: v for k, v in ev_b035.items() if k != "hits_vec"},
-                "fused_b130": {k: v for k, v in ev_b130.items() if k != "hits_vec"},
-            }
-
-        del model
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+                bench_hits[bname][mname] = {
+                    "pure": ev_pure["hits_vec"],
+                    "calib_fused": ev_cf["hits_vec"],
+                    "fused_b035": ev_b035["hits_vec"],
+                    "fused_b130": ev_b130["hits_vec"],
+                    "k5_pure": ev_k5_pure["hits_vec"],
+                    "k5_calib_fused": ev_k5_cf["hits_vec"],
+                }
+                bench_metrics[bname]["models"][mname] = {
+                    "scoring_s": round(dt, 3),
+                    "pure": {k: v for k, v in ev_pure.items() if k != "hits_vec"},
+                    "calib_fused": {k: v for k, v in ev_cf.items() if k != "hits_vec"},
+                    "fused_b035": {k: v for k, v in ev_b035.items() if k != "hits_vec"},
+                    "fused_b130": {k: v for k, v in ev_b130.items() if k != "hits_vec"},
+                    "k5_pure": {k: v for k, v in ev_k5_pure.items() if k != "hits_vec"},
+                    "k5_calib_fused": {k: v for k, v in ev_k5_cf.items() if k != "hits_vec"},
+                }
+        finally:
+            del model
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     for bname in bench_sets:
         h = bench_hits[bname]
@@ -585,25 +973,30 @@ def stage_eval_all(args: argparse.Namespace) -> None:
             "arm_b_vs_arm_a_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["arm_a_1_8b_pure"]["calib_fused"]),
             "arm_b_vs_arm_a_b035": paired_comparison(h["arm_b_sel13b_pure"]["fused_b035"], h["arm_a_1_8b_pure"]["fused_b035"]),
             "arm_b_vs_arm_a_b130": paired_comparison(h["arm_b_sel13b_pure"]["fused_b130"], h["arm_a_1_8b_pure"]["fused_b130"]),
+            "arm_b_vs_arm_a_k5_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["k5_calib_fused"], h["arm_a_1_8b_pure"]["k5_calib_fused"]),
             "arm_b_vs_base_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["base_v6_xsmall"]["pure"]),
             "arm_b_vs_base_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
+            "arm_b_vs_base_k5_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["k5_calib_fused"], h["base_v6_xsmall"]["k5_calib_fused"]),
             "arm_a_vs_base_calib_fused": paired_comparison(h["arm_a_1_8b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
         }
 
     report = {
-        "schema_version": "1.0.0",
+        "schema_version": "2.0.0",
         "phase": "E1_MINI_SELECTIVE13B_2ARM_DISTILL",
+        "run_id": args.run_id,
         "gpu_info": gpu_info,
+        "est_cu_used": clock.est_cu_used(),
         "inputs": {
             "strat_calib_2k_sha256": sc_sha,
             "blind_dev_3k_sha256": bd_sha,
             "unused_val_2k_sha256": sha256_file(args.unused_val),
+            "benchmark_counts": {k: len(v) for k, v in bench_sets.items()},
         },
         "student_calibrations_on_strat_calib": calibrations,
         "benchmarks": bench_metrics,
     }
-    rep_json = out / "phase_e1_mini_report.json"
-    rep_md = out / "phase_e1_mini_report.md"
+    rep_json = run_dir / "phase_e1_mini_report.json"
+    rep_md = run_dir / "phase_e1_mini_report.md"
     rep_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     md_text = _render_e1_mini_markdown(report)
     rep_md.write_text(md_text, encoding="utf-8")
@@ -614,6 +1007,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Phase E1-mini 2-Arm Controlled Selective-13B Distillation Runner")
     ap.add_argument("--stage", choices=("score_teachers", "train_2arms", "eval_all"), required=True)
     ap.add_argument("--output-dir", type=Path, required=True)
+    ap.add_argument("--run-id", type=str, required=True, help="Isolated run subdirectory name")
     ap.add_argument("--train-pool", type=Path, default=None)
     ap.add_argument("--unused-val", type=Path, default=None)
     ap.add_argument("--strat-calib", type=Path, default=None)
@@ -634,17 +1028,28 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--warmup-steps", type=int, default=150)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--save-every-steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=606)
     ap.add_argument("--max-rows-smoke", type=int, default=0)
     ap.add_argument("--local-files-only", action="store_true")
+    # Hard CU / wall-clock budget ceiling arguments enforced inside ALL 3 stages
+    ap.add_argument("--cu-budget-limit", type=float, default=12.0)
+    ap.add_argument("--cu-per-hour", type=float, default=12.5)
+    ap.add_argument("--session-start-epoch", type=float, default=0.0)
+    ap.add_argument("--max-wall-seconds", type=float, default=0.0)
+    ap.add_argument("--budget-safety-margin-s", type=float, default=90.0)
     args = ap.parse_args(argv)
 
-    if args.stage == "score_teachers":
-        stage_score_teachers(args)
-    elif args.stage == "train_2arms":
-        stage_train_2arms(args)
-    elif args.stage == "eval_all":
-        stage_eval_all(args)
+    try:
+        if args.stage == "score_teachers":
+            stage_score_teachers(args)
+        elif args.stage == "train_2arms":
+            stage_train_2arms(args)
+        elif args.stage == "eval_all":
+            stage_eval_all(args)
+    except BudgetStopException as exc:
+        print(f"[BUDGET_STOP rc={EXIT_CODE_BUDGET_STOP}] {exc}", flush=True)
+        sys.exit(EXIT_CODE_BUDGET_STOP)
 
 
 if __name__ == "__main__":
