@@ -6,7 +6,7 @@ Hardened Engineering Guarantees:
          ``ajimee_v2_all`` (628), ``anthy_bidir`` (1,747), ``anthy_left`` (1,747),
          ``unused_val_2k`` (2,000), ``blind_dev_3k`` (3,000).
        - In full mode, asserts exact counts for every benchmark and fails fast on any mismatch.
-       - Reports BOTH K=16 and production K=5 candidate limits (0 extra GPU passes).
+       - Reports BOTH K=16 and its first-five candidate slice (0 extra GPU passes).
   2. Cryptographic Fingerprint-Guarded Resume & Run Isolation:
        - Every run writes into an isolated ``<output_dir>/<run_id>/`` directory.
        - Resumed teacher score JSONLs (both 1.8B full and 13B sparse escalated) MUST match sidecar
@@ -15,7 +15,7 @@ Hardened Engineering Guarantees:
        - Resumed trained students MUST match exact ``train_fingerprint`` (train file SHA-256,
          student base weights SHA-256, full Stage2Config) AND ``model.safetensors`` SHA-256.
          Stale markers or mismatched score files ALWAYS fail fast instead of silently reusing.
-  3. True Mid-Stage Wall-Clock / CU Budget Guard (Exit Code 42):
+  3. Mid-Stage Wall-Clock / Estimated CU Guard (Exit Code 42):
        - Enforced before every scoring chunk (1.8B & 13B), at every optimizer step inside
          ``train_stage2`` (with periodic checkpoints + resumable budget-stop save), and before
          every benchmark in ``eval_all``.
@@ -41,6 +41,7 @@ from typing import Any
 import torch
 
 from python.eval.eval_phase_e0_selective_13b import top1_top2_margin
+from python.eval.sumire_prod_5slot import evaluate_sumire_prod_5slot
 from python.eval.run_phase_e0_teacher_bench import (
     E0_TEACHER_SPECS,
     FROZEN_BLIND_DEV_SHA256,
@@ -89,7 +90,7 @@ class BudgetStopException(RuntimeError):
 
 
 class BudgetClock:
-    """Enforces hard CU and wall-clock ceilings across all stages (with checkpoint safety margin)."""
+    """Cooperative elapsed-time guard; CU are estimated from the configured rate."""
 
     def __init__(
         self,
@@ -157,17 +158,17 @@ def row_cand_hash(rec: dict[str, Any]) -> str:
 
 
 def dataset_fingerprint(rows: list[dict[str, Any]]) -> str:
-    """Deterministic SHA-256 over exact row order, doc_hash, label, candidates, and viterbi_costs."""
-    h = hashlib.sha256()
-    for idx, r in enumerate(rows):
-        item = {
-            "i": idx,
-            "h": r.get("doc_hash"),
-            "l": int(r.get("label", -1)),
-            "c": [str(c) for c in r["candidates"]],
-            "v": [float(v) for v in r["viterbi_costs"]],
-        }
-        h.update(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    """Hash complete decoded rows in order, including both contexts and candidate order.
+
+    Version the hash so caches produced by the old, incomplete preimage fail closed.
+    Only JSON object key order is ignored; text, list order and row order are preserved.
+    """
+    h = hashlib.sha256(b"phase-e1-mini-complete-rows-v2\n")
+    for row in rows:
+        payload = json.dumps(
+            row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        h.update(payload)
         h.update(b"\n")
     return h.hexdigest()
 
@@ -509,10 +510,10 @@ def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
         "- **Arm B teacher target**: 100% Pure `0.5 * 1.8B + 0.5 * 13B` on escalated rows, `1.8B` elsewhere (ZERO Viterbi cost).",
         "- **Stage-2 student training**: Identical `v6_xsmall`, identical data/seed/budget, `use_viterbi_fusion=False` (Viterbi applied ONCE at inference).",
         "",
-        "## Student Comparison Table — K=16 (Arm B vs Arm A vs Base `v6_xsmall`)",
+        "## Primary Sumire Production 5-Slot + JointCandidateFusion + Promotion Guard",
         "",
-        "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A Pure / CalibFused | Arm B Pure / CalibFused | Arm B vs Arm A Pure (`+imp/-reg`, Δ, p) | Arm B vs Arm A Fused (`+imp/-reg`, Δ, p) | Arm B vs Base Fused (Δ, p) |",
-        "|---|---|---|---|---|---|---|",
+        "| Benchmark (`n`, Oracle@Prod5) | Base Prod5 | Arm A Prod5 | Arm B Prod5 | Arm B vs Arm A Prod5 (`+imp/-reg`, Δ, p) | Arm B vs Base Prod5 (`+imp/-reg`, Δ, p) | Arm A vs Base Prod5 (`+imp/-reg`, Δ, p) |",
+        "|---|---:|---:|---:|---|---|---|",
     ]
 
     def _fmt_cmp(c: dict[str, Any] | None) -> str:
@@ -520,6 +521,27 @@ def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
             return "—"
         sig = "*" if c.get("significant_95") else ""
         return f"+{c['improved']}/-{c['regressed']} ({c['delta_pt']:+.2f}pt{sig}, p={c['mcnemar_p']:.4f})"
+
+    for bname, bdata in report["benchmarks"].items():
+        m_base = bdata["models"]["base_v6_xsmall"]["sumire_prod_5slot"]
+        m_a = bdata["models"]["arm_a_1_8b_pure"]["sumire_prod_5slot"]
+        m_b = bdata["models"]["arm_b_sel13b_pure"]["sumire_prod_5slot"]
+        c_ba = bdata["comparisons"]["arm_b_vs_arm_a_prod5"]
+        c_bb = bdata["comparisons"]["arm_b_vs_base_prod5"]
+        c_ab = bdata["comparisons"]["arm_a_vs_base_prod5"]
+        lines.append(
+            f"| `{bname}` (`{m_base['n']}`, {m_base['oracle_pct']:.2f}%) "
+            f"| {m_base['top1_pct']:.2f}% | {m_a['top1_pct']:.2f}% | **{m_b['top1_pct']:.2f}%** "
+            f"| {_fmt_cmp(c_ba)} | {_fmt_cmp(c_bb)} | {_fmt_cmp(c_ab)} |"
+        )
+
+    lines.extend([
+        "",
+        "## Diagnostic K=16 Comparison (Pure LM & StratCalib Linear Fusion)",
+        "",
+        "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A Pure / CalibFused | Arm B Pure / CalibFused | Arm B vs Arm A Pure (`+imp/-reg`, Δ, p) | Arm B vs Arm A Fused (`+imp/-reg`, Δ, p) | Arm B vs Base Fused (Δ, p) |",
+        "|---|---|---|---|---|---|---|",
+    ])
 
     for bname, bdata in report["benchmarks"].items():
         m_base = bdata["models"]["base_v6_xsmall"]
@@ -536,25 +558,6 @@ def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
             f"| {m_a['pure']['top1_pct']:.2f}% / {m_a['calib_fused']['top1_pct']:.2f}% "
             f"| **{m_b['pure']['top1_pct']:.2f}% / {m_b['calib_fused']['top1_pct']:.2f}%** "
             f"| {_fmt_cmp(c_ba_p)} | {_fmt_cmp(c_ba_f)} | {c_bb_f['delta_pt']:+.2f}pt (p={c_bb_f['mcnemar_p']:.4f}) |"
-        )
-
-    lines.extend([
-        "",
-        "## Production Candidate Count Check — K=5 (CalibFused, 0 extra GPU passes)",
-        "",
-        "| Benchmark (`n`, Oracle@5) | Base K=5 | Arm A K=5 | Arm B K=5 | Arm B vs Arm A K=5 | Arm B vs Base K=5 |",
-        "|---|---:|---:|---:|---|---|",
-    ])
-    for bname, bdata in report["benchmarks"].items():
-        m_base = bdata["models"]["base_v6_xsmall"]["k5_calib_fused"]
-        m_a = bdata["models"]["arm_a_1_8b_pure"]["k5_calib_fused"]
-        m_b = bdata["models"]["arm_b_sel13b_pure"]["k5_calib_fused"]
-        c_ba = bdata["comparisons"]["arm_b_vs_arm_a_k5_calib_fused"]
-        c_bb = bdata["comparisons"]["arm_b_vs_base_k5_calib_fused"]
-        lines.append(
-            f"| `{bname}` (`{m_base['n']}`, {m_base['oracle_pct']:.2f}%) "
-            f"| {m_base['top1_pct']:.2f}% | {m_a['top1_pct']:.2f}% | **{m_b['top1_pct']:.2f}%** "
-            f"| {_fmt_cmp(c_ba)} | {_fmt_cmp(c_bb)} |"
         )
 
     lines.extend(["", "## Student Calibration (Strictly on `StratCalib 2k` Only)", ""])
@@ -932,33 +935,30 @@ def stage_eval_all(args: argparse.Namespace) -> None:
             cal = calibrate_on_strat_calib(sc_rows, sc_scs)
             calibrations[mname] = cal
 
-            # 2. Score each benchmark ONCE, evaluate K=16 (Pure/CalibFused/b035/b130) & production K=5
+            # 2. Score each benchmark ONCE, evaluate Sumire Production 5-Slot + K=16 Pure/CalibFused
             for bname, brows in bench_sets.items():
                 clock.check_or_raise(f"eval:{mname}:{bname}", run_dir)
                 b_scs, dt = score_records_chunked(model, tok, brows, device=device, max_batch_seqs=args.eval_batch_seqs)
+                ev_prod5 = evaluate_sumire_prod_5slot(brows, b_scs)
                 ev_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"])
                 ev_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"])
                 ev_b035 = evaluate_multi_expected_split(brows, b_scs, beta=0.35, temp=cal["temp_fused"])
                 ev_b130 = evaluate_multi_expected_split(brows, b_scs, beta=1.30, temp=cal["temp_fused"])
-                ev_k5_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"], k_limit=5)
-                ev_k5_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"], k_limit=5)
 
                 bench_hits[bname][mname] = {
+                    "sumire_prod_5slot": ev_prod5["hits_vec"],
                     "pure": ev_pure["hits_vec"],
                     "calib_fused": ev_cf["hits_vec"],
                     "fused_b035": ev_b035["hits_vec"],
                     "fused_b130": ev_b130["hits_vec"],
-                    "k5_pure": ev_k5_pure["hits_vec"],
-                    "k5_calib_fused": ev_k5_cf["hits_vec"],
                 }
                 bench_metrics[bname]["models"][mname] = {
                     "scoring_s": round(dt, 3),
+                    "sumire_prod_5slot": {k: v for k, v in ev_prod5.items() if k != "hits_vec"},
                     "pure": {k: v for k, v in ev_pure.items() if k != "hits_vec"},
                     "calib_fused": {k: v for k, v in ev_cf.items() if k != "hits_vec"},
                     "fused_b035": {k: v for k, v in ev_b035.items() if k != "hits_vec"},
                     "fused_b130": {k: v for k, v in ev_b130.items() if k != "hits_vec"},
-                    "k5_pure": {k: v for k, v in ev_k5_pure.items() if k != "hits_vec"},
-                    "k5_calib_fused": {k: v for k, v in ev_k5_cf.items() if k != "hits_vec"},
                 }
         finally:
             del model
@@ -969,14 +969,15 @@ def stage_eval_all(args: argparse.Namespace) -> None:
     for bname in bench_sets:
         h = bench_hits[bname]
         bench_metrics[bname]["comparisons"] = {
+            "arm_b_vs_arm_a_prod5": paired_comparison(h["arm_b_sel13b_pure"]["sumire_prod_5slot"], h["arm_a_1_8b_pure"]["sumire_prod_5slot"]),
+            "arm_b_vs_base_prod5": paired_comparison(h["arm_b_sel13b_pure"]["sumire_prod_5slot"], h["base_v6_xsmall"]["sumire_prod_5slot"]),
+            "arm_a_vs_base_prod5": paired_comparison(h["arm_a_1_8b_pure"]["sumire_prod_5slot"], h["base_v6_xsmall"]["sumire_prod_5slot"]),
             "arm_b_vs_arm_a_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["arm_a_1_8b_pure"]["pure"]),
             "arm_b_vs_arm_a_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["arm_a_1_8b_pure"]["calib_fused"]),
             "arm_b_vs_arm_a_b035": paired_comparison(h["arm_b_sel13b_pure"]["fused_b035"], h["arm_a_1_8b_pure"]["fused_b035"]),
             "arm_b_vs_arm_a_b130": paired_comparison(h["arm_b_sel13b_pure"]["fused_b130"], h["arm_a_1_8b_pure"]["fused_b130"]),
-            "arm_b_vs_arm_a_k5_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["k5_calib_fused"], h["arm_a_1_8b_pure"]["k5_calib_fused"]),
             "arm_b_vs_base_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["base_v6_xsmall"]["pure"]),
             "arm_b_vs_base_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
-            "arm_b_vs_base_k5_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["k5_calib_fused"], h["base_v6_xsmall"]["k5_calib_fused"]),
             "arm_a_vs_base_calib_fused": paired_comparison(h["arm_a_1_8b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
         }
 
@@ -1003,9 +1004,98 @@ def stage_eval_all(args: argparse.Namespace) -> None:
     print(md_text, flush=True)
 
 
+def stage_eval_base_only(args: argparse.Namespace) -> None:
+    """Measure pre-training production 5-slot + K=16 baseline of current Base v6_xsmall (0 CU local)."""
+    device, gpu_info = detect_device_and_gpu_info(args.device)
+    run_dir = _resolve_run_dir(args)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    sc_rows, sc_sha = load_frozen_split(args.strat_calib, expected_sha256=FROZEN_STRAT_CALIB_SHA256)
+    bd_rows, bd_sha = load_frozen_split(args.blind_dev, expected_sha256=FROZEN_BLIND_DEV_SHA256)
+    unused_val_rows = _load_jsonl(args.unused_val)
+    aj_all_rows = _load_jsonl(args.ajimee_k16)
+    anthy_bi_rows = _load_jsonl(args.anthy_bidir_k16)
+    anthy_left_rows = _load_jsonl(args.anthy_left_k16)
+    if args.max_rows_smoke > 0:
+        sc_rows = sc_rows[: args.max_rows_smoke]
+
+    bench_sets = build_and_validate_benchmark_sets(
+        unused_val_rows, bd_rows, aj_all_rows, anthy_bi_rows, anthy_left_rows, max_rows_smoke=args.max_rows_smoke
+    )
+
+    model, tok, load_s = load_teacher(str(args.student_base), None, device, local_files_only=True)
+    sc_scs, _ = score_records_chunked(model, tok, sc_rows, device=device, max_batch_seqs=args.eval_batch_seqs)
+    cal = calibrate_on_strat_calib(sc_rows, sc_scs)
+
+    results: dict[str, Any] = {}
+    for bname, brows in bench_sets.items():
+        b_scs, dt = score_records_chunked(model, tok, brows, device=device, max_batch_seqs=args.eval_batch_seqs)
+        vit_only_scs = [[-float(c) / 1000.0 for c in r["viterbi_costs"]] for r in brows]
+        ev_vit = evaluate_multi_expected_split(brows, vit_only_scs, beta=0.0)
+        ev_prod5 = evaluate_sumire_prod_5slot(brows, b_scs)
+        ev_pure = evaluate_multi_expected_split(brows, b_scs, beta=0.0, temp=cal["temp_pure"])
+        ev_cf = evaluate_multi_expected_split(brows, b_scs, beta=cal["beta"], temp=cal["temp_fused"])
+        cmp_vs_vit = paired_comparison(ev_prod5["hits_vec"], ev_vit["hits_vec"])
+        results[bname] = {
+            "n": len(brows),
+            "scoring_s": round(dt, 3),
+            "viterbi_rank1": {k: v for k, v in ev_vit.items() if k != "hits_vec"},
+            "sumire_prod_5slot": {k: v for k, v in ev_prod5.items() if k != "hits_vec"},
+            "k16_pure": {k: v for k, v in ev_pure.items() if k != "hits_vec"},
+            "k16_calib_fused": {k: v for k, v in ev_cf.items() if k != "hits_vec"},
+            "prod5_vs_viterbi_rank1": cmp_vs_vit,
+        }
+
+    del model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    out_report = {
+        "schema_version": "1.0.0",
+        "stage": "eval_base_only",
+        "student_base": str(args.student_base),
+        "gpu_info": gpu_info,
+        "model_load_s": load_s,
+        "strat_calib_2k_sha256": sc_sha,
+        "blind_dev_3k_sha256": bd_sha,
+        "calibration_on_strat_calib": cal,
+        "benchmarks": results,
+    }
+    (run_dir / "base_v6_prod5_baseline.json").write_text(
+        json.dumps(out_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    lines = [
+        "# Base `v6_xsmall` Pre-Training Baseline (Exact Sumire Production 5-Slot + Fusion + Promotion Guard)",
+        "",
+        f"- **Device**: `{gpu_info['gpu_name']}` (`{gpu_info['autocast_dtype']}`)",
+        f"- **StratCalib 2k Calib**: `beta={cal['beta']:.2f}`, `temp_pure={cal['temp_pure']:.1f}`, `temp_fused={cal['temp_fused']:.1f}`",
+        "",
+        "| Benchmark (`n`) | Oracle@Prod5 / @16 | Viterbi Rank #1 | **Base Prod5 Top-1** | Prod5 vs Viterbi (`+imp/-reg`, Δ, p) | Promoted / Guard-Blocked | K=16 Pure | K=16 CalibFused |",
+        "|---|---:|---:|---:|---|---:|---:|---:|",
+    ]
+    for bname, d in results.items():
+        v = d["viterbi_rank1"]
+        p5 = d["sumire_prod_5slot"]
+        pu = d["k16_pure"]
+        cf = d["k16_calib_fused"]
+        c = d["prod5_vs_viterbi_rank1"]
+        sig = "*" if c["significant_95"] else ""
+        lines.append(
+            f"| `{bname}` (`{d['n']}`) | {p5['oracle_pct']:.2f}% / {pu['oracle_pct']:.2f}% "
+            f"| {v['top1_pct']:.2f}% | **{p5['top1_pct']:.2f}%** "
+            f"| +{c['improved']}/-{c['regressed']} ({c['delta_pt']:+.2f}pt{sig}, p={c['mcnemar_p']:.4f}) "
+            f"| {p5['promoted_count']} ({p5['promoted_rate_pct']:.1f}%) / {p5['guard_blocked_count']} "
+            f"| {pu['top1_pct']:.2f}% | {cf['top1_pct']:.2f}% |"
+        )
+    md = "\n".join(lines) + "\n"
+    (run_dir / "base_v6_prod5_baseline.md").write_text(md, encoding="utf-8")
+    print(md, flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Phase E1-mini 2-Arm Controlled Selective-13B Distillation Runner")
-    ap.add_argument("--stage", choices=("score_teachers", "train_2arms", "eval_all"), required=True)
+    ap.add_argument("--stage", choices=("score_teachers", "train_2arms", "eval_all", "eval_base_only"), required=True)
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument("--run-id", type=str, required=True, help="Isolated run subdirectory name")
     ap.add_argument("--train-pool", type=Path, default=None)
@@ -1047,6 +1137,8 @@ def main(argv: list[str] | None = None) -> None:
             stage_train_2arms(args)
         elif args.stage == "eval_all":
             stage_eval_all(args)
+        elif args.stage == "eval_base_only":
+            stage_eval_base_only(args)
     except BudgetStopException as exc:
         print(f"[BUDGET_STOP rc={EXIT_CODE_BUDGET_STOP}] {exc}", flush=True)
         sys.exit(EXIT_CODE_BUDGET_STOP)

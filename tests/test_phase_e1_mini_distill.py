@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import math
 import time
 from pathlib import Path
 
@@ -203,3 +205,127 @@ def test_multi_expected_ajimee_and_k5_scoring() -> None:
     ev5 = e1.evaluate_multi_expected_split(rows, scores, beta=0.0, k_limit=5)
     assert ev16["top1_hits"] == 1 and ev16["oracle_pct"] == 100.0
     assert ev5["top1_hits"] == 0 and ev5["oracle_pct"] == 0.0
+
+@pytest.mark.parametrize(("key", "new_value"), [
+    ("left", "明日の"),
+    ("right", "だった"),
+    ("reading", "てんきよほう"),
+])
+def test_teacher_cache_refuses_context_or_reading_change(tmp_path, key, new_value):
+    original = _dummy_row(0)
+    changed = dict(original, **{key: new_value})
+    meta = {
+        "dataset_fingerprint": e1.dataset_fingerprint([original]),
+        "n_rows": 1,
+        "teacher_repo": "teacher",
+        "teacher_revision": "pinned",
+        "scoring_conditions": SCORING_CONDITIONS,
+        "routing_rule": {},
+    }
+    cache = tmp_path / "scores.jsonl"
+    sidecar = cache.with_suffix(".meta.json")
+    sidecar.write_text(json.dumps(meta), encoding="utf-8")
+    cache.write_text(json.dumps({
+        "row_idx": 0,
+        "doc_hash": original["doc_hash"],
+        "cand_hash": e1.row_cand_hash(original),
+        "label": original["label"],
+        "raw_scores": [0.0] * len(original["candidates"]),
+    }) + "\n", encoding="utf-8")
+    assert e1._verify_and_load_resumed_score_map(cache, sidecar, [original], {0}, meta)
+    expected = dict(meta, dataset_fingerprint=e1.dataset_fingerprint([changed]))
+    with pytest.raises(ValueError, match="dataset_fingerprint"):
+        e1._verify_and_load_resumed_score_map(cache, sidecar, [changed], {0}, expected)
+
+
+def notebook_remaining_cu_fn():
+    notebook = Path(__file__).resolve().parents[1] / "notebooks/PhaseE1_Mini_Selective13B_2Arm_Distill.ipynb"
+    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+    source = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+    tree = ast.parse(source)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "remaining_run_cu")
+    code = compile(ast.Module(body=[function], type_ignores=[]), str(notebook), "exec")
+    scope = {"math": math}
+    exec(code, scope)
+    return scope["remaining_run_cu"], source
+
+
+def test_notebook_resume_gives_runner_only_remaining_cu(tmp_path):
+    remaining, source = notebook_remaining_cu_fn()
+    assert remaining(limit=12, prior_actual=None, resuming=False) == 12
+    assert "'--cu-budget-limit', str(remaining_cu)" in source
+    left = remaining(limit=12, prior_actual=10.5, resuming=True, last_declared=7.0)
+    assert left == 1.5
+    clock = e1.BudgetClock(cu_budget_limit=left, cu_per_hour=12.5,
+                           session_start_epoch=time.time() - 350, safety_margin_s=90)
+    with pytest.raises(e1.BudgetStopException):
+        clock.check_or_raise("resumed", tmp_path)
+
+
+@pytest.mark.parametrize("spent", [None, -1, float("nan"), float("inf"), True, 6.99, 12, 13])
+def test_notebook_resume_rejects_unverified_lower_or_exhausted_cu(spent):
+    remaining, _ = notebook_remaining_cu_fn()
+    with pytest.raises(ValueError):
+        remaining(limit=12, prior_actual=spent, resuming=True, last_declared=7)
+
+
+def test_sumire_prod_5slot_diversity_admits_homophone_past_rank5() -> None:
+    from python.eval import sumire_prod_5slot as sp5
+
+    # Candidates 0 & 1 share orthography skeleton ("よく..." vs "良く..."), and 2 & 3 share tense suffix
+    cands = [
+        "良く直します",     # idx 0 -> skel よく直§ (admitted Pass 1)
+        "よく直しました",   # idx 1 -> skel よく直§ (DEFERRED Pass 1!)
+        "良い友達です",     # idx 2 -> skel いい友達§ (admitted Pass 1)
+        "いい友だちでした", # idx 3 -> skel いい友達§ (DEFERRED Pass 1!)
+        "別の候補A",        # idx 4 -> admitted Pass 1
+        "別の候補B",        # idx 5 -> admitted Pass 1
+        "よく治します",     # idx 6 (rank #7!) -> distinct homophone, admitted into 5-slot Pass 1!
+    ]
+    pool = sp5.select_sumire_prod_5slot_indices(cands, max_pool_size=5)
+    assert pool == [0, 2, 4, 5, 6]
+    assert 6 in pool and 1 not in pool
+
+
+def test_sumire_prod_5slot_promotion_guards_and_high_vit_penalty() -> None:
+    from python.eval import sumire_prod_5slot as sp5
+
+    assert sp5.has_effective_external_context("", "") is False
+    assert sp5.has_effective_external_context("今日は。", "") is False
+    assert sp5.has_effective_external_context("今日は", "") is True
+    assert sp5.has_effective_external_context("", "です") is True
+
+    # Zero-context clean gate requires finalScore >= inc + 1.25 AND rawLmDelta >= 1.80
+    res_block = sp5.sumire_prod_fuse_and_rank(
+        reading="なかの",
+        left_context="",
+        right_context="",
+        candidates=["中野", "仲の"],
+        viterbi_costs=[1000.0, 1100.0],
+        lm_scores=[-5.0, -3.5],  # rawLmDelta=1.50 < 1.80 -> MUST be blocked!
+    )
+    assert res_block["top1_index"] == 0
+    assert res_block["guard_blocked"] is True
+
+    res_promote = sp5.sumire_prod_fuse_and_rank(
+        reading="かぜぐすり",
+        left_context="",
+        right_context="",
+        candidates=["風薬", "風邪薬"],
+        viterbi_costs=[1000.0, 1200.0],
+        lm_scores=[-5.0, -2.5],  # rawLmDelta=2.50 >= 1.80, finalDelta=2.42 >= 1.25 -> promotes!
+    )
+    assert res_promote["top1_index"] == 1
+    assert res_promote["promoted"] is True
+
+    # Standard long hiragana incumbent (>=4 chars, no right ctx) blocks kanji challenger unless margin>=3.5 & lm>=4.2
+    res_hira_block = sp5.sumire_prod_fuse_and_rank(
+        reading="おすすめ",
+        left_context="東京の",
+        right_context="",
+        candidates=["おすすめ", "お勧め"],
+        viterbi_costs=[1000.0, 1000.0],
+        lm_scores=[-5.0, -2.0],  # +3.0 < 4.20 -> MUST stay hiragana!
+    )
+    assert res_hira_block["top1_index"] == 0
+    assert res_hira_block["guard_blocked"] is True
