@@ -269,63 +269,74 @@ def test_notebook_resume_rejects_unverified_lower_or_exhausted_cu(spent):
         remaining(limit=12, prior_actual=spent, resuming=True, last_declared=7)
 
 
-def test_sumire_prod_5slot_diversity_admits_homophone_past_rank5() -> None:
-    from python.eval import sumire_prod_5slot as sp5
+def test_python_prod5_approximation_removed() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "python/eval/sumire_prod_5slot.py").exists()
 
-    # Candidates 0 & 1 share orthography skeleton ("よく..." vs "良く..."), and 2 & 3 share tense suffix
-    cands = [
-        "良く直します",     # idx 0 -> skel よく直§ (admitted Pass 1)
-        "よく直しました",   # idx 1 -> skel よく直§ (DEFERRED Pass 1!)
-        "良い友達です",     # idx 2 -> skel いい友達§ (admitted Pass 1)
-        "いい友だちでした", # idx 3 -> skel いい友達§ (DEFERRED Pass 1!)
-        "別の候補A",        # idx 4 -> admitted Pass 1
-        "別の候補B",        # idx 5 -> admitted Pass 1
-        "よく治します",     # idx 6 (rank #7!) -> distinct homophone, admitted into 5-slot Pass 1!
+
+def test_score_android_prod5_inputs_batched_matches_pytorch_fim_scorer_fp32() -> None:
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from python.eval.scorer import PyTorchFimScorer
+
+    class _MiniTok:
+        pad_token_id = 0
+        bos_token_id = 1
+        unk_token_id = 2
+        eos_token_id = 3
+
+        def get_vocab(self) -> dict[str, int]:
+            return {}
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self.unk_token_id
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [4 + (ord(ch) % 60) for ch in text]
+
+    torch.manual_seed(42)
+    cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+    )
+    model = LlamaForCausalLM(cfg).eval()
+    tok = _MiniTok()
+    rows = [
+        {
+            "row_id": "ajimee:0",
+            "model_input_left": "昨日は",
+            "model_input_right": "を見ました",
+            "model_input_raw_input": "えいが",
+            "model_input_candidates": ["映画", "栄華", "永画"],
+            "model_input_style": "standard",
+        },
+        {
+            "row_id": "anthy:1",
+            "model_input_left": "",
+            "model_input_right": "",
+            "model_input_raw_input": "さんしゅうかん",
+            "model_input_candidates": ["3週間", "三週間", "五分"],
+            "model_input_style": "standard",
+        },
     ]
-    pool = sp5.select_sumire_prod_5slot_indices(cands, max_pool_size=5)
-    assert pool == [0, 2, 4, 5, 6]
-    assert 6 in pool and 1 not in pool
-
-
-def test_sumire_prod_5slot_promotion_guards_and_high_vit_penalty() -> None:
-    from python.eval import sumire_prod_5slot as sp5
-
-    assert sp5.has_effective_external_context("", "") is False
-    assert sp5.has_effective_external_context("今日は。", "") is False
-    assert sp5.has_effective_external_context("今日は", "") is True
-    assert sp5.has_effective_external_context("", "です") is True
-
-    # Zero-context clean gate requires finalScore >= inc + 1.25 AND rawLmDelta >= 1.80
-    res_block = sp5.sumire_prod_fuse_and_rank(
-        reading="なかの",
-        left_context="",
-        right_context="",
-        candidates=["中野", "仲の"],
-        viterbi_costs=[1000.0, 1100.0],
-        lm_scores=[-5.0, -3.5],  # rawLmDelta=1.50 < 1.80 -> MUST be blocked!
+    batched, _ = e1.score_android_prod5_inputs_batched(
+        model, tok, rows, device=torch.device("cpu"), max_batch_seqs=4
     )
-    assert res_block["top1_index"] == 0
-    assert res_block["guard_blocked"] is True
-
-    res_promote = sp5.sumire_prod_fuse_and_rank(
-        reading="かぜぐすり",
-        left_context="",
-        right_context="",
-        candidates=["風薬", "風邪薬"],
-        viterbi_costs=[1000.0, 1200.0],
-        lm_scores=[-5.0, -2.5],  # rawLmDelta=2.50 >= 1.80, finalDelta=2.42 >= 1.25 -> promotes!
+    ref_scorer = PyTorchFimScorer(
+        model=model, tokenizer=tok, device="cpu", alpha=0.0, seq_len=192, mode="prose", style="standard"
     )
-    assert res_promote["top1_index"] == 1
-    assert res_promote["promoted"] is True
-
-    # Standard long hiragana incumbent (>=4 chars, no right ctx) blocks kanji challenger unless margin>=3.5 & lm>=4.2
-    res_hira_block = sp5.sumire_prod_fuse_and_rank(
-        reading="おすすめ",
-        left_context="東京の",
-        right_context="",
-        candidates=["おすすめ", "お勧め"],
-        viterbi_costs=[1000.0, 1000.0],
-        lm_scores=[-5.0, -2.0],  # +3.0 < 4.20 -> MUST stay hiragana!
-    )
-    assert res_hira_block["top1_index"] == 0
-    assert res_hira_block["guard_blocked"] is True
+    for row, b_scs in zip(rows, batched, strict=True):
+        u_scs = ref_scorer.score_candidates(
+            left=row["model_input_left"],
+            right=row["model_input_right"],
+            reading=row["model_input_raw_input"],
+            candidates=row["model_input_candidates"],
+            style=row["model_input_style"],
+        )
+        assert len(b_scs) == len(u_scs)
+        for a, b in zip(b_scs, u_scs, strict=True):
+            assert abs(a - b) < 1e-4, f"Mismatch {a} vs {b}"
