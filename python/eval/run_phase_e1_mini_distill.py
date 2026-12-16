@@ -502,22 +502,29 @@ def compute_train_fingerprint(
 
 
 def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
+    arm_mode = str(report.get("arm_mode") or "both")
+    is_single = arm_mode == "arm_a_only"
     lines = [
-        f"# Phase E1-mini Report (`run_id={report['run_id']}`)",
+        f"# Phase E1-mini Report (`run_id={report['run_id']}`, `arm_mode={arm_mode}`)",
         "",
         "## Fixed Scientific Contract (Zero Viterbi Double-Counting)",
-        "- **Hard-case routing**: `margin_fused_1.8b < 1.90` (`beta_route=0.95`; `viterbi_costs` used ONLY in routing mask).",
         "- **Arm A teacher target**: 100% Pure `llm-jp-3-1.8b` log-likelihoods (ZERO Viterbi cost).",
-        "- **Arm B teacher target**: 100% Pure `0.5 * 1.8B + 0.5 * 13B` on escalated rows, `1.8B` elsewhere (ZERO Viterbi cost).",
+    ]
+    if not is_single:
+        lines.extend([
+            "- **Hard-case routing**: `margin_fused_1.8b < 1.90` (`beta_route=0.95`; `viterbi_costs` used ONLY in routing mask).",
+            "- **Arm B teacher target**: 100% Pure `0.5 * 1.8B + 0.5 * 13B` on escalated rows, `1.8B` elsewhere (ZERO Viterbi cost).",
+        ])
+    else:
+        lines.append("- **13B skipped**: `arm_mode=arm_a_only` verifies 1.8B-distilled 33M vs current Base 33M before spending CU on 13B.")
+    lines.extend([
         "- **Stage-2 student training**: Identical `v6_xsmall`, identical data/seed/budget, `use_viterbi_fusion=False` (Viterbi applied ONCE at inference).",
         "",
         "## Diagnostic K=16 Comparison (Pure LM & StratCalib Linear Fusion — NOT Sumire Production 5-Slot)",
         "",
         "> **Important**: Official Sumire Production 5-Slot evaluation (Layer A + Layer B + `JointCandidatePoolBuilder` + `JointCandidateFusion` + `NumeralCounterOrthography` + `ExactInputCandidatePromotionPolicy`) is performed by replaying the exported `android_replay_scores_*.jsonl` files through the unmodified Android Kotlin `SumireProductionRerankReplayHarnessTest` (`mode=replay`).",
         "",
-        "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A Pure / CalibFused | Arm B Pure / CalibFused | Arm B vs Arm A Pure (`+imp/-reg`, Δ, p) | Arm B vs Arm A Fused (`+imp/-reg`, Δ, p) | Arm B vs Base Fused (Δ, p) |",
-        "|---|---|---|---|---|---|---|",
-    ]
+    ])
 
     def _fmt_cmp(c: dict[str, Any] | None) -> str:
         if not c:
@@ -525,22 +532,45 @@ def _render_e1_mini_markdown(report: dict[str, Any]) -> str:
         sig = "*" if c.get("significant_95") else ""
         return f"+{c['improved']}/-{c['regressed']} ({c['delta_pt']:+.2f}pt{sig}, p={c['mcnemar_p']:.4f})"
 
-    for bname, bdata in report["benchmarks"].items():
-        m_base = bdata["models"]["base_v6_xsmall"]
-        m_a = bdata["models"]["arm_a_1_8b_pure"]
-        m_b = bdata["models"]["arm_b_sel13b_pure"]
-        ora = m_base["pure"]["oracle_pct"]
-        n_rows = m_base["pure"]["n"]
-        c_ba_p = bdata["comparisons"]["arm_b_vs_arm_a_pure"]
-        c_ba_f = bdata["comparisons"]["arm_b_vs_arm_a_calib_fused"]
-        c_bb_f = bdata["comparisons"]["arm_b_vs_base_calib_fused"]
-        lines.append(
-            f"| `{bname}` (`{n_rows}`, {ora:.2f}%) "
-            f"| {m_base['pure']['top1_pct']:.2f}% / {m_base['calib_fused']['top1_pct']:.2f}% "
-            f"| {m_a['pure']['top1_pct']:.2f}% / {m_a['calib_fused']['top1_pct']:.2f}% "
-            f"| **{m_b['pure']['top1_pct']:.2f}% / {m_b['calib_fused']['top1_pct']:.2f}%** "
-            f"| {_fmt_cmp(c_ba_p)} | {_fmt_cmp(c_ba_f)} | {c_bb_f['delta_pt']:+.2f}pt (p={c_bb_f['mcnemar_p']:.4f}) |"
-        )
+    if is_single:
+        lines.extend([
+            "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A (1.8B) Pure / CalibFused | Arm A vs Base Pure (`+imp/-reg`, Δ, p) | Arm A vs Base Fused (`+imp/-reg`, Δ, p) |",
+            "|---|---|---|---|---|",
+        ])
+        for bname, bdata in report["benchmarks"].items():
+            m_base = bdata["models"]["base_v6_xsmall"]
+            m_a = bdata["models"]["arm_a_1_8b_pure"]
+            ora = m_base["pure"]["oracle_pct"]
+            n_rows = m_base["pure"]["n"]
+            c_ab_p = bdata["comparisons"]["arm_a_vs_base_pure"]
+            c_ab_f = bdata["comparisons"]["arm_a_vs_base_calib_fused"]
+            lines.append(
+                f"| `{bname}` (`{n_rows}`, {ora:.2f}%) "
+                f"| {m_base['pure']['top1_pct']:.2f}% / {m_base['calib_fused']['top1_pct']:.2f}% "
+                f"| **{m_a['pure']['top1_pct']:.2f}% / {m_a['calib_fused']['top1_pct']:.2f}%** "
+                f"| {_fmt_cmp(c_ab_p)} | {_fmt_cmp(c_ab_f)} |"
+            )
+    else:
+        lines.extend([
+            "| Benchmark (`n`, Oracle@16) | Base Pure / CalibFused | Arm A Pure / CalibFused | Arm B Pure / CalibFused | Arm B vs Arm A Pure (`+imp/-reg`, Δ, p) | Arm B vs Arm A Fused (`+imp/-reg`, Δ, p) | Arm B vs Base Fused (Δ, p) |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for bname, bdata in report["benchmarks"].items():
+            m_base = bdata["models"]["base_v6_xsmall"]
+            m_a = bdata["models"]["arm_a_1_8b_pure"]
+            m_b = bdata["models"]["arm_b_sel13b_pure"]
+            ora = m_base["pure"]["oracle_pct"]
+            n_rows = m_base["pure"]["n"]
+            c_ba_p = bdata["comparisons"]["arm_b_vs_arm_a_pure"]
+            c_ba_f = bdata["comparisons"]["arm_b_vs_arm_a_calib_fused"]
+            c_bb_f = bdata["comparisons"]["arm_b_vs_base_calib_fused"]
+            lines.append(
+                f"| `{bname}` (`{n_rows}`, {ora:.2f}%) "
+                f"| {m_base['pure']['top1_pct']:.2f}% / {m_base['calib_fused']['top1_pct']:.2f}% "
+                f"| {m_a['pure']['top1_pct']:.2f}% / {m_a['calib_fused']['top1_pct']:.2f}% "
+                f"| **{m_b['pure']['top1_pct']:.2f}% / {m_b['calib_fused']['top1_pct']:.2f}%** "
+                f"| {_fmt_cmp(c_ba_p)} | {_fmt_cmp(c_ba_f)} | {c_bb_f['delta_pt']:+.2f}pt (p={c_bb_f['mcnemar_p']:.4f}) |"
+            )
 
     android_exp = report.get("android_replay_exports") or {}
     if android_exp:
@@ -634,6 +664,54 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
     tr_s1 = [tr_s1_map[i] for i in range(len(train_rows))]
     va_s1 = [va_s1_map[i] for i in range(len(val_rows))]
 
+    arm_mode = getattr(args, "arms", "both")
+    arm_a_path = run_dir / "arm_a_train_distill.jsonl"
+
+    if arm_mode == "arm_a_only":
+        tr_arm_a = [[float(x) for x in s1] for s1 in tr_s1]
+        va_arm_a = [[float(x) for x in s1] for s1 in va_s1]
+        sha_a = _write_distill_jsonl(train_rows, tr_arm_a, arm_a_path)
+        ev_ta_p = evaluate_scores_on_split(val_rows, va_arm_a, beta=0.0, temp=TEACHER_TEMP_PURE)
+        ev_ta_f = evaluate_scores_on_split(val_rows, va_arm_a, beta=TEACHER_BETA_ARM_A, temp=TEACHER_TEMP_PURE)
+        teacher_rep = {
+            "stage": "score_teachers",
+            "arm_mode": "arm_a_only",
+            "run_id": args.run_id,
+            "gpu_info": gpu_info,
+            "routing_rule": None,
+            "teacher_target_contract": "PURE_LM_ONLY_ZERO_VITERBI_IN_TEACHER_SCORES",
+            "train_dataset_fingerprint": tr_fp,
+            "unused_val_dataset_fingerprint": va_fp,
+            "train_stats": {
+                "n_total": len(train_rows),
+                "n_escalated_13b": 0,
+                "usage_rate_pct": 0.0,
+                "arm_a_jsonl": str(arm_a_path),
+                "arm_a_sha256": sha_a,
+            },
+            "unused_val_teacher_check": {
+                "n_total": len(val_rows),
+                "n_escalated_13b": 0,
+                "usage_rate_pct": 0.0,
+                "arm_a_pure": {k: v for k, v in ev_ta_p.items() if k != "hits_vec"},
+                "arm_a_fused_e0beta": {k: v for k, v in ev_ta_f.items() if k != "hits_vec"},
+            },
+            "timing": {
+                "t_1_8b": {"unused_val": va_m1, "train": tr_m1},
+                "t_13b": None,
+                "est_cu_used": clock.est_cu_used(),
+            },
+        }
+        (run_dir / "teacher_unused_val_report.json").write_text(
+            json.dumps(teacher_rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(
+            f"[E1-mini-unused-val-TEACHER arm_a_only] 1.8B Pure={ev_ta_p['top1_pct']:.2f}% | "
+            f"Fused={ev_ta_f['top1_pct']:.2f}% (13B skipped)",
+            flush=True,
+        )
+        return
+
     # 2. Apply frozen hard-case routing mask (margin_fused_1.8b < 1.90)
     tr_esc = compute_routing_mask(train_rows, tr_s1)
     va_esc = compute_routing_mask(val_rows, va_s1)
@@ -675,7 +753,6 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
     tr_arm_a, tr_arm_b = build_pure_teacher_targets(tr_s1, tr_s2_map, tr_esc)
     va_arm_a, va_arm_b = build_pure_teacher_targets(va_s1, va_s2_map, va_esc)
 
-    arm_a_path = run_dir / "arm_a_train_distill.jsonl"
     arm_b_path = run_dir / "arm_b_train_distill.jsonl"
     sha_a = _write_distill_jsonl(train_rows, tr_arm_a, arm_a_path)
     sha_b = _write_distill_jsonl(train_rows, tr_arm_b, arm_b_path)
@@ -690,6 +767,7 @@ def stage_score_teachers(args: argparse.Namespace) -> None:
 
     teacher_rep = {
         "stage": "score_teachers",
+        "arm_mode": "both",
         "run_id": args.run_id,
         "gpu_info": gpu_info,
         "routing_rule": routing_rule,
@@ -738,12 +816,24 @@ def stage_train_2arms(args: argparse.Namespace) -> None:
     device, gpu_info = detect_device_and_gpu_info(args.device)
     run_dir = _resolve_run_dir(args)
     clock = _make_clock(args)
-    train_summary: dict[str, Any] = {"stage": "train_2arms", "run_id": args.run_id, "gpu_info": gpu_info, "arms": {}}
+    arm_mode = getattr(args, "arms", "both")
+    train_summary: dict[str, Any] = {
+        "stage": "train_2arms",
+        "arm_mode": arm_mode,
+        "run_id": args.run_id,
+        "gpu_info": gpu_info,
+        "arms": {},
+    }
 
-    for arm_name, train_file in (
-        ("arm_a_1_8b_pure", run_dir / "arm_a_train_distill.jsonl"),
-        ("arm_b_sel13b_pure", run_dir / "arm_b_train_distill.jsonl"),
-    ):
+    arm_specs: tuple[tuple[str, Path], ...] = (
+        (("arm_a_1_8b_pure", run_dir / "arm_a_train_distill.jsonl"),)
+        if arm_mode == "arm_a_only"
+        else (
+            ("arm_a_1_8b_pure", run_dir / "arm_a_train_distill.jsonl"),
+            ("arm_b_sel13b_pure", run_dir / "arm_b_train_distill.jsonl"),
+        )
+    )
+    for arm_name, train_file in arm_specs:
         arm_out = run_dir / f"student_{arm_name}"
         if not train_file.is_file():
             raise FileNotFoundError(f"Distill training file missing: {train_file}")
@@ -971,13 +1061,17 @@ def stage_eval_all(args: argparse.Namespace) -> None:
         max_rows_smoke=args.max_rows_smoke,
     )
 
-    model_dirs = {
+    arm_mode = getattr(args, "arms", "both")
+    model_dirs: dict[str, Path] = {
         "base_v6_xsmall": args.student_base,
         "arm_a_1_8b_pure": run_dir / "student_arm_a_1_8b_pure",
-        "arm_b_sel13b_pure": run_dir / "student_arm_b_sel13b_pure",
     }
+    trained_arms: tuple[str, ...] = ("arm_a_1_8b_pure",)
+    if arm_mode != "arm_a_only":
+        model_dirs["arm_b_sel13b_pure"] = run_dir / "student_arm_b_sel13b_pure"
+        trained_arms = ("arm_a_1_8b_pure", "arm_b_sel13b_pure")
     # Verify trained students actually completed before evaluating
-    for mname in ("arm_a_1_8b_pure", "arm_b_sel13b_pure"):
+    for mname in trained_arms:
         if not (model_dirs[mname] / "train_complete.json").is_file():
             raise FileNotFoundError(f"Cannot run eval_all: {mname} has no train_complete.json in {model_dirs[mname]}")
 
@@ -1075,19 +1169,27 @@ def stage_eval_all(args: argparse.Namespace) -> None:
 
     for bname in bench_sets:
         h = bench_hits[bname]
-        bench_metrics[bname]["comparisons"] = {
-            "arm_b_vs_arm_a_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["arm_a_1_8b_pure"]["pure"]),
-            "arm_b_vs_arm_a_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["arm_a_1_8b_pure"]["calib_fused"]),
-            "arm_b_vs_arm_a_b035": paired_comparison(h["arm_b_sel13b_pure"]["fused_b035"], h["arm_a_1_8b_pure"]["fused_b035"]),
-            "arm_b_vs_arm_a_b130": paired_comparison(h["arm_b_sel13b_pure"]["fused_b130"], h["arm_a_1_8b_pure"]["fused_b130"]),
-            "arm_b_vs_base_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["base_v6_xsmall"]["pure"]),
-            "arm_b_vs_base_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
+        cmps: dict[str, Any] = {
+            "arm_a_vs_base_pure": paired_comparison(h["arm_a_1_8b_pure"]["pure"], h["base_v6_xsmall"]["pure"]),
             "arm_a_vs_base_calib_fused": paired_comparison(h["arm_a_1_8b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
+            "arm_a_vs_base_b035": paired_comparison(h["arm_a_1_8b_pure"]["fused_b035"], h["base_v6_xsmall"]["fused_b035"]),
+            "arm_a_vs_base_b130": paired_comparison(h["arm_a_1_8b_pure"]["fused_b130"], h["base_v6_xsmall"]["fused_b130"]),
         }
+        if arm_mode != "arm_a_only":
+            cmps.update({
+                "arm_b_vs_arm_a_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["arm_a_1_8b_pure"]["pure"]),
+                "arm_b_vs_arm_a_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["arm_a_1_8b_pure"]["calib_fused"]),
+                "arm_b_vs_arm_a_b035": paired_comparison(h["arm_b_sel13b_pure"]["fused_b035"], h["arm_a_1_8b_pure"]["fused_b035"]),
+                "arm_b_vs_arm_a_b130": paired_comparison(h["arm_b_sel13b_pure"]["fused_b130"], h["arm_a_1_8b_pure"]["fused_b130"]),
+                "arm_b_vs_base_pure": paired_comparison(h["arm_b_sel13b_pure"]["pure"], h["base_v6_xsmall"]["pure"]),
+                "arm_b_vs_base_calib_fused": paired_comparison(h["arm_b_sel13b_pure"]["calib_fused"], h["base_v6_xsmall"]["calib_fused"]),
+            })
+        bench_metrics[bname]["comparisons"] = cmps
 
     report = {
-        "schema_version": "3.0.0",
+        "schema_version": "3.1.0",
         "phase": "E1_MINI_SELECTIVE13B_2ARM_DISTILL",
+        "arm_mode": arm_mode,
         "run_id": args.run_id,
         "gpu_info": gpu_info,
         "est_cu_used": clock.est_cu_used(),
@@ -1113,6 +1215,7 @@ def stage_eval_all(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Phase E1-mini 2-Arm Controlled Selective-13B Distillation Runner")
     ap.add_argument("--stage", choices=("score_teachers", "train_2arms", "eval_all"), required=True)
+    ap.add_argument("--arms", choices=("arm_a_only", "both"), default="both")
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument("--run-id", type=str, required=True, help="Isolated run subdirectory name")
     ap.add_argument("--train-pool", type=Path, default=None)

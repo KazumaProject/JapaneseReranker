@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import math
@@ -340,3 +341,105 @@ def test_score_android_prod5_inputs_batched_matches_pytorch_fim_scorer_fp32() ->
         assert len(b_scs) == len(u_scs)
         for a, b in zip(b_scs, u_scs, strict=True):
             assert abs(a - b) < 1e-4, f"Mismatch {a} vs {b}"
+
+
+def test_score_teachers_arm_a_only_skips_13b(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _mk_row(i: int) -> dict:
+        return {
+            "left": "昨日",
+            "reading": f"てすと{i}",
+            "right": "",
+            "candidates": ["テスト", "手スト"],
+            "viterbi_costs": [1000.0, 1200.0],
+            "label": 0,
+            "target": "テスト",
+            "doc_hash": f"h{i}",
+        }
+
+    train_p = tmp_path / "train.jsonl"
+    val_p = tmp_path / "val.jsonl"
+    train_p.write_text("\n".join(json.dumps(_mk_row(i), ensure_ascii=False) for i in range(4)) + "\n", encoding="utf-8")
+    val_p.write_text("\n".join(json.dumps(_mk_row(100 + i), ensure_ascii=False) for i in range(4)) + "\n", encoding="utf-8")
+
+    loaded_repos: list[str] = []
+
+    def fake_load_teacher(repo: str, rev: str | None, device, local_files_only: bool = False):
+        loaded_repos.append(repo)
+        if "13b" in repo.lower():
+            raise AssertionError(f"13B teacher must NOT be loaded in arm_a_only mode: {repo}")
+        return object(), object(), 0.01
+
+    def fake_score_chunked(model, tok, records, *, device, max_batch_seqs: int = 128, k_limit=None):
+        return [[-1.0, -2.0] for _ in records], 0.01
+
+    monkeypatch.setattr(e1, "load_teacher", fake_load_teacher)
+    monkeypatch.setattr(e1, "score_records_chunked", fake_score_chunked)
+
+    args = argparse.Namespace(
+        stage="score_teachers",
+        arms="arm_a_only",
+        output_dir=tmp_path / "out",
+        run_id="r_arm_a_only",
+        train_pool=train_p,
+        unused_val=val_p,
+        teacher_1_8b_override="mock/1.8b",
+        teacher_13b_override="mock/13b",
+        device="cpu",
+        bs_1_8b=8,
+        bs_13b=4,
+        max_rows_smoke=0,
+        local_files_only=True,
+        cu_budget_limit=6.0,
+        cu_per_hour=12.5,
+        session_start_epoch=0.0,
+        max_wall_seconds=0.0,
+        budget_safety_margin_s=90.0,
+    )
+    e1.stage_score_teachers(args)
+
+    run_dir = tmp_path / "out" / "r_arm_a_only"
+    assert (run_dir / "arm_a_train_distill.jsonl").is_file()
+    assert not (run_dir / "arm_b_train_distill.jsonl").exists()
+    assert not (run_dir / "t_13b_train_escalated_scores.jsonl").exists()
+    assert loaded_repos and all("13b" not in r.lower() for r in loaded_repos)
+    rep = json.loads((run_dir / "teacher_unused_val_report.json").read_text(encoding="utf-8"))
+    assert rep["arm_mode"] == "arm_a_only"
+    assert rep["timing"]["t_13b"] is None
+
+
+def test_render_e1_mini_markdown_arm_a_only() -> None:
+    rep = {
+        "run_id": "test_single",
+        "arm_mode": "arm_a_only",
+        "benchmarks": {
+            "ajimee_v2_all": {
+                "models": {
+                    "base_v6_xsmall": {
+                        "pure": {"n": 628, "oracle_pct": 81.53, "top1_pct": 61.46},
+                        "calib_fused": {"n": 628, "oracle_pct": 81.53, "top1_pct": 63.38},
+                    },
+                    "arm_a_1_8b_pure": {
+                        "pure": {"n": 628, "oracle_pct": 81.53, "top1_pct": 62.10},
+                        "calib_fused": {"n": 628, "oracle_pct": 81.53, "top1_pct": 64.01},
+                    },
+                },
+                "comparisons": {
+                    "arm_a_vs_base_pure": {"improved": 10, "regressed": 6, "delta_pt": 0.64, "mcnemar_p": 0.4545, "significant_95": False},
+                    "arm_a_vs_base_calib_fused": {"improved": 12, "regressed": 8, "delta_pt": 0.63, "mcnemar_p": 0.5034, "significant_95": False},
+                },
+            }
+        },
+        "android_replay_exports": {
+            "base_v6_xsmall": {"file": "android_replay_scores_base_v6_xsmall.jsonl", "rows": 9024, "sha256": "a" * 64, "scoring_s": 5.0},
+            "arm_a_1_8b_pure": {"file": "android_replay_scores_arm_a_1_8b_pure.jsonl", "rows": 9024, "sha256": "b" * 64, "scoring_s": 5.0},
+        },
+        "student_calibrations_on_strat_calib": {
+            "base_v6_xsmall": {"beta": 1.3, "temp_pure": 1.4, "temp_fused": 1.8},
+            "arm_a_1_8b_pure": {"beta": 1.2, "temp_pure": 1.3, "temp_fused": 1.7},
+        },
+    }
+    md = e1._render_e1_mini_markdown(rep)
+    assert "arm_mode=arm_a_only" in md
+    assert "Arm A (1.8B)" in md
+    assert "Arm B" not in md
+    assert "android_replay_scores_arm_a_1_8b_pure.jsonl" in md
