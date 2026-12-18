@@ -34,12 +34,14 @@ from typing import Any
 REQUIRED_PACKAGES: tuple[tuple[str, str], ...] = (
     ("torch", "torch"),
     ("transformers", "transformers"),
+    ("tokenizers", "tokenizers"),
     ("sentencepiece", "sentencepiece"),
     ("safetensors", "safetensors"),
     ("pyarrow", "pyarrow"),
     ("huggingface_hub", "huggingface-hub"),
     ("yaml", "pyyaml"),
     ("numpy", "numpy"),
+    ("typing_extensions", "typing-extensions"),
 )
 
 EXIT_CODE_BUDGET_STOP = 42
@@ -62,7 +64,7 @@ _check_dependencies()
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from huggingface_hub import CommitOperationAdd, HfApi
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 
@@ -223,7 +225,7 @@ def run_stage1_score_teacher(args: argparse.Namespace) -> int:
             with tempfile.TemporaryDirectory(prefix=f"stage1_s{s_idx:02d}_") as td:
                 tdp = Path(td)
                 raw_pq = Path(
-                    api.hf_hub_download(
+                    hf_hub_download(
                         repo_id=args.raw_dataset_repo,
                         repo_type="dataset",
                         filename=rel_path,
@@ -335,7 +337,7 @@ def verify_bf16_gradients(
     """Verify BF16 autocast forward + backward on CUDA/MPS yields finite loss and non-zero gradients."""
     dtype = torch.bfloat16 if device.type in ("cuda", "mps") else get_default_dtype(device)
     tokenizer = load_tokenizer(base_model_dir)
-    model = load_or_init_model(base_model_dir, tokenizer).to(device)
+    model = load_or_init_model(base_model_dir, tokenizer).to(device=device, dtype=torch.float32)
     model.train()
 
     rows: list[dict[str, Any]] = []
@@ -448,7 +450,7 @@ def build_wise_ft_checkpoint(
     for k, v_tr in trained_sd.items():
         if k in base_sd and base_sd[k].shape == v_tr.shape and v_tr.is_floating_point():
             blended = (1.0 - alpha) * base_sd[k].float() + alpha * v_tr.float()
-            merged[k] = blended.to(dtype=v_tr.dtype)
+            merged[k] = blended.to(dtype=base_sd[k].dtype)
         else:
             merged[k] = v_tr
     save_safetensors(merged, str(out_dir / "model.safetensors"))
@@ -479,7 +481,6 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
         tdp = Path(td)
         jsonl_path = tdp / "train_scored_mix.jsonl"
         total_written = 0
-        api = HfApi()
 
         with jsonl_path.open("w", encoding="utf-8") as out_f:
             for s_idx in shard_indices:
@@ -489,7 +490,7 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
                     assert pq_file.is_file(), f"Missing local scored shard: {pq_file}"
                 else:
                     pq_file = Path(
-                        api.hf_hub_download(
+                        hf_hub_download(
                             repo_id=args.scored_dataset_repo,
                             repo_type="dataset",
                             filename=rel_path,
@@ -501,20 +502,27 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
                 if args.max_rows_per_shard > 0:
                     rows = rows[: args.max_rows_per_shard]
                 for r in rows:
+                    cands = list(r["candidates"])[: args.top_k]
+                    tscores = [float(t) for t in r["teacher_scores"][: len(cands)]]
+                    vscores = [float(v) for v in r["viterbi_scores"][: len(cands)]]
+                    lbl = int(r["label"])
+                    if len(cands) < 2 or not (0 <= lbl < len(cands)):
+                        continue
+                    if len(tscores) != len(cands) or any(not math.isfinite(x) for x in tscores):
+                        continue
                     rec = {
                         "left": r.get("left", ""),
                         "right": r.get("right", ""),
                         "reading": r["reading"],
                         "target": r["target"],
-                        "candidates": list(r["candidates"])[: args.top_k],
-                        "viterbi_scores": [float(v) for v in r["viterbi_scores"][: args.top_k]],
-                        "teacher_scores": [float(t) for t in r["teacher_scores"][: args.top_k]],
-                        "label": int(r["label"]),
+                        "candidates": cands,
+                        "viterbi_scores": vscores,
+                        "teacher_scores": tscores,
+                        "label": lbl,
                         "style": r.get("style", ""),
                     }
-                    if 0 <= rec["label"] < len(rec["candidates"]):
-                        out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        total_written += 1
+                    out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    total_written += 1
                 if not args.local_scored_dir:
                     pq_file.unlink(missing_ok=True)
                 print(f"[stage2] Loaded shard {s_idx:02d} -> cumulative train rows = {total_written:,}", flush=True)
@@ -534,11 +542,22 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
         if args.max_wall_seconds > 0:
             remaining_wall = max(60.0, args.max_wall_seconds - (time.monotonic() - t_start))
 
+        resume_ckpt: Path | None = None
+        if args.resume_from_checkpoint:
+            resume_ckpt = Path(args.resume_from_checkpoint)
+            assert (resume_ckpt / "training_state.pt").is_file(), (
+                f"Missing training_state.pt in resume checkpoint: {resume_ckpt}"
+            )
+        elif args.auto_resume and (student_out / "training_state.pt").is_file():
+            resume_ckpt = student_out
+            print(f"[stage2] Auto-resuming from existing checkpoint: {resume_ckpt}", flush=True)
+
         cfg = Stage2Config(
             input_paths=(jsonl_path,),
             tokenizer_dir=base_dir,
             output_dir=student_out,
             model_path_or_config=base_dir,
+            resume_from_checkpoint=resume_ckpt,
             mode="prose",
             seq_len=192,
             max_left_chars=64,
@@ -580,9 +599,33 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
         train_res = train_stage2(cfg)
         print(
             f"[stage2] Finished train_stage2: steps={train_res.global_step}, "
-            f"final_loss={train_res.final_loss:.4f}, checkpoint={student_out}",
+            f"final_loss={train_res.final_loss:.4f}, stopped_by_wall_budget={train_res.stopped_by_wall_budget}, "
+            f"checkpoint={student_out}",
             flush=True,
         )
+
+    if train_res.stopped_by_wall_budget:
+        partial_summary = {
+            "stage": "train_ranker",
+            "device": str(device),
+            "base_model_dir": str(base_dir),
+            "train_rows": total_written,
+            "global_step": int(train_res.global_step),
+            "final_loss": float(train_res.final_loss),
+            "stopped_by_wall_budget": True,
+            "elapsed_sec": round(time.monotonic() - t_start, 1),
+            "student_dir": str(student_out),
+            "grad_check": grad_report,
+        }
+        (output_root / "train_summary.json").write_text(
+            json.dumps(partial_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(
+            f"[stage2][BUDGET_STOP] Saved resumable checkpoint at {student_out} (step={train_res.global_step}); "
+            "skipping final WiSE-FT / HF upload until training completes.",
+            flush=True,
+        )
+        return EXIT_CODE_BUDGET_STOP
 
     # Produce WiSE-FT merged checkpoints (alpha=0.60 and alpha=0.80)
     wise_dirs: dict[str, str] = {}
@@ -670,6 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
     s2.add_argument("--device", default=None)
     s2.add_argument("--seed", type=int, default=20261218)
     s2.add_argument("--verify-grad-check", action="store_true")
+    s2.add_argument("--resume-from-checkpoint", default="")
+    s2.add_argument("--auto-resume", action="store_true")
     s2.add_argument("--push-model-repo", default="")
     s2.add_argument("--no-hf-upload", action="store_true")
 
@@ -677,6 +722,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import huggingface_hub
+    import safetensors
+    import transformers
+
+    print(
+        f"[env] python={sys.version.split()[0]} | torch={torch.__version__} | "
+        f"transformers={transformers.__version__} | huggingface_hub={huggingface_hub.__version__} | "
+        f"pyarrow={pa.__version__} | safetensors={safetensors.__version__}",
+        flush=True,
+    )
     args = build_parser().parse_args(argv)
     if args.stage == "score_teacher":
         return run_stage1_score_teacher(args)
