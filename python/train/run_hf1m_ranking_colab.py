@@ -335,7 +335,7 @@ def verify_bf16_gradients(
     """Verify BF16 autocast forward + backward on CUDA/MPS yields finite loss and non-zero gradients."""
     dtype = torch.bfloat16 if device.type in ("cuda", "mps") else get_default_dtype(device)
     tokenizer = load_tokenizer(base_model_dir)
-    model = load_or_init_model(base_model_dir).to(device)
+    model = load_or_init_model(base_model_dir, tokenizer).to(device)
     model.train()
 
     rows: list[dict[str, Any]] = []
