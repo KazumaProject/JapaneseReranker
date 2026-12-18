@@ -580,7 +580,7 @@ def run_stage2_train_ranker(args: argparse.Namespace) -> int:
         train_res = train_stage2(cfg)
         print(
             f"[stage2] Finished train_stage2: steps={train_res.global_step}, "
-            f"final_loss={train_res.final_loss:.4f}, checkpoint={train_res.checkpoint_dir}",
+            f"final_loss={train_res.final_loss:.4f}, checkpoint={student_out}",
             flush=True,
         )
 
