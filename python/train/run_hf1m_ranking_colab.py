@@ -74,9 +74,9 @@ from python.eval.run_phase_e0_teacher_bench import (
 from python.train.modeling import autocast_context, load_or_init_model
 from python.train.train_stage2 import (
     Stage2Config,
+    Stage2ListwiseCollator,
     Stage2ListwiseDataset,
-    collate_stage2_batch,
-    compute_stage2_listwise_loss,
+    compute_stage2_loss_from_active_logits,
     train_stage2,
 )
 from python.tokenizer.train_tokenizer import load_tokenizer
@@ -354,18 +354,38 @@ def verify_bf16_gradients(
         seq_len=192,
         max_candidates=max_candidates,
     )
-    batch = collate_stage2_batch([ds[i] for i in range(len(ds))], pad_token_id=int(tokenizer.pad_token_id or 0))
+    collator = Stage2ListwiseCollator(tokenizer=tokenizer, seq_len=192)
+    batch = collator([ds[i] for i in range(len(ds))])
+    input_ids = batch["input_ids"].to(device)
+    attention_mask = batch["attention_mask"].to(device)
+    cand_mask = batch["cand_mask"].to(device)
+    sample_indices = batch["sample_indices"].to(device)
+    cand_indices = batch["cand_indices"].to(device)
+    labels = batch["labels"].to(device)
+    teacher_scores = batch["teacher_scores"].to(device) if "teacher_scores" in batch else None
+    teacher_mask = batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
+    active_mask = cand_mask > 0.5
     model.zero_grad(set_to_none=True)
 
     with autocast_context(device, dtype):
-        loss, metrics = compute_stage2_listwise_loss(
-            model,
-            batch,
-            device=device,
-            length_penalty_alpha=0.0,
-            temperature_tau=1.0,
-            lm_loss_lambda=0.10,
-            use_viterbi_fusion=False,
+        hidden = model.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        ).last_hidden_state[:, :-1, :]
+        active_logits = model.lm_head(hidden[active_mask])
+        loss, _list_loss, _lm_loss, _scores = compute_stage2_loss_from_active_logits(
+            active_logits,
+            input_ids,
+            cand_mask,
+            sample_indices,
+            cand_indices,
+            labels,
+            alpha=0.0,
+            tau=1.0,
+            lm_lambda=0.10,
+            teacher_scores=teacher_scores,
+            teacher_mask=teacher_mask,
             teacher_kd_lambda=0.60,
             teacher_tau=1.4,
             hard_neg_margin=2.0,
