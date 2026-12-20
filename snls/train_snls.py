@@ -510,7 +510,7 @@ def compute_structured_loss(
     return total_loss, metrics
 
 
-def verify_all_gradients_nonzero(model: SnlsModel) -> None:
+def verify_all_gradients_nonzero(model: SnlsModel, strict_all_dense: bool = True) -> None:
     zero_or_missing = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -519,12 +519,87 @@ def verify_all_gradients_nonzero(model: SnlsModel) -> None:
             zero_or_missing.append(f"{name}(None)")
         elif not torch.isfinite(p.grad).all():
             raise RuntimeError(f"Non-finite gradient detected on {name}")
-        elif float(p.grad.abs().max().item()) == 0.0:
-            # Sparse embedding tables may only touch present IDs; dense layers & scales MUST be > 0
+        elif strict_all_dense and float(p.grad.abs().max().item()) == 0.0:
+            # Sparse embedding tables may only touch present IDs; every dense layer & learnable scale MUST be > 0
             if not any(k in name for k in ("emb", "word_vec", "word_uni_bias", "pos_")):
                 zero_or_missing.append(f"{name}(0.0)")
     if zero_or_missing:
         raise RuntimeError(f"Gradient audit failed (.detach() leak?): {zero_or_missing}")
+
+
+def run_architecture_gradient_and_bf16_audit(
+    model: SnlsModel,
+    conn_matrix: torch.Tensor,
+    device: torch.device,
+    use_bf16: bool,
+) -> None:
+    """Deterministic full-feature forward+backward audit under bfloat16 autocast for BOTH FP/BF16 and QAT modes."""
+    was_training = model.training
+    model.train()
+    vw = max(4, model.word_vocab_size)
+    audit_batch = {
+        "max_in_len": 5,
+        "l_left": torch.tensor([3, 2], dtype=torch.long, device=device),
+        "l_in": torch.tensor([5, 4], dtype=torch.long, device=device),
+        "l_right": torch.tensor([3, 2], dtype=torch.long, device=device),
+        "bos_ext": torch.tensor([[0, 1 % vw, 2 % vw], [1 % vw, 2 % vw, -1]], dtype=torch.long, device=device),
+        "eos_ext": torch.tensor([[2 % vw, 3 % vw], [0, -1]], dtype=torch.long, device=device),
+        "seq_char_ids": torch.tensor(
+            [[11, 12, 13, 21, 22, 23, 24, 25, 31, 32, 33], [14, 15, 26, 27, 28, 29, 34, 35, 0, 0, 0]],
+            dtype=torch.long,
+            device=device,
+        ),
+        "seq_seg_ids": torch.tensor(
+            [[0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2], [0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3]],
+            dtype=torch.long,
+            device=device,
+        ),
+        "node_mask": torch.tensor([[True, True, True, True], [True, True, True, False]], dtype=torch.bool, device=device),
+        "node_spos": torch.tensor([[0, 2, 0, 3], [0, 2, 0, 0]], dtype=torch.long, device=device),
+        "node_len": torch.tensor([[2, 3, 3, 2], [2, 2, 4, 1]], dtype=torch.long, device=device),
+        "node_lid": torch.tensor([[100, 200, 150, 250], [110, 210, 160, 0]], dtype=torch.long, device=device),
+        "node_rid": torch.tensor([[105, 205, 155, 255], [115, 215, 165, 0]], dtype=torch.long, device=device),
+        "node_base": torch.tensor([[3000.0, 3200.0, 2950.0, 3100.0], [2800.0, 3000.0, 2900.0, 0.0]], device=device),
+        "node_flags": torch.tensor(
+            [
+                [NODE_FLAG_IS_CONTENT, NODE_FLAG_IS_CONTENT, NODE_FLAG_IS_CONTENT, NODE_FLAG_IS_CONTENT | NODE_FLAG_NOISY],
+                [NODE_FLAG_IS_CONTENT, NODE_FLAG_IS_CONTENT, NODE_FLAG_IS_CONTENT, 0],
+            ],
+            dtype=torch.long,
+            device=device,
+        ),
+        "node_word_id": torch.tensor([[0, -1, 1 % vw, -1], [2 % vw, -1, 3 % vw, -1]], dtype=torch.long, device=device),
+        "node_first_char": torch.tensor([[10, 20, 30, 40], [15, 25, 35, 0]], dtype=torch.long, device=device),
+        "node_last_char": torch.tensor([[11, 21, 31, 41], [16, 26, 36, 0]], dtype=torch.long, device=device),
+        "node_shape": torch.tensor([[9, 17, 10, 18], [9, 17, 25, 0]], dtype=torch.long, device=device),
+        "node_bigrams": torch.tensor(
+            [
+                [[5, 2048, 2048, 2048, 2048, 2048], [6, 7, 2048, 2048, 2048, 2048], [8, 9, 2048, 2048, 2048, 2048], [10, 2048, 2048, 2048, 2048, 2048]],
+                [[11, 2048, 2048, 2048, 2048, 2048], [12, 2048, 2048, 2048, 2048, 2048], [13, 14, 15, 2048, 2048, 2048], [2048, 2048, 2048, 2048, 2048, 2048]],
+            ],
+            dtype=torch.long,
+            device=device,
+        ),
+        "node_bigram_cnt": torch.tensor([[1.0, 2.0, 2.0, 1.0], [1.0, 1.0, 3.0, 0.0]], device=device),
+        "path_nodes": torch.tensor([[[0, 1], [2, 3]], [[0, 1], [2, -1]]], dtype=torch.long, device=device),
+        "path_mask": torch.tensor([[True, True], [True, True]], dtype=torch.bool, device=device),
+        "path_tscore": torch.tensor([[-1.2, -3.4], [-0.8, -2.9]], dtype=torch.float32, device=device),
+        "path_edist": torch.tensor([[0.0, 3.0], [0.0, 2.0]], dtype=torch.float32, device=device),
+        "bub_gold": torch.tensor([[[0, 1, -1, -1]], [[0, 1, -1, -1]]], dtype=torch.long, device=device),
+        "bub_neg": torch.tensor([[[2, 3, -1, -1]], [[2, -1, -1, -1]]], dtype=torch.long, device=device),
+        "bub_valid": torch.tensor([[True], [True]], dtype=torch.bool, device=device),
+    }
+    for qat_mode in (False, True):
+        model.zero_grad(set_to_none=True)
+        with make_autocast(device, use_bf16):
+            audit_loss, _ = compute_structured_loss(
+                model, audit_batch, conn_matrix, qat=qat_mode, word_dropout_prob=0.0
+            )
+        audit_loss.backward()
+        verify_all_gradients_nonzero(model, strict_all_dense=True)
+    model.zero_grad(set_to_none=True)
+    if not was_training:
+        model.eval()
 
 
 def main() -> None:
@@ -600,6 +675,9 @@ def main() -> None:
             f"(init full_lattice={full_lat_acc*100:.2f}%) | val_distill path_acc1={v_di['base_path_acc1']*100:.2f}%"
         )
 
+    run_architecture_gradient_and_bf16_audit(model, conn_matrix, device, args.bf16)
+    print("[snls] Gradient & bfloat16 autocast audit PASSED (FP/BF16 + QAT STE: all trainable heads non-zero & finite)")
+
     grad_audited = False
     rng = np.random.default_rng(args.seed + start_epoch)
 
@@ -653,9 +731,8 @@ def main() -> None:
                 )
             loss.backward()
             if not grad_audited:
-                verify_all_gradients_nonzero(model)
+                verify_all_gradients_nonzero(model, strict_all_dense=False)
                 grad_audited = True
-                print("[snls] Gradient & bfloat16 autocast audit PASSED (all trainable heads non-zero & finite)")
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
 

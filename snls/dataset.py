@@ -393,36 +393,42 @@ class SnlsPackedDataset:
         z = np.load(npz_path)
         n_total = len(z["l_in"])
         n = min(n_total, max_records) if max_records > 0 else n_total
+        # When subsampling for fast E2E smoke tests, take a middle slice so medium-length
+        # multi-bunsetsu sentences (with left/right context, bubbles, and teacher scores) are exercised.
+        r0 = (n_total - n) // 2 if (0 < max_records < n_total) else 0
+        r1 = r0 + n
         self.num_records = n
 
-        self.l_left = z["l_left"][:n].astype(np.int64)
-        self.l_in = z["l_in"][:n].astype(np.int64)
-        self.l_right = z["l_right"][:n].astype(np.int64)
-        self.omission = z["omission"][:n]
-        self.bos_ext = z["bos_ext"][:n].astype(np.int64)
-        self.eos_ext = z["eos_ext"][:n].astype(np.int64)
+        self.l_left = z["l_left"][r0:r1].astype(np.int64)
+        self.l_in = z["l_in"][r0:r1].astype(np.int64)
+        self.l_right = z["l_right"][r0:r1].astype(np.int64)
+        self.omission = z["omission"][r0:r1]
+        self.bos_ext = z["bos_ext"][r0:r1].astype(np.int64)
+        self.eos_ext = z["eos_ext"][r0:r1].astype(np.int64)
 
-        self.seq_offsets = z["seq_offsets"][: n + 1]
-        s_end = int(self.seq_offsets[n])
-        self.seq_chars = z["seq_chars"][:s_end].astype(np.int64)
-        self.seq_segs = z["seq_segs"][:s_end].astype(np.int64)
+        raw_seq_off = z["seq_offsets"][r0 : r1 + 1]
+        s0, s1 = int(raw_seq_off[0]), int(raw_seq_off[-1])
+        self.seq_offsets = raw_seq_off - s0
+        self.seq_chars = z["seq_chars"][s0:s1].astype(np.int64)
+        self.seq_segs = z["seq_segs"][s0:s1].astype(np.int64)
 
-        self.node_offsets = z["node_offsets"][: n + 1]
-        u_end = int(self.node_offsets[n])
-        self.node_spos = z["node_spos"][:u_end].astype(np.int64)
-        self.node_len = z["node_len"][:u_end].astype(np.int64)
-        self.node_lid = z["node_lid"][:u_end].astype(np.int64)
-        self.node_rid = z["node_rid"][:u_end].astype(np.int64)
-        self.node_base = z["node_base"][:u_end].astype(np.float32)
-        self.node_flags = z["node_flags"][:u_end].astype(np.int64)
-        self.node_wid = z["node_wid"][:u_end].astype(np.int64)
-        self.node_fc = z["node_fc"][:u_end].astype(np.int64)
-        self.node_lc = z["node_lc"][:u_end].astype(np.int64)
-        self.node_shape = z["node_shape"][:u_end].astype(np.int64)
-        self.node_bi = z["node_bi"][:u_end].astype(np.int64)
-        self.node_bicnt = z["node_bicnt"][:u_end].astype(np.float32)
+        raw_node_off = z["node_offsets"][r0 : r1 + 1]
+        u0, u1 = int(raw_node_off[0]), int(raw_node_off[-1])
+        self.node_offsets = raw_node_off - u0
+        self.node_spos = z["node_spos"][u0:u1].astype(np.int64)
+        self.node_len = z["node_len"][u0:u1].astype(np.int64)
+        self.node_lid = z["node_lid"][u0:u1].astype(np.int64)
+        self.node_rid = z["node_rid"][u0:u1].astype(np.int64)
+        self.node_base = z["node_base"][u0:u1].astype(np.float32)
+        self.node_flags = z["node_flags"][u0:u1].astype(np.int64)
+        self.node_wid = z["node_wid"][u0:u1].astype(np.int64)
+        self.node_fc = z["node_fc"][u0:u1].astype(np.int64)
+        self.node_lc = z["node_lc"][u0:u1].astype(np.int64)
+        self.node_shape = z["node_shape"][u0:u1].astype(np.int64)
+        self.node_bi = z["node_bi"][u0:u1].astype(np.int64)
+        self.node_bicnt = z["node_bicnt"][u0:u1].astype(np.float32)
 
-        cand_offsets = z["cand_offsets"][: n + 1]
+        cand_offsets = z["cand_offsets"][r0 : r1 + 1]
         cand_tscore = z["cand_tscore"]
         cand_edist = z["cand_edist"]
         path_elem_offsets = z["path_elem_offsets"]
