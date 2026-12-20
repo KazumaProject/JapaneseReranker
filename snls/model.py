@@ -47,6 +47,10 @@ def ste_round(x: torch.Tensor) -> torch.Tensor:
     return x + (torch.round(x) - x).detach()
 
 
+def ste_floor(x: torch.Tensor) -> torch.Tensor:
+    return x + (torch.floor(x) - x).detach()
+
+
 def fake_quant_act_int8(x: torch.Tensor, qat: bool) -> torch.Tensor:
     xc = torch.clamp(x, -1.0, 1.0)
     if not qat:
@@ -166,12 +170,12 @@ class ConvGluLayer(nn.Module):
             g = torch.clamp(0.5 + 0.5 * g_pre, 0.0, 1.0)
             out = torch.clamp(x_btc + v * g, -1.0, 1.0)
         else:
-            # Mirror integer g_q = clamp(0, 128, 64 + ((g_pre_q + 1) >> 1))
+            # Mirror integer g_q = clamp(0, 128, 64 + ((g_pre_q + 1) >> 1)) with STE gradient flow
             g_pre_q = ste_round(g_pre * 127.0)
-            g_q = torch.clamp(64.0 + torch.floor((g_pre_q + 1.0) * 0.5), 0.0, 128.0)
+            g_q = torch.clamp(64.0 + ste_floor((g_pre_q + 1.0) * 0.5), 0.0, 128.0)
             v_q = ste_round(v * 127.0)
             x_q = ste_round(x_btc * 127.0)
-            upd_q = torch.floor((v_q * g_q + 64.0) / 128.0)
+            upd_q = ste_floor((v_q * g_q + 64.0) / 128.0)
             out = torch.clamp(x_q + upd_q, -127.0, 127.0) / 127.0
         return out * mask_bt1
 
