@@ -9,9 +9,10 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sudachipy import Dictionary, Tokenizer
+if TYPE_CHECKING:
+    from sudachipy import Tokenizer
 
 from python.data.converters.base import (
     is_kana_only,
@@ -269,6 +270,8 @@ class FimGenerationStats:
 
 
 def _create_sudachi_tokenizer(dict_type: str = "core") -> Tokenizer:
+    from sudachipy import Dictionary
+
     dictionary = Dictionary(dict=dict_type)
     if hasattr(dictionary, "tokenizer"):
         return dictionary.tokenizer()
@@ -279,6 +282,8 @@ class SudachiSpanExtractor:
     """Extract convertible spans from Japanese sentences using Sudachi ``SplitMode.C``."""
 
     def __init__(self, dict_type: str = "core") -> None:
+        from sudachipy import Tokenizer
+
         self._tokenizer = _create_sudachi_tokenizer(dict_type=dict_type)
         self._mode = Tokenizer.SplitMode.C
 

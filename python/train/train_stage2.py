@@ -105,6 +105,7 @@ class Stage2Config:
     save_every_steps: int = 0
     resume_from_checkpoint: Path | None = None
     device: str | None = None
+    dtype: str = "auto"
     seed: int = 42
     model_overrides: Mapping[str, Any] | None = None
 
@@ -179,6 +180,7 @@ class Stage2Config:
             epochs=int(raw.get("epochs", cls.epochs)),
             max_grad_norm=float(raw.get("max_grad_norm", cls.max_grad_norm)),
             save_every_steps=int(raw.get("save_every_steps", cls.save_every_steps)),
+            dtype=str(raw.get("dtype", cls.dtype)),
             seed=int(raw.get("seed", cls.seed)),
             embed_lr_scale=float(raw.get("embed_lr_scale", cls.embed_lr_scale)),
             freeze_embeddings=bool(raw.get("freeze_embeddings", cls.freeze_embeddings)),
@@ -1002,7 +1004,17 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     val_rows = [row for path in config.val_input_paths for row in load_rows(path)]
     set_seed(config.seed)
     device = select_device(config.device)
-    dtype = torch.float16 if device.type == "mps" else get_default_dtype(device)
+    dtype_key = (config.dtype or "auto").strip().lower()
+    if dtype_key in ("bf16", "bfloat16"):
+        dtype = torch.bfloat16 if device.type in ("cuda", "mps") else torch.float32
+    elif dtype_key in ("fp16", "float16"):
+        dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
+    elif dtype_key in ("fp32", "float32"):
+        dtype = torch.float32
+    elif dtype_key == "auto":
+        dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
+    else:
+        raise ValueError(f"Unsupported dtype={config.dtype!r}; expected auto|bf16|fp16|fp32.")
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
     records = load_stage2_records(config.input_paths)
@@ -1027,9 +1039,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    # HF may restore BF16 checkpoint parameters even when CPU autocast is disabled.
-    # Keep the CPU optimizer updates in the requested FP32 precision.
-    model.to(device=device, dtype=torch.float32 if device.type == "cpu" else None)
+    # HF may restore BF16 checkpoint parameters; keep master weights in FP32 so AdamW
+    # updates never underflow BF16 mantissa while forward runs inside autocast_context.
+    model.to(device=device, dtype=torch.float32)
     model.train()
     num_params = count_parameters(model)
 
@@ -1398,6 +1410,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--save-every-steps", type=int, default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "bf16", "bfloat16", "fp16", "float16", "fp32", "float32"),
+        default=None,
+        help="Autocast compute dtype on CUDA/MPS (default: auto -> bf16 on supported CUDA/MPS).",
+    )
     parser.add_argument("--seed", type=int, default=None)
     return parser.parse_args(argv)
 
@@ -1466,6 +1484,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         overrides["resume_from_checkpoint"] = Path(args.resume_from_checkpoint)
     if args.device is not None:
         overrides["device"] = args.device
+    if args.dtype is not None:
+        overrides["dtype"] = args.dtype
     if args.seed is not None:
         overrides["seed"] = args.seed
 
