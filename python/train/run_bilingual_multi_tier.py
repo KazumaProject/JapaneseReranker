@@ -569,7 +569,7 @@ def run_multi_tier_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             v_rep = verify_gguf_file(
                 q4_path,
                 hf_tokenizer_dir=final_hf_dir,
-                special_tokens=specials,
+                expected_special_tokens=specials,
             )
             q4_sha = sha256_file(q4_path)
             q8_sha = sha256_file(q8_path)
