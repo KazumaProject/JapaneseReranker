@@ -17,7 +17,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -75,11 +75,43 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+
+
+def compute_files_content_fingerprint(
+    files: Sequence[Path],
+    *,
+    extra_meta: Mapping[str, Any] | None = None,
+    preserve_order: bool = False,
+) -> str:
+    """Compute a cryptographic SHA-256 digest over actual byte contents, sizes, and names of all ``files``.
+
+    Unlike name+size hashing, replacing any byte inside a same-size file ALWAYS changes the digest.
+    Set ``preserve_order=True`` for sequence-ordered caches (memmap, Arrow IPC, Dev Val slices) so
+    reordering input files also changes the digest.
+    """
+    resolved = [Path(p) for p in files]
+    if not resolved:
+        raise ValueError("Cannot compute dataset content fingerprint from an empty file list.")
+    entries: list[list[Any]] = []
+    for p in resolved:
+        if not p.is_file():
+            raise FileNotFoundError(f"Dataset file does not exist or is not a regular file: {p}")
+        entries.append([p.name, int(p.stat().st_size), _sha256_file(p)])
+    if not preserve_order:
+        entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    payload: dict[str, Any] = {"files": entries}
+    if extra_meta is not None:
+        payload["extra"] = dict(extra_meta)
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _is_checkpoint_weight_file(name: str) -> bool:
@@ -203,10 +235,9 @@ def verify_checkpoint_fingerprint(
     return True, None
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Write JSON atomically via same-directory temp file + ``os.replace``."""
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via same-directory temp file + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -218,6 +249,12 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write JSON atomically via same-directory temp file + ``os.replace``."""
+    text = json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    atomic_write_text(path, text)
 
 
 def _remove_path_safely(path: Path) -> None:

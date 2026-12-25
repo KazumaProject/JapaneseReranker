@@ -52,6 +52,8 @@ from python.utils.checkpoint_integrity import (
     atomic_publish_final_files,
     atomic_replace_dir,
     atomic_write_json,
+    atomic_write_text,
+    compute_files_content_fingerprint,
     diff_lineage,
     parse_canonical_checkpoint_step,
     verify_checkpoint_lineage,
@@ -388,67 +390,84 @@ class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
         self._ipc_path = ipc_cache_dir / "stage2_records.arrow"
         self._idx_path = ipc_cache_dir / "valid_row_indices.int32.npy"
         sig_path = ipc_cache_dir / "ARROW_IPC_READY"
-        expected_sig = f"v4_3_excl:max_k={max_candidates}|" + "|".join(
-            f"{p.name}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in parquet_files
+        expected_sig = (
+            f"v4_7_sha256:max_k={max_candidates}:"
+            f"{compute_files_content_fingerprint(parquet_files, preserve_order=True)}"
         )
+        saved_sig: str | None = None
+        if sig_path.is_file():
+            try:
+                saved_sig = sig_path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                saved_sig = None
 
         if not (
-            sig_path.is_file()
+            saved_sig == expected_sig
             and self._ipc_path.is_file()
             and self._idx_path.is_file()
-            and sig_path.read_text(encoding="utf-8").strip() == expected_sig
         ):
             # Determine unified column set present across first shard
             first_schema = pq.read_schema(parquet_files[0])
             cols = [c for c in self._KEEP_COLS if c in first_schema.names]
             tmp_ipc = self._ipc_path.with_suffix(".arrow.tmp")
+            tmp_idx = self._idx_path.with_suffix(".npy.tmp")
             valid_rows: list[int] = []
             row_base = 0
             writer: Any = None
             try:
-                for pf in parquet_files:
-                    pf_schema = pq.read_schema(pf)
-                    read_cols = [c for c in cols if c in pf_schema.names]
-                    tbl = pq.read_table(pf, columns=read_cols)
-                    # Add null columns if any shard lacks optional column
-                    for c in cols:
-                        if c not in tbl.column_names:
-                            tbl = tbl.append_column(c, pa.nulls(tbl.num_rows, type=first_schema.field(c).type))
-                    tbl = tbl.select(cols)
-                    if writer is None:
-                        writer = pa_ipc.new_file(str(tmp_ipc), tbl.schema)
-                    # Pre-validate gold index, candidate count, and 1-to-1 B3 exclude_from_train flag
-                    cands_col = tbl.column("candidates").to_pylist()
-                    labels_col = tbl.column("label").to_pylist()
-                    excl_col = (
-                        tbl.column("exclude_from_train").to_pylist()
-                        if "exclude_from_train" in tbl.column_names
-                        else None
-                    )
-                    for local_i, (rc, rl) in enumerate(zip(cands_col, labels_col, strict=True)):
-                        if excl_col is not None and bool(excl_col[local_i]):
-                            continue
-                        if not rc or rl is None:
-                            continue
-                        kept = [k for k, c in enumerate(rc) if c]
-                        if len(kept) < 2:
-                            continue
-                        rl_i = int(rl)
-                        if rl_i not in kept:
-                            continue
-                        new_lbl = kept.index(rl_i)
-                        if len(kept) > max_candidates and new_lbl >= max_candidates:
-                            continue
-                        valid_rows.append(row_base + local_i)
-                    writer.write_table(tbl)
-                    row_base += tbl.num_rows
-                    del tbl, cands_col, labels_col, excl_col
-            finally:
-                if writer is not None:
-                    writer.close()
-            tmp_ipc.replace(self._ipc_path)
-            np.save(str(self._idx_path), np.asarray(valid_rows, dtype=np.int32))
-            sig_path.write_text(expected_sig + "\n", encoding="utf-8")
+                try:
+                    for pf in parquet_files:
+                        pf_schema = pq.read_schema(pf)
+                        read_cols = [c for c in cols if c in pf_schema.names]
+                        tbl = pq.read_table(pf, columns=read_cols)
+                        # Add null columns if any shard lacks optional column
+                        for c in cols:
+                            if c not in tbl.column_names:
+                                tbl = tbl.append_column(c, pa.nulls(tbl.num_rows, type=first_schema.field(c).type))
+                        tbl = tbl.select(cols)
+                        if writer is None:
+                            writer = pa_ipc.new_file(str(tmp_ipc), tbl.schema)
+                        # Pre-validate gold index, candidate count, and 1-to-1 B3 exclude_from_train flag
+                        cands_col = tbl.column("candidates").to_pylist()
+                        labels_col = tbl.column("label").to_pylist()
+                        excl_col = (
+                            tbl.column("exclude_from_train").to_pylist()
+                            if "exclude_from_train" in tbl.column_names
+                            else None
+                        )
+                        for local_i, (rc, rl) in enumerate(zip(cands_col, labels_col, strict=True)):
+                            if excl_col is not None and bool(excl_col[local_i]):
+                                continue
+                            if not rc or rl is None:
+                                continue
+                            kept = [k for k, c in enumerate(rc) if c]
+                            if len(kept) < 2:
+                                continue
+                            rl_i = int(rl)
+                            if rl_i not in kept:
+                                continue
+                            new_lbl = kept.index(rl_i)
+                            if len(kept) > max_candidates and new_lbl >= max_candidates:
+                                continue
+                            valid_rows.append(row_base + local_i)
+                        writer.write_table(tbl)
+                        row_base += tbl.num_rows
+                        del tbl, cands_col, labels_col, excl_col
+                finally:
+                    if writer is not None:
+                        writer.close()
+                with tmp_idx.open("wb") as f_idx:
+                    np.save(f_idx, np.asarray(valid_rows, dtype=np.int32))
+                # Invalidate old ready marker BEFORE mutating live cache files so a crash mid-replace
+                # can NEVER leave stale marker matching mismatched stage2_records.arrow / valid_row_indices.npy!
+                sig_path.unlink(missing_ok=True)
+                tmp_ipc.replace(self._ipc_path)
+                tmp_idx.replace(self._idx_path)
+                atomic_write_text(sig_path, expected_sig + "\n")
+            except BaseException:
+                tmp_ipc.unlink(missing_ok=True)
+                tmp_idx.unlink(missing_ok=True)
+                raise
 
         self._valid_indices = np.load(str(self._idx_path), mmap_mode="r")
         if len(self._valid_indices) == 0:

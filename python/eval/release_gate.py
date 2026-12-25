@@ -1400,6 +1400,9 @@ def _load_validated_stage1_5_gate_json(
     *,
     expected_base_dir: Path | None = None,
     expected_s15_dir: Path | None = None,
+    expected_s15_dataset_sha256: str | None = None,
+    expected_val_dataset_sha256: str | None = None,
+    require_dataset_sha256: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Fail-closed loader for Stage 1.5 stage1_5_gate.json (verifies metrics, manifest digest & on-disk SHA-256)."""
     if path is None:
@@ -1463,6 +1466,30 @@ def _load_validated_stage1_5_gate_json(
                 "failures": [f"stage1_5_gate.json base_model_sha256 mismatch: {base_err}"],
             }, "base_model_sha256_mismatch"
 
+    for field_name, expected_val in (
+        ("stage1_5_dataset_sha256", expected_s15_dataset_sha256),
+        ("val_dataset_sha256", expected_val_dataset_sha256),
+    ):
+        saved_v = loaded.get(field_name)
+        if saved_v is None and require_dataset_sha256:
+            return {
+                "passed": False,
+                "failures": [f"stage1_5_gate.json missing required {field_name}"],
+            }, f"missing_{field_name}"
+        if saved_v is not None and (not isinstance(saved_v, str) or not _HEX64_RE.match(saved_v)):
+            return {
+                "passed": False,
+                "failures": [f"stage1_5_gate.json invalid {field_name}={saved_v!r}"],
+            }, f"invalid_{field_name}"
+        if expected_val is not None:
+            if not isinstance(saved_v, str) or saved_v != expected_val:
+                return {
+                    "passed": False,
+                    "failures": [
+                        f"stage1_5_gate.json {field_name} mismatch: saved={saved_v!r} vs expected={expected_val[:12]}"
+                    ],
+                }, f"{field_name}_mismatch"
+
     return loaded, None
 
 
@@ -1472,6 +1499,8 @@ def _load_validated_wise_ft_report_json(
     expected_cand_dir: Path | None = None,
     expected_base_dir: Path | None = None,
     expected_s15_sha256: str | None = None,
+    expected_val_dataset_sha256: str | None = None,
+    require_dataset_sha256: bool = False,
 ) -> tuple[bool, str | None]:
     """Fail-closed loader for Stage 3 wise_ft_sweep_report.json (recomputes WiSE-FT eligibility & verifies SHA-256)."""
     if path is None:
@@ -1514,6 +1543,15 @@ def _load_validated_wise_ft_report_json(
         if not isinstance(saved_s15_sha, str) or saved_s15_sha != expected_s15_sha256:
             return False, f"stage1_5_anchor_sha256_mismatch(got={saved_s15_sha!r} vs expected={expected_s15_sha256[:12]})"
 
+    saved_w_val = loaded.get("val_dataset_sha256")
+    if saved_w_val is None and require_dataset_sha256:
+        return False, "missing_val_dataset_sha256"
+    if saved_w_val is not None and (not isinstance(saved_w_val, str) or not _HEX64_RE.match(saved_w_val)):
+        return False, f"invalid_val_dataset_sha256:{saved_w_val!r}"
+    if expected_val_dataset_sha256 is not None:
+        if not isinstance(saved_w_val, str) or saved_w_val != expected_val_dataset_sha256:
+            return False, f"val_dataset_sha256_mismatch(got={saved_w_val!r} vs expected={expected_val_dataset_sha256[:12]})"
+
     return True, None
 
 
@@ -1536,13 +1574,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--output-json", type=Path, required=True)
     args = ap.parse_args(argv)
 
-    # Validate upstream Stage 1.5 & Stage 3 JSON reports + checkpoint SHA-256 bindings upfront!
+    # Validate upstream Stage 1.5 & Stage 3 JSON reports + checkpoint & dataset SHA-256 bindings upfront!
     s15_gate_loaded, s15_load_err = _load_validated_stage1_5_gate_json(
-        args.stage1_5_gate_json, expected_base_dir=args.base_model_dir
+        args.stage1_5_gate_json,
+        expected_base_dir=args.base_model_dir,
+        require_dataset_sha256=True,
     )
     expected_s15_sha = (
         s15_gate_loaded.get("evaluated_checkpoint_sha256")
         if (s15_load_err is None and isinstance(s15_gate_loaded, Mapping))
+        else None
+    )
+    expected_s15_val_sha = (
+        s15_gate_loaded.get("val_dataset_sha256")
+        if (s15_load_err is None and isinstance(s15_gate_loaded, Mapping) and isinstance(s15_gate_loaded.get("val_dataset_sha256"), str))
         else None
     )
     wise_passed, wise_load_err = _load_validated_wise_ft_report_json(
@@ -1550,6 +1595,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         expected_cand_dir=args.cand_model_dir,
         expected_base_dir=args.base_model_dir,
         expected_s15_sha256=expected_s15_sha,
+        expected_val_dataset_sha256=expected_s15_val_sha,
+        require_dataset_sha256=True,
     )
     if s15_load_err is not None:
         print(f"[release-gate] Stage 1.5 report check: {s15_load_err}", flush=True)

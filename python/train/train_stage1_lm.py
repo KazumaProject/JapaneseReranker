@@ -32,6 +32,8 @@ from python.train.modeling import (
 from python.utils.checkpoint_integrity import (
     atomic_publish_final_files,
     atomic_replace_dir,
+    atomic_write_text,
+    compute_files_content_fingerprint,
     parse_canonical_checkpoint_step,
     verify_checkpoint_lineage,
     write_checkpoint_lineage,
@@ -260,34 +262,56 @@ class PreTokenizedMemmapDataset(Dataset[list[int]]):
         self._tok_path = memmap_dir / "tokens.uint16.bin"
         self._off_path = memmap_dir / "offsets.int64.npy"
         done_marker = memmap_dir / "MEMMAP_READY"
+        expected_sig = f"v4_7_sha256:{compute_files_content_fingerprint(parquet_files, preserve_order=True)}"
+        saved_sig: str | None = None
+        if done_marker.is_file():
+            try:
+                saved_sig = done_marker.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                saved_sig = None
 
-        if not (done_marker.is_file() and self._tok_path.is_file() and self._off_path.is_file()):
+        if not (
+            saved_sig == expected_sig
+            and self._tok_path.is_file()
+            and self._off_path.is_file()
+        ):
             import array
 
             offsets = array.array("q", [0])
             total_toks = 0
             tmp_tok = self._tok_path.with_suffix(".bin.tmp")
-            with tmp_tok.open("wb") as f_out:
-                for pf in parquet_files:
-                    tbl = pq.read_table(pf, columns=["ids"])
-                    col = tbl.column("ids")
-                    for chunk in col.chunks:
-                        vals = chunk.values.to_numpy(zero_copy_only=False)
-                        arr_off = chunk.offsets.to_numpy(zero_copy_only=False)
-                        if len(arr_off) <= 1:
-                            continue
-                        start_v = int(arr_off[0])
-                        end_v = int(arr_off[-1])
-                        sub_vals = np.ascontiguousarray(vals[start_v:end_v], dtype=np.uint16)
-                        f_out.write(sub_vals.tobytes())
-                        for j in range(1, len(arr_off)):
-                            seq_n = int(arr_off[j] - arr_off[j - 1])
-                            total_toks += seq_n
-                            offsets.append(total_toks)
-                    del tbl, col
-            tmp_tok.replace(self._tok_path)
-            np.save(str(self._off_path), np.frombuffer(memoryview(offsets), dtype=np.int64).copy())
-            done_marker.write_text(f"{len(offsets) - 1}\n{total_toks}\n", encoding="utf-8")
+            tmp_off = self._off_path.with_suffix(".npy.tmp")
+            try:
+                with tmp_tok.open("wb") as f_out:
+                    for pf in parquet_files:
+                        tbl = pq.read_table(pf, columns=["ids"])
+                        col = tbl.column("ids")
+                        for chunk in col.chunks:
+                            vals = chunk.values.to_numpy(zero_copy_only=False)
+                            arr_off = chunk.offsets.to_numpy(zero_copy_only=False)
+                            if len(arr_off) <= 1:
+                                continue
+                            start_v = int(arr_off[0])
+                            end_v = int(arr_off[-1])
+                            sub_vals = np.ascontiguousarray(vals[start_v:end_v], dtype=np.uint16)
+                            f_out.write(sub_vals.tobytes())
+                            for j in range(1, len(arr_off)):
+                                seq_n = int(arr_off[j] - arr_off[j - 1])
+                                total_toks += seq_n
+                                offsets.append(total_toks)
+                        del tbl, col
+                with tmp_off.open("wb") as f_off:
+                    np.save(f_off, np.frombuffer(memoryview(offsets), dtype=np.int64).copy())
+                # Invalidate old ready marker BEFORE mutating live cache files so a crash mid-replace
+                # can NEVER leave stale marker matching mismatched tokens.uint16.bin / offsets.int64.npy!
+                done_marker.unlink(missing_ok=True)
+                tmp_tok.replace(self._tok_path)
+                tmp_off.replace(self._off_path)
+                atomic_write_text(done_marker, expected_sig + "\n")
+            except BaseException:
+                tmp_tok.unlink(missing_ok=True)
+                tmp_off.unlink(missing_ok=True)
+                raise
 
         self._offsets = np.load(str(self._off_path), mmap_mode="r")
         self._n_docs = int(len(self._offsets) - 1)

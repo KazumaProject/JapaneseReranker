@@ -81,12 +81,15 @@ from python.train.train_stage2 import (
     validation_hits_batched,
 )
 from python.utils.checkpoint_integrity import (
+    _HEX64_RE,
     CHECKPOINT_LINEAGE_FILENAME,
     TRAINING_STATE_FILENAME,
     _is_nonbool_finite_float,
     _is_nonbool_int,
+    _sha256_file,
     atomic_replace_dir,
     atomic_write_json,
+    compute_files_content_fingerprint,
     diff_lineage,
     parse_canonical_checkpoint_step,
     recover_and_cleanup_atomic_temp_dirs,
@@ -401,53 +404,93 @@ def _read_external_project_cu(
 
 
 def _compute_stage1_5_dataset_fingerprint(s15_dir: Path) -> str:
-    """Deterministic SHA-256 fingerprint of the Stage 1.5 corpus directory (file names + sizes)."""
+    """Cryptographic SHA-256 fingerprint over actual byte contents of ALL Stage 1.5 dataset files."""
     if s15_dir.is_file():
-        items = [[s15_dir.name, int(s15_dir.stat().st_size)]]
+        files = [s15_dir]
     elif s15_dir.is_dir():
         files = sorted(
             p for p in s15_dir.iterdir()
             if p.is_file() and p.suffix.lower() in (".parquet", ".jsonl", ".txt")
         )
-        items = [[p.name, int(p.stat().st_size)] for p in files]
+        if not files:
+            raise FileNotFoundError(f"No .parquet/.jsonl/.txt Stage 1.5 files found in: {s15_dir}")
     else:
         raise FileNotFoundError(f"Stage 1.5 dataset path does not exist: {s15_dir}")
-    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return compute_files_content_fingerprint(files)
+
+
+def _compute_val_dataset_fingerprint(val_files: Sequence[Path]) -> str:
+    """Cryptographic SHA-256 fingerprint over actual byte contents & slice order of ALL Dev Val files."""
+    return compute_files_content_fingerprint(val_files, preserve_order=True)
 
 
 def _compute_stage2_dataset_fingerprint(s2_dir: Path) -> str:
-    """Cryptographic SHA-256 fingerprint of Stage 2 training data (uses DISTILL_MANIFEST SHAs when present)."""
-    manifest_path = s2_dir / "DISTILL_MANIFEST.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
-        shards = manifest.get("shards") or {}
-        payload = {
-            "scorer_version": manifest.get("scorer_version"),
-            "distill_recipe_sha256": manifest.get("distill_recipe_sha256"),
-            "shards": [
-                [
-                    str(k),
-                    str(v.get("distilled_shard_sha256", "")),
-                    str(v.get("raw_shard_sha256", "")),
-                ]
-                for k, v in sorted(shards.items())
-                if isinstance(v, Mapping)
-            ],
-        }
-        return hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+    """Cryptographic SHA-256 fingerprint over actual on-disk byte contents of ALL Stage 2 dataset files.
+
+    When ``DISTILL_MANIFEST.json`` is present:
+      - Rejects any stray non-parquet files (e.g., ``.jsonl``) mixed into the manifested parquet directory.
+      - Computes each shard's content SHA-256 in a SINGLE pass (zero double Drive FUSE I/O) and verifies
+        exact parity with ``DISTILL_MANIFEST.json["shards"][name]["distilled_shard_sha256"]``.
+    """
     if s2_dir.is_file():
-        items = [[s2_dir.name, int(s2_dir.stat().st_size)]]
+        files = [s2_dir]
     elif s2_dir.is_dir():
         files = sorted(
             p for p in s2_dir.iterdir()
             if p.is_file() and p.suffix.lower() in (".parquet", ".jsonl")
         )
-        items = [[p.name, int(p.stat().st_size)] for p in files]
+        if not files:
+            raise FileNotFoundError(f"No .parquet/.jsonl Stage 2 files found in: {s2_dir}")
     else:
         raise FileNotFoundError(f"Stage 2 dataset path does not exist: {s2_dir}")
-    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    manifest_path = s2_dir / "DISTILL_MANIFEST.json" if s2_dir.is_dir() else None
+    if manifest_path is not None and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+        if not isinstance(manifest, Mapping):
+            raise RuntimeError(f"Corrupted {manifest_path}: root must be a JSON object.")
+        shards = manifest.get("shards")
+        if not isinstance(shards, Mapping) or not shards:
+            raise RuntimeError(f"Corrupted {manifest_path}: missing non-empty shards map.")
+        pq_files = {p.name: p for p in files if p.suffix.lower() == ".parquet"}
+        if len(pq_files) != len(files):
+            stray = sorted(p.name for p in files if p.suffix.lower() != ".parquet")
+            raise RuntimeError(
+                f"Stray non-parquet Stage 2 files found alongside {manifest_path}: {stray}"
+            )
+        expected_names = set(shards.keys())
+        if set(pq_files.keys()) != expected_names:
+            raise RuntimeError(
+                f"Stage 2 dataset shards on disk ({len(pq_files)}) do not match {manifest_path} ({len(expected_names)})."
+            )
+        file_entries: list[list[Any]] = []
+        shard_meta: list[list[str]] = []
+        for sname in sorted(expected_names):
+            entry = shards[sname]
+            if not isinstance(entry, Mapping):
+                raise RuntimeError(f"Invalid manifest entry for {sname} in {manifest_path}.")
+            pf = pq_files[sname]
+            actual_sha = _sha256_file(pf)
+            exp_sha = str(entry.get("distilled_shard_sha256", ""))
+            if not _HEX64_RE.match(exp_sha) or actual_sha != exp_sha:
+                raise RuntimeError(
+                    f"Stage 2 shard {sname} on-disk SHA-256 ({actual_sha[:12]}) does not match "
+                    f"DISTILL_MANIFEST.json distilled_shard_sha256 ({exp_sha[:12]})."
+                )
+            file_entries.append([sname, int(pf.stat().st_size), actual_sha])
+            shard_meta.append([sname, actual_sha, str(entry.get("raw_shard_sha256", ""))])
+        payload = {
+            "files": file_entries,
+            "extra": {
+                "scorer_version": manifest.get("scorer_version"),
+                "distill_recipe_sha256": manifest.get("distill_recipe_sha256"),
+                "manifest_shards": shard_meta,
+            },
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    return compute_files_content_fingerprint(files)
 
 
 def build_stage1_5_lineage(
@@ -462,14 +505,16 @@ def build_stage1_5_lineage(
     kd_alpha: float,
     embed_lr_scale: float,
     seed: int,
+    val_files: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
-    """Build cryptographic lineage metadata binding Stage 1.5 checkpoints to Base V6 + corpus + recipe."""
+    """Build cryptographic lineage metadata binding Stage 1.5 checkpoints to Base V6 + content-hashed corpus + recipe."""
     return {
-        "schema_version": "v4_6",
+        "schema_version": "v4_7",
         "stage": "stage1_5",
         "tier": str(tier),
         "base_model_sha256": compute_checkpoint_fingerprint(base_model_dir)["checkpoint_sha256"],
         "dataset_fingerprint": _compute_stage1_5_dataset_fingerprint(s15_dir),
+        "val_dataset_fingerprint": _compute_val_dataset_fingerprint(val_files) if val_files is not None else None,
         "seq_len": int(seq_len),
         "effective_batch_size": int(batch_size) * int(grad_accum),
         "max_lr": float(max_lr),
@@ -495,21 +540,23 @@ def build_stage2_lineage(
     teacher_kd_lambda: float,
     ref_kl_lambda: float,
     seed: int,
+    val_files: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
-    """Build cryptographic lineage metadata binding Stage 2 checkpoints to exact Stage 1.5 init + Base V6 + data."""
+    """Build cryptographic lineage metadata binding Stage 2 checkpoints to exact Stage 1.5 init + Base V6 + content-hashed data."""
     gate_sha = (
         file_sha256(stage1_5_gate_path)
         if (stage1_5_gate_path is not None and stage1_5_gate_path.is_file())
         else None
     )
     return {
-        "schema_version": "v4_6",
+        "schema_version": "v4_7",
         "stage": "stage2",
         "tier": str(tier),
         "init_model_sha256": compute_checkpoint_fingerprint(stage2_init)["checkpoint_sha256"],
         "base_model_sha256": compute_checkpoint_fingerprint(base_model_dir)["checkpoint_sha256"],
         "stage1_5_gate_sha256": gate_sha,
         "dataset_fingerprint": _compute_stage2_dataset_fingerprint(s2_dir),
+        "val_dataset_fingerprint": _compute_val_dataset_fingerprint(val_files) if val_files is not None else None,
         "mode": str(mode),
         "seq_len": int(seq_len),
         "max_candidates": int(max_candidates),
@@ -1133,9 +1180,11 @@ def verify_stage1_5_resume_gate(
     s15_out: Path,
     *,
     expected_base_model_dir: Path | None = None,
+    expected_s15_data_dir: Path | None = None,
+    expected_val_files: Sequence[Path] | None = None,
     allow_gate_bypass_for_smoke: bool = False,
 ) -> tuple[dict[str, Any], Path]:
-    """Fail-closed Stage 1.5 resume verification with strict K16/K5 schema + SHA-256 weight binding.
+    """Fail-closed Stage 1.5 resume verification with strict K16/K5 schema + SHA-256 weight & dataset binding.
 
     Refuses to proceed into Stage 2 if ``STAGE1_5_DONE`` exists without:
       1. Valid, non-empty K=16 & K=5 paired metrics matching recomputed ``evaluate_stage1_5_gate``.
@@ -1143,6 +1192,9 @@ def verify_stage1_5_resume_gate(
       3. Cryptographic SHA-256 verification of ``config.json``, weight files, and tokenizer files on disk
          (blocks weight replacement even when the directory path is unchanged!).
       4. Matching ``base_model_sha256`` when ``expected_base_model_dir`` is supplied.
+      5. Matching content-SHA-256 ``stage1_5_dataset_sha256`` (and ``stage1_5_lineage.json``) when
+         ``expected_s15_data_dir`` is supplied, and matching ``val_dataset_sha256`` when ``expected_val_files``
+         is supplied (blocks reusing completed Stage 1.5 after Stage 1.5 corpus or Dev Val updates!).
     """
     gate_json_path = s15_out / "stage1_5_gate.json"
     if not gate_json_path.is_file():
@@ -1219,6 +1271,73 @@ def verify_stage1_5_resume_gate(
                 f"stage1_5_gate.json base_model_sha256: {base_err}"
             )
 
+    if expected_s15_data_dir is not None:
+        actual_s15_ds_sha = _compute_stage1_5_dataset_fingerprint(expected_s15_data_dir)
+        saved_s15_ds_sha = s15_gate_report.get("stage1_5_dataset_sha256")
+        if not isinstance(saved_s15_ds_sha, str) or not _HEX64_RE.match(saved_s15_ds_sha):
+            raise RuntimeError(
+                f"Refusing to resume into Stage 2: {gate_json_path} is missing valid stage1_5_dataset_sha256 "
+                f"(got {saved_s15_ds_sha!r}); cannot verify Stage 1.5 matches current training data {expected_s15_data_dir}."
+            )
+        if saved_s15_ds_sha != actual_s15_ds_sha:
+            raise RuntimeError(
+                f"Refusing to resume into Stage 2: current Stage 1.5 dataset ({expected_s15_data_dir}) "
+                f"content SHA-256 ({actual_s15_ds_sha[:12]}) does not match stage1_5_gate.json "
+                f"stage1_5_dataset_sha256 ({saved_s15_ds_sha[:12]}). Purge stale {s15_out} and re-run Stage 1.5."
+            )
+        s15_lin_path = s15_out / "stage1_5_lineage.json"
+        if s15_lin_path.is_file():
+            try:
+                saved_s15_lin = json.loads(
+                    s15_lin_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Refusing to resume into Stage 2: corrupted {s15_lin_path}: {exc}"
+                ) from exc
+            if not isinstance(saved_s15_lin, Mapping) or saved_s15_lin.get("dataset_fingerprint") != actual_s15_ds_sha:
+                raise RuntimeError(
+                    f"Refusing to resume into Stage 2: {s15_lin_path} dataset_fingerprint mismatch vs current "
+                    f"Stage 1.5 dataset ({actual_s15_ds_sha[:12]})."
+                )
+            if expected_base_model_dir is not None:
+                actual_base_sha = compute_checkpoint_fingerprint(expected_base_model_dir)["checkpoint_sha256"]
+                if saved_s15_lin.get("base_model_sha256") != actual_base_sha:
+                    raise RuntimeError(
+                        f"Refusing to resume into Stage 2: {s15_lin_path} base_model_sha256 mismatch."
+                    )
+
+    if expected_val_files is not None:
+        actual_val_sha = _compute_val_dataset_fingerprint(expected_val_files)
+        saved_val_sha = s15_gate_report.get("val_dataset_sha256")
+        if not isinstance(saved_val_sha, str) or not _HEX64_RE.match(saved_val_sha):
+            raise RuntimeError(
+                f"Refusing to resume into Stage 2: {gate_json_path} is missing valid val_dataset_sha256 "
+                f"(got {saved_val_sha!r})."
+            )
+        if saved_val_sha != actual_val_sha:
+            raise RuntimeError(
+                f"Refusing to resume into Stage 2: current Dev Val dataset content SHA-256 "
+                f"({actual_val_sha[:12]}) does not match stage1_5_gate.json val_dataset_sha256 ({saved_val_sha[:12]})."
+            )
+        s15_lin_path = s15_out / "stage1_5_lineage.json"
+        if s15_lin_path.is_file():
+            try:
+                saved_s15_lin = json.loads(
+                    s15_lin_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Refusing to resume into Stage 2: corrupted {s15_lin_path}: {exc}"
+                ) from exc
+            saved_lin_val = saved_s15_lin.get("val_dataset_fingerprint") if isinstance(saved_s15_lin, Mapping) else None
+            is_v47_lin = isinstance(saved_s15_lin, Mapping) and saved_s15_lin.get("schema_version") == "v4_7"
+            if (is_v47_lin or saved_lin_val is not None) and saved_lin_val != actual_val_sha:
+                raise RuntimeError(
+                    f"Refusing to resume into Stage 2: {s15_lin_path} val_dataset_fingerprint mismatch "
+                    f"(saved={saved_lin_val!r} vs expected={actual_val_sha[:12]})."
+                )
+
     return s15_gate_report, cand_init
 
 
@@ -1228,6 +1347,7 @@ def verify_stage3_resume_gate(
     expected_ft_model_dir: Path | None = None,
     expected_base_model_dir: Path | None = None,
     expected_stage1_5_model_dir: Path | None = None,
+    expected_val_files: Sequence[Path] | None = None,
     allow_gate_bypass_for_smoke: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Fail-closed Stage 3 WiSE-FT resume verification with metric recomputation + SHA-256 weight binding."""
@@ -1286,6 +1406,19 @@ def verify_stage3_resume_gate(
             raise RuntimeError(
                 f"Refusing to resume Stage 3: Stage 1.5 anchor {expected_stage1_5_model_dir} no longer matches "
                 f"wise_ft_sweep_report.json stage1_5_anchor_sha256: {s15_err}"
+            )
+
+    if expected_val_files is not None:
+        actual_val_sha = _compute_val_dataset_fingerprint(expected_val_files)
+        saved_val_sha = wise_report.get("val_dataset_sha256")
+        if not isinstance(saved_val_sha, str) or not _HEX64_RE.match(saved_val_sha):
+            raise RuntimeError(
+                f"Refusing to resume Stage 3: {report_path} missing valid val_dataset_sha256 (got {saved_val_sha!r})."
+            )
+        if saved_val_sha != actual_val_sha:
+            raise RuntimeError(
+                f"Refusing to resume Stage 3: current Dev Val dataset SHA-256 ({actual_val_sha[:12]}) "
+                f"does not match wise_ft_sweep_report.json val_dataset_sha256 ({saved_val_sha[:12]})."
             )
 
     strict_errs = validate_wise_ft_report(wise_report, allow_failed_for_smoke=False)
@@ -1485,6 +1618,7 @@ def _run_wise_ft_gpu_sweep(
             "ft_source_checkpoint_sha256": ft_fp["checkpoint_sha256"],
             "base_model_sha256": base_fp["checkpoint_sha256"],
             "stage1_5_anchor_sha256": s15_anchor_sha,
+            "val_dataset_sha256": _compute_val_dataset_fingerprint(val_files),
         }
     )
     (out_dir / "wise_ft_sweep_report.json").write_text(
@@ -1650,6 +1784,7 @@ def _run_pipeline_monitored(
             kd_alpha=args.stage1_5_kd_alpha,
             embed_lr_scale=spec["stage1_5_embed_lr_scale"],
             seed=args.seed,
+            val_files=val_files,
         )
         resume_s15 = verify_and_resolve_stage_resume(
             s15_out,
@@ -1773,6 +1908,8 @@ def _run_pipeline_monitored(
                 g_rep["evaluated_checkpoint_sha256"] = cand_fp["checkpoint_sha256"]
                 g_rep["evaluated_checkpoint_files"] = cand_fp["files"]
                 g_rep["base_model_sha256"] = base_fp_s15["checkpoint_sha256"]
+                g_rep["stage1_5_dataset_sha256"] = s15_lineage["dataset_fingerprint"]
+                g_rep["val_dataset_sha256"] = s15_lineage["val_dataset_fingerprint"]
                 if best_gate_choice is None:
                     best_gate_choice = (cand_d, g_rep)
                 else:
@@ -1811,10 +1948,12 @@ def _run_pipeline_monitored(
         _invalidate_stage_output_dir(output_root / "wise_ft_merged", reason="fresh Stage 1.5 weights completed")
         stage2_init = chosen_s15_dir
     elif not args.skip_stage1_5:
-        print(f"[pipeline] Stage 1.5 already marked done; verifying saved Stage 1.5 gate report & SHA-256: {s15_out}", flush=True)
+        print(f"[pipeline] Stage 1.5 already marked done; verifying saved Stage 1.5 gate report, checkpoint SHA-256 & dataset SHA-256: {s15_out}", flush=True)
         s15_gate_report, stage2_init = verify_stage1_5_resume_gate(
             s15_out,
             expected_base_model_dir=base_model_dir,
+            expected_s15_data_dir=s15_dir,
+            expected_val_files=val_files,
             allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke,
         )
     else:
@@ -1855,6 +1994,7 @@ def _run_pipeline_monitored(
         teacher_kd_lambda=base_s2.teacher_kd_lambda,
         ref_kl_lambda=base_s2.ref_kl_lambda,
         seed=base_s2.seed,
+        val_files=val_files,
     )
 
     if not s2_done_marker.is_file():
@@ -1938,6 +2078,7 @@ def _run_pipeline_monitored(
                 expected_ft_model_dir=best_s2,
                 expected_base_model_dir=base_model_dir,
                 expected_stage1_5_model_dir=stage2_init if stage2_init != base_model_dir else None,
+                expected_val_files=val_files,
                 allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke,
             )
             final_hf_dir = merged_dir

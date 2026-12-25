@@ -1310,8 +1310,8 @@ def test_v43_validate_distilled_shard_rejects_all_three_tamper_attacks(tmp_path:
         [p_valid], ipc_dir, tok, mode="prose", seq_len=64, max_candidates=16
     )
     assert len(ds_arrow) == 4
-    sig_v43 = (ipc_dir / "ARROW_IPC_READY").read_text(encoding="utf-8").strip()
-    assert sig_v43.startswith("v4_3_excl:max_k=16|")
+    sig_v47 = (ipc_dir / "ARROW_IPC_READY").read_text(encoding="utf-8").strip()
+    assert sig_v47.startswith("v4_7_sha256:max_k=16:")
 
 
 def test_v43_teacher_switch_gc_releases_previous_model_before_next_loads(
@@ -2688,6 +2688,390 @@ def test_v46_stage2_lineage_blocks_stale_checkpoints_after_stage1_5_retrain(tmp_
                 tb = tb.tb_next
     finally:
         lin2_path.write_text(orig_lin2, encoding="utf-8")
+
+
+def test_v47_content_sha256_dataset_binding_blocks_same_size_swaps_and_stale_completed_stage1_5(
+    tmp_path: Path,
+) -> None:
+    """Reproduces BOTH ee13e90 external-review findings and proves content-SHA-256 binding across
+    Stage 1.5 (in-progress + completed STAGE1_5_DONE), Stage 2, Stage 3, and memmap/Arrow caches:
+    1. Replacing Stage 1.5 training data with DIFFERENT bytes of the EXACT SAME byte size & mtime
+       MUST change `_compute_stage1_5_dataset_fingerprint`, block Stage 1.5 mid-run resume,
+       block completed `STAGE1_5_DONE` resume (`verify_stage1_5_resume_gate`), AND rebuild
+       `PreTokenizedMemmapDataset` cache.
+    2. Replacing Dev Val with same-size different bytes MUST block completed Stage 1.5 resume
+       AND Stage 3 `verify_stage3_resume_gate` AND standalone `_load_validated_wise_ft_report_json`.
+    3. Replacing Stage 2 data with same-size different bytes & preserved mtime MUST change
+       `_compute_stage2_dataset_fingerprint`, fail manifest verification when DISTILL_MANIFEST exists,
+       block Stage 2 resume/reuse, AND rebuild `Stage2ArrowMmapDataset` cache.
+    """
+    import os
+
+    from python.eval.release_gate import (
+        _load_validated_stage1_5_gate_json,
+        _load_validated_wise_ft_report_json,
+        compute_checkpoint_fingerprint,
+        evaluate_stage1_5_gate,
+        exact_mcnemar_one_sided_p,
+    )
+    from python.train.run_semantic_k16_train import (
+        _compute_stage1_5_dataset_fingerprint,
+        _compute_stage2_dataset_fingerprint,
+        _compute_val_dataset_fingerprint,
+        build_stage1_5_lineage,
+        verify_and_resolve_stage_resume,
+        verify_stage1_5_resume_gate,
+        verify_stage3_resume_gate,
+    )
+    from python.train.train_stage1_lm import PreTokenizedMemmapDataset
+    from python.train.train_stage2 import Stage2ArrowMmapDataset
+    from python.utils.checkpoint_integrity import atomic_write_json, _sha256_file
+
+    # 1) Same-size & same-mtime Stage 1.5 file replacement MUST change content SHA-256!
+    s15_dir = tmp_path / "s15_corpus"
+    s15_dir.mkdir()
+    shard_p = s15_dir / "shard_000.txt"
+    payload_a = b"AAAAAAAAAA\n" * 16
+    payload_b = b"BBBBBBBBBB\n" * 16
+    assert len(payload_a) == len(payload_b)
+    shard_p.write_bytes(payload_a)
+    st_orig = shard_p.stat()
+    fp_a = _compute_stage1_5_dataset_fingerprint(s15_dir)
+
+    shard_p.write_bytes(payload_b)
+    os.utime(shard_p, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+    assert shard_p.stat().st_size == st_orig.st_size
+    assert shard_p.stat().st_mtime_ns == st_orig.st_mtime_ns
+    fp_b = _compute_stage1_5_dataset_fingerprint(s15_dir)
+    assert fp_a != fp_b, "Same-size Stage 1.5 replacement produced identical dataset_fingerprint!"
+
+    # Restore payload_a for completed Stage 1.5 gate & resume tests
+    shard_p.write_bytes(payload_a)
+
+    # 2) PreTokenizedMemmapDataset cache MUST rebuild on same-size, same-mtime parquet swap!
+    pretok_dir = tmp_path / "s15_pretok"
+    pretok_dir.mkdir()
+    pretok_p = pretok_dir / "shard_000.parquet"
+    tbl_p1 = pa.Table.from_pylist([{"ids": [1, 10, 11, 12, 2]}, {"ids": [1, 13, 14, 15, 2]}])
+    tbl_p2 = pa.Table.from_pylist([{"ids": [1, 20, 21, 22, 2]}, {"ids": [1, 23, 24, 25, 2]}])
+    pq.write_table(tbl_p1, pretok_p, compression="none")
+    b1 = pretok_p.read_bytes()
+    st_pt = pretok_p.stat()
+    mm_dir = tmp_path / "mm_cache"
+    ds1 = PreTokenizedMemmapDataset([pretok_p], mm_dir, pad_id=0, seq_len=16)
+    assert ds1[0] == [1, 10, 11, 12, 2]
+
+    pq.write_table(tbl_p2, pretok_p, compression="none")
+    b2 = pretok_p.read_bytes()
+    assert len(b1) == len(b2), "Expected identical uncompressed parquet byte sizes"
+    os.utime(pretok_p, ns=(st_pt.st_atime_ns, st_pt.st_mtime_ns))
+    ds2 = PreTokenizedMemmapDataset([pretok_p], mm_dir, pad_id=0, seq_len=16)
+    assert ds2[0] == [1, 20, 21, 22, 2], "PreTokenizedMemmapDataset reused stale memmap cache after same-size swap!"
+
+    # 3) Stage 1.5 mid-run resume AND completed STAGE1_5_DONE resume MUST block same-size Stage 1.5 & Dev Val swaps!
+    val_dir = tmp_path / "val_dir"
+    val_dir.mkdir()
+    val_p = val_dir / "val_general.parquet"
+    val_bytes_a = b"VAL_CONTENT_AAAA" * 8
+    val_bytes_b = b"VAL_CONTENT_BBBB" * 8
+    assert len(val_bytes_a) == len(val_bytes_b)
+    val_p.write_bytes(val_bytes_a)
+    val_fp_a = _compute_val_dataset_fingerprint([val_p])
+
+    base_dir = tmp_path / "base_v6"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (base_dir / "model.safetensors").write_bytes(b"base-weights-v47")
+    base_fp = compute_checkpoint_fingerprint(base_dir)
+
+    s15_out = tmp_path / "stage1_5_ckpt"
+    s15_lin_a = build_stage1_5_lineage(
+        tier="xsmall",
+        base_model_dir=base_dir,
+        s15_dir=s15_dir,
+        seq_len=32,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-4,
+        kd_alpha=0.25,
+        embed_lr_scale=0.2,
+        seed=42,
+        val_files=[val_p],
+    )
+    assert verify_and_resolve_stage_resume(s15_out, stage="stage1_5", expected_lineage=s15_lin_a, total_steps=5) is None
+    # Replace Stage 1.5 data with same-size bytes -> in-progress Stage 1.5 resume MUST FAIL!
+    shard_p.write_bytes(payload_b)
+    s15_lin_b = build_stage1_5_lineage(
+        tier="xsmall",
+        base_model_dir=base_dir,
+        s15_dir=s15_dir,
+        seq_len=32,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-4,
+        kd_alpha=0.25,
+        embed_lr_scale=0.2,
+        seed=42,
+        val_files=[val_p],
+    )
+    with pytest.raises(RuntimeError, match="dataset_fingerprint"):
+        verify_and_resolve_stage_resume(s15_out, stage="stage1_5", expected_lineage=s15_lin_b, total_steps=5)
+    shard_p.write_bytes(payload_a)
+
+    # Now mark Stage 1.5 completed (STAGE1_5_DONE + valid stage1_5_gate.json)
+    (s15_out / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (s15_out / "model.safetensors").write_bytes(b"s15-trained-weights")
+    (s15_out / "STAGE1_5_DONE").write_text("ok\n", encoding="utf-8")
+    (s15_out / "SELECTED_CKPT").write_text(str(s15_out) + "\n", encoding="utf-8")
+    s15_fp = compute_checkpoint_fingerprint(s15_out)
+
+    def _mk_paired(n: int = 1000, bf: float = 0.80, fw: int = 35, fl: int = 10, bp: float = 0.70, pw: int = 40, pl: int = 10) -> dict:
+        fn, pn = fw - fl, pw - pl
+        ft, pt = round(bf + fn / n, 5), round(bp + pn / n, 5)
+        return {
+            "n": n,
+            "base_fused_top1": bf,
+            "base_pure_top1": bp,
+            "fused_top1": ft,
+            "pure_top1": pt,
+            "fused_delta": round(ft - bf, 5),
+            "pure_delta": round(pt - bp, 5),
+            "fused_wins": fw,
+            "fused_losses": fl,
+            "fused_net": fn,
+            "fused_mcnemar_p": round(exact_mcnemar_one_sided_p(fw, fl), 6),
+            "pure_wins": pw,
+            "pure_losses": pl,
+            "pure_net": pn,
+            "pure_mcnemar_p": round(exact_mcnemar_one_sided_p(pw, pl), 6),
+            "all_slices_w_ge_l": fn >= 0,
+            "regressing_slices": [],
+            "slices": {"s1": {"n": n, "w": fw, "l": fl, "net": fn, "fused": ft, "pure": pt}},
+        }
+
+    k16_m = _mk_paired()
+    k5_m = _mk_paired(bf=0.85, fw=15, fl=3, bp=0.75, pw=12, pl=3)
+    gate_rep = evaluate_stage1_5_gate(k16_metrics=k16_m, k5_metrics=k5_m)
+    gate_rep.update(
+        {
+            "evaluated_checkpoint": str(s15_out),
+            "evaluated_checkpoint_sha256": s15_fp["checkpoint_sha256"],
+            "evaluated_checkpoint_files": s15_fp["files"],
+            "base_model_sha256": base_fp["checkpoint_sha256"],
+            "stage1_5_dataset_sha256": fp_a,
+            "val_dataset_sha256": val_fp_a,
+        }
+    )
+    atomic_write_json(s15_out / "stage1_5_gate.json", gate_rep)
+
+    # Matching data -> PASSES!
+    verify_stage1_5_resume_gate(
+        s15_out,
+        expected_base_model_dir=base_dir,
+        expected_s15_data_dir=s15_dir,
+        expected_val_files=[val_p],
+    )
+
+    # REPRO ee13e90 ATTACK #2a: Replace Stage 1.5 training data with same-size bytes AFTER STAGE1_5_DONE -> MUST FAIL!
+    shard_p.write_bytes(payload_b)
+    with pytest.raises(RuntimeError, match="stage1_5_dataset_sha256"):
+        verify_stage1_5_resume_gate(
+            s15_out,
+            expected_base_model_dir=base_dir,
+            expected_s15_data_dir=s15_dir,
+            expected_val_files=[val_p],
+        )
+    # Standalone loader also catches stage1_5_dataset_sha256 mismatch
+    _, err_ds = _load_validated_stage1_5_gate_json(
+        s15_out / "stage1_5_gate.json", expected_s15_dataset_sha256=fp_b
+    )
+    assert err_ds == "stage1_5_dataset_sha256_mismatch"
+    shard_p.write_bytes(payload_a)
+
+    # Missing stage1_5_dataset_sha256 in legacy stage1_5_gate.json -> MUST FAIL when expected_s15_data_dir is passed!
+    legacy_gate = dict(gate_rep)
+    legacy_gate.pop("stage1_5_dataset_sha256")
+    atomic_write_json(s15_out / "stage1_5_gate.json", legacy_gate)
+    with pytest.raises(RuntimeError, match="missing valid stage1_5_dataset_sha256"):
+        verify_stage1_5_resume_gate(
+            s15_out, expected_base_model_dir=base_dir, expected_s15_data_dir=s15_dir
+        )
+    atomic_write_json(s15_out / "stage1_5_gate.json", gate_rep)
+
+    # REPRO ee13e90 ATTACK #2b: Replace Dev Val with same-size bytes AFTER STAGE1_5_DONE -> MUST FAIL!
+    val_p.write_bytes(val_bytes_b)
+    with pytest.raises(RuntimeError, match="val_dataset_sha256"):
+        verify_stage1_5_resume_gate(
+            s15_out,
+            expected_base_model_dir=base_dir,
+            expected_s15_data_dir=s15_dir,
+            expected_val_files=[val_p],
+        )
+    val_p.write_bytes(val_bytes_a)
+
+    # 4) Stage 3 WiSE-FT resume & standalone loader catch Dev Val replacement!
+    s3_dir = tmp_path / "wise_ft_v47"
+    s3_dir.mkdir()
+    (s3_dir / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (s3_dir / "model.safetensors").write_bytes(b"merged-v47")
+    s3_fp = compute_checkpoint_fingerprint(s3_dir)
+    s3_rep = {
+        "gate_passed": True,
+        "eligible_count": 1,
+        "base_fused_top1": k16_m["base_fused_top1"],
+        "base_pure_top1": k16_m["base_pure_top1"],
+        "base_k5_fused_top1": k5_m["base_fused_top1"],
+        "base_k5_pure_top1": k5_m["base_pure_top1"],
+        "selected": {
+            "eligible": True,
+            "all_slices_w_ge_l": True,
+            "k5_all_slices_w_ge_l": True,
+            "fused_top1": k16_m["fused_top1"],
+            "pure_top1": k16_m["pure_top1"],
+            "k5_fused_top1": k5_m["fused_top1"],
+            "k5_pure_top1": k5_m["pure_top1"],
+            "fused_net": k16_m["fused_net"],
+            "pure_net": k16_m["pure_net"],
+            "k5_fused_net": k5_m["fused_net"],
+            "k5_pure_net": k5_m["pure_net"],
+            "k16": k16_m,
+            "k5": k5_m,
+        },
+        "merged_checkpoint_sha256": s3_fp["checkpoint_sha256"],
+        "merged_checkpoint_files": s3_fp["files"],
+        "base_model_sha256": base_fp["checkpoint_sha256"],
+        "stage1_5_anchor_sha256": s15_fp["checkpoint_sha256"],
+        "val_dataset_sha256": val_fp_a,
+    }
+    atomic_write_json(s3_dir / "wise_ft_sweep_report.json", s3_rep)
+    verify_stage3_resume_gate(s3_dir, expected_val_files=[val_p])
+    val_p.write_bytes(val_bytes_b)
+    with pytest.raises(RuntimeError, match="val_dataset_sha256"):
+        verify_stage3_resume_gate(s3_dir, expected_val_files=[val_p])
+    w_ok, w_err = _load_validated_wise_ft_report_json(
+        s3_dir / "wise_ft_sweep_report.json",
+        expected_cand_dir=s3_dir,
+        expected_val_dataset_sha256=_compute_val_dataset_fingerprint([val_p]),
+    )
+    assert not w_ok and w_err is not None and "val_dataset_sha256_mismatch" in w_err
+
+    # 5) Stage 2 same-size + same-mtime shard swap MUST change fingerprint, fail manifest check, and rebuild Arrow IPC!
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    from python.tokenizer.train_tokenizer import load_tokenizer
+    tok = load_tokenizer(tok_dir)
+
+    s2_dir = tmp_path / "s2_swap_dir"
+    s2_dir.mkdir()
+    s2_pq = s2_dir / "shard_000.parquet"
+    row_a = {
+        "style": "",
+        "left": "この",
+        "right": "をする。",
+        "reading": "らいぶへんかん",
+        "candidates": ["ライブ変換", "ライブ返還"],
+        "label": 0,
+        "viterbi_costs": [1000.0, 1500.0],
+        "teacher_scores": [-0.5, -1.5],
+        "teacher_tier_weight": 1.0,
+        "is_noisy": False,
+        "style_alt_indices": [],
+    }
+    row_b = dict(row_a, label=1, viterbi_costs=[1500.0, 1000.0])
+    pq.write_table(pa.Table.from_pylist([row_a] * 4), s2_pq, compression="none")
+    s2_bytes_a = s2_pq.read_bytes()
+    st_s2 = s2_pq.stat()
+    s2_fp_a = _compute_stage2_dataset_fingerprint(s2_dir)
+    sha_s2_a = _sha256_file(s2_pq)
+
+    ipc_dir = tmp_path / "s2_ipc_v47"
+    ds_s2_a = Stage2ArrowMmapDataset([s2_pq], ipc_dir, tok, mode="prose", seq_len=64, max_candidates=4)
+    assert ds_s2_a[0]["label"] == 0
+
+    pq.write_table(pa.Table.from_pylist([row_b] * 4), s2_pq, compression="none")
+    s2_bytes_b = s2_pq.read_bytes()
+    assert len(s2_bytes_a) == len(s2_bytes_b)
+    os.utime(s2_pq, ns=(st_s2.st_atime_ns, st_s2.st_mtime_ns))
+    s2_fp_b = _compute_stage2_dataset_fingerprint(s2_dir)
+    assert s2_fp_a != s2_fp_b, "Same-size Stage 2 swap produced identical fingerprint!"
+    ds_s2_b = Stage2ArrowMmapDataset([s2_pq], ipc_dir, tok, mode="prose", seq_len=64, max_candidates=4)
+    assert ds_s2_b[0]["label"] == 1, "Stage2ArrowMmapDataset reused stale Arrow cache after same-size+same-mtime swap!"
+
+    # With DISTILL_MANIFEST.json pointing to sha_s2_a while shard_000 has row_b -> MUST FAIL!
+    atomic_write_json(
+        s2_dir / "DISTILL_MANIFEST.json",
+        {
+            "scorer_version": "lcp_v4_3",
+            "distill_recipe_sha256": "a" * 64,
+            "shards": {
+                "shard_000.parquet": {
+                    "distilled_shard_sha256": sha_s2_a,
+                    "raw_shard_sha256": "b" * 64,
+                }
+            },
+        },
+    )
+    with pytest.raises(RuntimeError, match="does not match DISTILL_MANIFEST.json"):
+        _compute_stage2_dataset_fingerprint(s2_dir)
+
+    # 6) Round #15 regression tests (H1, M2, M3, M4):
+    # M3: Stray .jsonl file mixed into manifested parquet dir MUST FAIL!
+    sha_s2_b = _sha256_file(s2_pq)
+    atomic_write_json(
+        s2_dir / "DISTILL_MANIFEST.json",
+        {
+            "scorer_version": "lcp_v4_3",
+            "distill_recipe_sha256": "a" * 64,
+            "shards": {
+                "shard_000.parquet": {
+                    "distilled_shard_sha256": sha_s2_b,
+                    "raw_shard_sha256": "b" * 64,
+                }
+            },
+        },
+    )
+    _compute_stage2_dataset_fingerprint(s2_dir)  # clean single-pass match
+    stray_jsonl = s2_dir / "stray.jsonl"
+    stray_jsonl.write_text('{"x": 1}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Stray non-parquet"):
+        _compute_stage2_dataset_fingerprint(s2_dir)
+    stray_jsonl.unlink()
+
+    # M2: Sequence-ordered fingerprints & memmap cache MUST detect file-order swaps!
+    pretok_b = pretok_dir / "shard_001.parquet"
+    pq.write_table(tbl_p1, pretok_b, compression="none")
+    mm_ord_dir = tmp_path / "mm_order_cache"
+    ds_ord_ab = PreTokenizedMemmapDataset([pretok_p, pretok_b], mm_ord_dir, pad_id=0, seq_len=16)
+    assert ds_ord_ab[0] == [1, 20, 21, 22, 2]
+    ds_ord_ba = PreTokenizedMemmapDataset([pretok_b, pretok_p], mm_ord_dir, pad_id=0, seq_len=16)
+    assert ds_ord_ba[0] == [1, 10, 11, 12, 2], "PreTokenizedMemmapDataset ignored shard order swap!"
+    assert _compute_val_dataset_fingerprint([pretok_p, pretok_b]) != _compute_val_dataset_fingerprint([pretok_b, pretok_p])
+
+    # H1: Corrupt MEMMAP_READY / ARROW_IPC_READY bytes trigger clean rebuild instead of crashing!
+    (mm_ord_dir / "MEMMAP_READY").write_bytes(b"\xff\xfe\x00corrupt")
+    ds_ord_rec = PreTokenizedMemmapDataset([pretok_b, pretok_p], mm_ord_dir, pad_id=0, seq_len=16)
+    assert ds_ord_rec[0] == [1, 10, 11, 12, 2]
+    (ipc_dir / "ARROW_IPC_READY").write_bytes(b"\xff\xfe\x00corrupt")
+    ds_s2_rec = Stage2ArrowMmapDataset([s2_pq], ipc_dir, tok, mode="prose", seq_len=64, max_candidates=4)
+    assert ds_s2_rec[0]["label"] == 1
+
+    # M4: Standalone release_gate loaders with require_dataset_sha256=True reject stripped dataset SHAs!
+    stripped_s15_fp = tmp_path / "stripped_s15_gate.json"
+    stripped_s15 = dict(gate_rep)
+    stripped_s15.pop("val_dataset_sha256", None)
+    atomic_write_json(stripped_s15_fp, stripped_s15)
+    _, err_req_s15 = _load_validated_stage1_5_gate_json(stripped_s15_fp, require_dataset_sha256=True)
+    assert err_req_s15 == "missing_val_dataset_sha256"
+
+    stripped_s3_fp = tmp_path / "stripped_s3_rep.json"
+    stripped_s3 = dict(s3_rep)
+    stripped_s3.pop("val_dataset_sha256", None)
+    atomic_write_json(stripped_s3_fp, stripped_s3)
+    ok_req_s3, err_req_s3 = _load_validated_wise_ft_report_json(
+        stripped_s3_fp, expected_cand_dir=s3_dir, require_dataset_sha256=True
+    )
+    assert not ok_req_s3 and err_req_s3 == "missing_val_dataset_sha256"
+
+
 
 
 
