@@ -1,25 +1,30 @@
-"""End-to-end Colab training runner for Nazuna Semantic-K16 v4.1 (2,000 CU Production Scale).
+"""End-to-end Colab training runner for Nazuna Semantic-K16 v4.2 (2,000 CU Production Scale).
 
-Stages (resolving all 23 adversarial findings across Rounds #1-#3):
-  1. Download Base V6 checkpoint (``KazumaNaka/nazuna``) & HF dataset (``--hf-repo``), preferring
-     pre-tokenized uint16 Stage 1.5 shards (``stage1_5_tokens_{tier}/``) for zero-overhead startup.
-  2. Stage 1.5: 4.0B-token single-document semantic continued pretraining (zero cross-doc attention,
-     uint16 memmap, 4096-token chunked FP32 KL loss, Base V6 Online KD ``kd_alpha=0.25``, periodic
-     10k-step Dev Val + weight-norm telemetry) + Stage 1.5 Dev Val Gate.
-  3. Stage 2: 4.0M unique K=16 rows x 1.0 epoch (fork-safe Arrow IPC mmap, decoupled
-     ``ref_model_path=stage1_5_ckpt`` vs ``eval_baseline_model_path=base_v6``, Style-Teacher
-     deconfliction, resumable sampler, batched GPU 7-slice Dev Val).
-  4. Stage 3: Dual-Anchor 2D WiSE-FT GPU sweep (``anchor in {stage1_5, base_v6}`` x ``alphas`` x
-     ``embed_alphas``) measured against Base V6 on Dev Selection Val.
-  5. Optional imatrix (16,000 balanced lines, 512 chunks) + Q8_0 shared-embedding mixed GGUF export
-     and optional HF model push.
+Stages (hardened across Rounds #1-#4 adversarial reviews):
+  0. Pre-flight Gate: Verify 100% direct-child shard match between ``stage2_k16_raw/`` and
+     ``stage2_k16_distill/``, ``DISTILL_MANIFEST.json`` (``complete=true``, ``scorer_version``),
+     per-shard ``raw_shard_sha256`` + ``distill_recipe_sha256`` + ``distilled_shard_sha256``,
+     and global cross-phase CU ceiling (``distill + xsmall + small <= 2,000 CU``).
+  1. In-Stage & Crash-Safe CU Budget Guard (``train_cu_ledger.json`` updated every save_every_steps
+     and in ``finally:``; raises on corrupted ledger; enforces actual + projected remaining CU).
+  2. Stage 1.5: Pre-tokenized uint16 memmap + 4096-token chunked FP32 Base V6 Online KD +
+     persistent best-ckpt tracking + **Hard Stage 1.5 Quality Gate** vs Base V6 (K=16 & K=5).
+  3. Stage 2: 3.44M unique K=16 rows x 1.0 epoch (fork-safe Arrow IPC mmap, decoupled
+     ``ref_model_path=stage1_5_ckpt`` vs ``eval_baseline_model_path=base_v6``).
+  4. Stage 3: Dual-Anchor 2D WiSE-FT GPU sweep (FP32 anchor preserved, leak-free, resumable
+     via ``STAGE3_DONE``) at **BOTH K=16 AND K=5** with **Hard Gate** (ZERO fallback).
+  5. Stage 4: Independent Holdout (K=16 & K=5) + Official AJIMEE v1/v2 & Anthy Bidir/Left
+     (K=16 & K=5, requiring ``reading_to_nbest_k16.jsonl``) + Lazy GGUF export & post-quant
+     GGUF verification gate (Q8_0 & Q4_K_M) + Pixel hardware latency/RSS gate.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import gc
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -30,12 +35,33 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 import torch
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-from python.eval.validation import load_rows, paired_metrics
+from python.eval.release_gate import (
+    _clear_accelerator_cache,
+    check_pixel_device_gate,
+    evaluate_gguf_gate,
+    evaluate_holdout_gate,
+    evaluate_release_decision,
+    evaluate_stage1_5_gate,
+    evaluate_wise_ft_candidate_eligibility,
+    run_official_benchmark_gate,
+    slice_rows_to_k,
+    summarize_paired_slices,
+)
+from python.eval.validation import Row, load_rows
 from python.tokenizer.train_tokenizer import load_tokenizer
-from python.train.modeling import load_or_init_model
+from python.train.distill_hf_shards import (
+    CU_LEDGER_REL,
+    DISTILL_MANIFEST_REL,
+    SCORER_VERSION,
+    _decode_parquet_metadata,
+    _is_direct_parquet_child,
+    file_sha256,
+)
+from python.train.modeling import load_or_init_model, save_hf_checkpoint
 from python.train.train_stage1_lm import Stage1LMConfig, train_stage1_lm
 from python.train.train_stage2 import (
     Stage2Config,
@@ -43,6 +69,8 @@ from python.train.train_stage2 import (
     validation_hits_batched,
 )
 from python.utils.device import get_default_dtype, select_device
+
+PROJECT_TOTAL_CU_CEILING = 2000.0
 
 TIER_SPECS: dict[str, dict[str, Any]] = {
     "xsmall": {
@@ -55,6 +83,7 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.20,
         "stage1_5_weight_decay": 0.05,
+        "default_cu_budget": 400.0,
         "export_tier": "xsmall",
     },
     "small": {
@@ -67,9 +96,184 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.15,
         "stage1_5_weight_decay": 0.05,
+        "default_cu_budget": 600.0,
         "export_tier": "small",
     },
 }
+
+
+class TrainingCUBudgetTracker:
+    """Crash-safe, in-stage cumulative CU tracker enforcing tier AND global 2,000 CU ceilings."""
+
+    def __init__(
+        self,
+        ledger_path: Path,
+        *,
+        budget_cu: float,
+        cu_per_hour: float = 15.0,
+        external_project_spent_cu: float = 0.0,
+        project_total_ceiling_cu: float = PROJECT_TOTAL_CU_CEILING,
+    ) -> None:
+        self.ledger_path = ledger_path
+        self.budget_cu = float(budget_cu)
+        self.cu_per_hour = float(cu_per_hour)
+        self.external_project_spent_cu = float(external_project_spent_cu)
+        self.project_total_ceiling_cu = float(project_total_ceiling_cu)
+        self.spent_by_stage: dict[str, float] = {}
+        if ledger_path.is_file():
+            raw = ledger_path.read_text(encoding="utf-8")
+            try:
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("Root must be a JSON object.")
+                for k, v in (data.get("spent_by_stage") or {}).items():
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                        raise ValueError(f"Invalid spent_by_stage[{k!r}]={v!r}")
+                    self.spent_by_stage[str(k)] = float(v)
+            except Exception as exc:
+                raise ValueError(
+                    f"Corrupted training CU ledger {ledger_path}; refusing to reset CU to 0: {exc}"
+                ) from exc
+
+    def total_spent_cu(self) -> float:
+        return sum(self.spent_by_stage.values())
+
+    def project_spent_cu(self) -> float:
+        return self.external_project_spent_cu + self.total_spent_cu()
+
+    def add_elapsed(
+        self,
+        stage_name: str,
+        elapsed_sec: float,
+        *,
+        projected_remaining_sec: float = 0.0,
+        record_only: bool = False,
+    ) -> float:
+        delta_cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
+        self.spent_by_stage[stage_name] = self.spent_by_stage.get(stage_name, 0.0) + delta_cu
+        self._save()
+        if not record_only:
+            proj_cu = (max(projected_remaining_sec, 0.0) / 3600.0) * self.cu_per_hour
+            self.check(context=stage_name, projected_remaining_cu=proj_cu)
+        return self.total_spent_cu()
+
+    def make_step_cb(self, stage_name: str, *, start_step: int = 0) -> Any:
+        """Return a callback invoked every save_every_steps & on finally inside Stage 1.5 / Stage 2."""
+        state = {"stage_elapsed_s": 0.0}
+
+        def _cb(step: int, total_steps: int, delta_sec: float, *, record_only: bool = False) -> None:
+            state["stage_elapsed_s"] += max(delta_sec, 0.0)
+            done_steps = max(step - start_step, 0)
+            rem_steps = max(total_steps - step, 0)
+            proj_rem_s = 0.0
+            if done_steps > 0 and rem_steps > 0:
+                proj_rem_s = (state["stage_elapsed_s"] / done_steps) * rem_steps
+            self.add_elapsed(
+                stage_name,
+                delta_sec,
+                projected_remaining_sec=proj_rem_s,
+                record_only=record_only,
+            )
+
+        return _cb
+
+    def check(self, *, context: str = "", projected_remaining_cu: float = 0.0) -> None:
+        spent = self.total_spent_cu()
+        proj_tier = spent + max(projected_remaining_cu, 0.0)
+        proj_global = self.external_project_spent_cu + proj_tier
+        print(
+            f"[train-cu-budget] ({context}) tier_spent={spent:.2f} + rem={projected_remaining_cu:.2f} = "
+            f"{proj_tier:.2f}/{self.budget_cu:.1f} CU | "
+            f"global_project={proj_global:.2f}/{self.project_total_ceiling_cu:.1f} CU",
+            flush=True,
+        )
+        if self.budget_cu > 0.0:
+            if spent > self.budget_cu:
+                raise RuntimeError(
+                    f"Training CU budget exceeded at {context}: actual spent {spent:.2f} CU > tier limit {self.budget_cu:.1f} CU."
+                )
+            if proj_tier > self.budget_cu:
+                raise RuntimeError(
+                    f"Training CU budget guard tripped at {context}: projected {proj_tier:.2f} CU > tier limit {self.budget_cu:.1f} CU."
+                )
+        if self.project_total_ceiling_cu > 0.0 and proj_global > self.project_total_ceiling_cu:
+            raise RuntimeError(
+                f"GLOBAL 2,000 CU project ceiling tripped at {context}: "
+                f"external({self.external_project_spent_cu:.1f}) + tier_proj({proj_tier:.1f}) = "
+                f"{proj_global:.1f} CU > {self.project_total_ceiling_cu:.1f} CU."
+            )
+
+    def _save(self) -> None:
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "budget_cu": self.budget_cu,
+            "cu_per_hour": self.cu_per_hour,
+            "external_project_spent_cu": round(self.external_project_spent_cu, 4),
+            "total_spent_cu": round(self.total_spent_cu(), 4),
+            "project_spent_cu": round(self.project_spent_cu(), 4),
+            "spent_by_stage": {k: round(v, 4) for k, v in sorted(self.spent_by_stage.items())},
+        }
+        tmp = self.ledger_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.ledger_path)
+
+
+def _validate_nonneg_cu(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+        raise ValueError(f"Corrupted external CU value for {label}: {val!r}")
+    return float(val)
+
+
+def _read_external_project_cu(
+    *,
+    tier: str,
+    output_dir: Path,
+    hf_dataset_repo: str | None,
+    local_dataset_dir: Path | None,
+    work_dir: Path,
+) -> float:
+    """Sum distillation CU (HF/local cu_ledger.json) + sibling tier CU (Drive) for global 2,000 CU enforcement."""
+    ext_cu = 0.0
+    other_tier = "small" if tier == "xsmall" else "xsmall"
+    sibling_ledger = output_dir / f"semantic_k16_{other_tier}" / "train_cu_ledger.json"
+    if sibling_ledger.is_file():
+        try:
+            data = json.loads(sibling_ledger.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupted sibling tier CU ledger {sibling_ledger}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Corrupted sibling tier CU ledger {sibling_ledger}: root must be object.")
+        ext_cu += _validate_nonneg_cu(data.get("total_spent_cu", 0.0), str(sibling_ledger))
+
+    if local_dataset_dir is not None and (local_dataset_dir / CU_LEDGER_REL).is_file():
+        local_cu_fp = local_dataset_dir / CU_LEDGER_REL
+        try:
+            d_data = json.loads(local_cu_fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupted local distillation CU ledger {local_cu_fp}: {exc}") from exc
+        if not isinstance(d_data, dict):
+            raise ValueError(f"Corrupted local distillation CU ledger {local_cu_fp}: root must be object.")
+        ext_cu += _validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), str(local_cu_fp))
+    elif hf_dataset_repo:
+        api = HfApi()
+        repo_files = set(api.list_repo_files(repo_id=hf_dataset_repo, repo_type="dataset"))
+        if CU_LEDGER_REL in repo_files:
+            dl = Path(
+                hf_hub_download(
+                    repo_id=hf_dataset_repo,
+                    filename=CU_LEDGER_REL,
+                    repo_type="dataset",
+                    local_dir=str(work_dir / "hf_cache"),
+                )
+            )
+            try:
+                d_data = json.loads(dl.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Corrupted HF distillation CU ledger {CU_LEDGER_REL}: {exc}") from exc
+            if not isinstance(d_data, dict):
+                raise ValueError(f"Corrupted HF distillation CU ledger {CU_LEDGER_REL}: root must be object.")
+            ext_cu += _validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), f"{hf_dataset_repo}/{CU_LEDGER_REL}")
+    return ext_cu
 
 
 def _find_latest_checkpoint(parent: Path) -> Path | None:
@@ -107,6 +311,105 @@ def _ensure_base_model(tier: str, base_model_dir: Path | None, work_dir: Path) -
     return resolved
 
 
+def verify_distilled_dataset_completeness(
+    *,
+    s2_distill_dir: Path,
+    expected_raw_shard_names: set[str],
+    expected_raw_shas: dict[str, str],
+) -> dict[str, Any]:
+    """Enforce 100% shard completeness, DISTILL_MANIFEST, scorer_version, recipe_sha, raw_sha & distilled_sha."""
+    if not expected_raw_shard_names:
+        raise ValueError("expected_raw_shard_names must be non-empty.")
+    if set(expected_raw_shas.keys()) != expected_raw_shard_names:
+        missing_shas = sorted(expected_raw_shard_names - set(expected_raw_shas.keys()))
+        raise RuntimeError(
+            f"Cannot verify distilled dataset without raw SHA-256 for EVERY raw shard "
+            f"(missing {len(missing_shas)} SHAs, first 5: {missing_shas[:5]})."
+        )
+    if not s2_distill_dir.is_dir():
+        raise FileNotFoundError(f"Missing stage2_k16_distill directory: {s2_distill_dir}")
+
+    distill_files = sorted(s2_distill_dir.glob("*.parquet"))
+    distill_names = {p.name for p in distill_files}
+    missing = sorted(expected_raw_shard_names - distill_names)
+    extra = sorted(distill_names - expected_raw_shard_names)
+    if missing or extra:
+        raise RuntimeError(
+            f"Incomplete or mismatched stage2_k16_distill shards: "
+            f"expected={len(expected_raw_shard_names)}, found={len(distill_names)}, "
+            f"missing={len(missing)} (first 5: {missing[:5]}), extra={len(extra)} (first 5: {extra[:5]})."
+        )
+
+    manifest_path = s2_distill_dir / "DISTILL_MANIFEST.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {manifest_path}. Distillation must complete 100% of shards and emit DISTILL_MANIFEST.json."
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("scorer_version") != SCORER_VERSION:
+        raise RuntimeError(
+            f"DISTILL_MANIFEST.json scorer_version={manifest.get('scorer_version')!r} != expected {SCORER_VERSION!r}."
+        )
+    if not manifest.get("complete", False):
+        raise RuntimeError(
+            f"DISTILL_MANIFEST.json reports complete=False "
+            f"({manifest.get('verified_distilled_shards')}/{manifest.get('total_raw_shards')} shards)."
+        )
+    if int(manifest.get("total_raw_shards", -1)) != len(expected_raw_shard_names):
+        raise RuntimeError(
+            f"DISTILL_MANIFEST.json total_raw_shards={manifest.get('total_raw_shards')} "
+            f"!= actual raw shards={len(expected_raw_shard_names)}."
+        )
+    expected_recipe_sha = str(manifest.get("distill_recipe_sha256", ""))
+    if not expected_recipe_sha:
+        raise RuntimeError("DISTILL_MANIFEST.json missing distill_recipe_sha256.")
+
+    manifest_shards: dict[str, dict[str, Any]] = manifest.get("shards") or {}
+    if set(manifest_shards.keys()) != expected_raw_shard_names:
+        raise RuntimeError("DISTILL_MANIFEST.json shard key set does not match stage2_k16_raw/ shard names.")
+
+    # Verify EVERY distilled shard's Parquet metadata (raw_sha + recipe_sha + scorer_version) AND full file SHA-256!
+    for fp in distill_files:
+        pf = pq.ParquetFile(fp)
+        meta = _decode_parquet_metadata(pf.schema_arrow.metadata)
+        shard_raw_sha = meta.get("raw_shard_sha256", "")
+        shard_recipe_sha = meta.get("distill_recipe_sha256", "")
+        shard_scorer_ver = meta.get("scorer_version", "")
+        man_entry = manifest_shards[fp.name]
+        man_raw_sha = str(man_entry.get("raw_shard_sha256", ""))
+        man_dist_sha = str(man_entry.get("distilled_shard_sha256", ""))
+
+        if shard_scorer_ver != SCORER_VERSION:
+            raise RuntimeError(f"Distilled shard {fp.name} scorer_version={shard_scorer_ver!r} != {SCORER_VERSION!r}.")
+        if shard_recipe_sha != expected_recipe_sha:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} recipe SHA ({shard_recipe_sha[:12]}) != manifest ({expected_recipe_sha[:12]})."
+            )
+        if not shard_raw_sha or shard_raw_sha != man_raw_sha:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} metadata raw_shard_sha256 ({shard_raw_sha[:12]}) "
+                f"!= DISTILL_MANIFEST.json ({man_raw_sha[:12]})."
+            )
+        if shard_raw_sha != expected_raw_shas[fp.name]:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} was distilled from stale raw data "
+                f"(distilled_from={shard_raw_sha[:12]} vs current_raw={expected_raw_shas[fp.name][:12]})."
+            )
+        actual_dist_sha = file_sha256(fp)
+        if not man_dist_sha or actual_dist_sha != man_dist_sha:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} file SHA-256 ({actual_dist_sha[:12]}) "
+                f"!= DISTILL_MANIFEST.json ({man_dist_sha[:12]}); file may be corrupted."
+            )
+
+    print(
+        f"[preflight] Verified 100% distilled shard integrity: {len(distill_files)}/{len(expected_raw_shard_names)} shards "
+        f"match raw_shard_sha256, distill_recipe_sha256, and distilled_shard_sha256.",
+        flush=True,
+    )
+    return manifest
+
+
 def _ensure_dataset(
     tier: str,
     hf_dataset_repo: str | None,
@@ -114,23 +417,76 @@ def _ensure_dataset(
     work_dir: Path,
     *,
     use_raw_stage2_if_no_distill: bool = False,
-) -> tuple[Path, Path | None, Path, list[Path]]:
-    """Return (stage1_5_input_dir, stage1_5_text_dir_or_none, stage2_dir, val_files)."""
+) -> tuple[Path, Path | None, Path, list[Path], list[Path]]:
+    """Return (stage1_5_input_dir, stage1_5_text_dir_or_none, stage2_dir, val_files, holdout_files)."""
     pretok_subdir = f"stage1_5_tokens_{tier}"
+    expected_raw_names: set[str] = set()
+    expected_raw_shas: dict[str, str] = {}
+
     if local_dataset_dir is not None and local_dataset_dir.is_dir():
         root = local_dataset_dir
+        raw_dir_local = root / "stage2_k16_raw"
+        if raw_dir_local.is_dir():
+            for rp in sorted(raw_dir_local.glob("*.parquet")):
+                expected_raw_names.add(rp.name)
+                expected_raw_shas[rp.name] = file_sha256(rp)
     elif hf_dataset_repo:
         root = work_dir / "dataset_hf"
         api = HfApi()
         repo_files = set(api.list_repo_files(repo_id=hf_dataset_repo, repo_type="dataset"))
-        has_pretok = any(f.startswith(f"{pretok_subdir}/") and f.endswith(".parquet") for f in repo_files)
+        raw_repo_shards = sorted(f for f in repo_files if _is_direct_parquet_child(f, "stage2_k16_raw"))
+        distill_repo_shards = sorted(f for f in repo_files if _is_direct_parquet_child(f, "stage2_k16_distill"))
+        expected_raw_names = {Path(f).name for f in raw_repo_shards}
+
+        if not use_raw_stage2_if_no_distill:
+            distill_names = {Path(f).name for f in distill_repo_shards}
+            if not expected_raw_names or distill_names != expected_raw_names:
+                raise RuntimeError(
+                    f"HF dataset {hf_dataset_repo} distillation incomplete: "
+                    f"raw={len(expected_raw_names)} shards vs distill={len(distill_names)} shards. "
+                    f"Complete run_colab_semantic_distill_hf.ipynb first!"
+                )
+            if DISTILL_MANIFEST_REL not in repo_files:
+                raise RuntimeError(
+                    f"HF dataset {hf_dataset_repo} is missing {DISTILL_MANIFEST_REL}. "
+                    f"Re-run distillation combine/manifest verification first."
+                )
+            for entry in api.list_repo_tree(
+                repo_id=hf_dataset_repo, path_in_repo="stage2_k16_raw", repo_type="dataset", recursive=False
+            ):
+                p_rel = str(getattr(entry, "path", ""))
+                if not _is_direct_parquet_child(p_rel, "stage2_k16_raw"):
+                    continue
+                p_name = Path(p_rel).name
+                lfs = getattr(entry, "lfs", None)
+                sha = None
+                if lfs is not None:
+                    sha = getattr(lfs, "sha256", None) or (lfs.get("sha256") if isinstance(lfs, dict) else None)
+                if sha:
+                    expected_raw_shas[p_name] = str(sha)
+
+            # Fallback for any non-LFS small parquet file: download & hash directly so SHA check is NEVER bypassed!
+            missing_shas = sorted(expected_raw_names - set(expected_raw_shas.keys()))
+            for m_name in missing_shas:
+                dl_raw = Path(
+                    hf_hub_download(
+                        repo_id=hf_dataset_repo,
+                        filename=f"stage2_k16_raw/{m_name}",
+                        repo_type="dataset",
+                        local_dir=str(work_dir / "hf_cache"),
+                    )
+                )
+                expected_raw_shas[m_name] = file_sha256(dl_raw)
+
+        has_pretok = any(_is_direct_parquet_child(f, pretok_subdir) for f in repo_files)
         patterns = [
             f"{pretok_subdir}/*.parquet" if has_pretok else "stage1_5_semantic/*.parquet",
             "stage2_k16_distill/*.parquet",
+            DISTILL_MANIFEST_REL,
             "stage2_k16_val/*.parquet",
+            "stage2_k16_holdout/*.parquet",
             "manifest.json",
         ]
-        # Grab up to 2 text shards too for imatrix calibration if pre-tokenized shards are used
         if has_pretok:
             patterns.append("stage1_5_semantic/shard_000.parquet")
             patterns.append("stage1_5_semantic/shard_001.parquet")
@@ -157,8 +513,15 @@ def _ensure_dataset(
     s2_distill_dir = root / "stage2_k16_distill"
     s2_raw_dir = root / "stage2_k16_raw"
     val_dir = root / "stage2_k16_val"
+    hold_dir = root / "stage2_k16_holdout"
 
     if s2_distill_dir.is_dir() and any(s2_distill_dir.glob("*.parquet")):
+        if not use_raw_stage2_if_no_distill:
+            verify_distilled_dataset_completeness(
+                s2_distill_dir=s2_distill_dir,
+                expected_raw_shard_names=expected_raw_names,
+                expected_raw_shas=expected_raw_shas,
+            )
         s2_dir = s2_distill_dir
     elif use_raw_stage2_if_no_distill and s2_raw_dir.is_dir() and any(s2_raw_dir.glob("*.parquet")):
         s2_dir = s2_raw_dir
@@ -170,35 +533,48 @@ def _ensure_dataset(
     val_files = sorted(val_dir.glob("*.parquet")) if val_dir.is_dir() else []
     if not val_files:
         raise FileNotFoundError(f"Missing stage2_k16_val/*.parquet under {root}")
+
+    holdout_files = sorted(hold_dir.glob("*.parquet")) if hold_dir.is_dir() else []
+    if not holdout_files:
+        raise FileNotFoundError(f"Missing stage2_k16_holdout/*.parquet under {root}")
+
     text_dir_opt = s15_text_dir if (s15_text_dir.is_dir() and any(s15_text_dir.glob("*.parquet"))) else None
-    return s15_input_dir, text_dir_opt, s2_dir, val_files
+    return s15_input_dir, text_dir_opt, s2_dir, val_files, holdout_files
 
 
-def _evaluate_checkpoint_on_val(
+def _load_sliced_rows(files: Sequence[Path]) -> tuple[list[Row], list[tuple[str, int, int]]]:
+    rows: list[Row] = []
+    slices: list[tuple[str, int, int]] = []
+    for fp in files:
+        s0 = len(rows)
+        rows.extend(load_rows(fp))
+        slices.append((fp.stem, s0, len(rows)))
+    return rows, slices
+
+
+def _evaluate_checkpoint_k16_and_k5(
     ckpt_dir: Path,
     tokenizer_dir: Path,
-    val_files: Sequence[Path],
+    rows_k16: Sequence[Row],
+    rows_k5: Sequence[Row],
     s2_cfg: Stage2Config,
     device_name: str | None,
-) -> tuple[list[bool], list[bool], list[tuple[str, int, int]], list[Any]]:
+    *,
+    eval_batch_size: int = 32,
+) -> tuple[list[bool], list[bool], list[bool], list[bool]]:
     device = select_device(device_name)
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
     tok = load_tokenizer(tokenizer_dir)
     model = load_or_init_model(ckpt_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
-    val_rows: list[Any] = []
-    val_slices: list[tuple[str, int, int]] = []
-    for vf in val_files:
-        st = len(val_rows)
-        val_rows.extend(load_rows(vf))
-        val_slices.append((vf.stem, st, len(val_rows)))
-    fused_hits, pure_hits = validation_hits_batched(model, tok, val_rows, s2_cfg, None, device, dtype)
+    f16, p16 = validation_hits_batched(
+        model, tok, list(rows_k16), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+    )
+    f5, p5 = validation_hits_batched(
+        model, tok, list(rows_k5), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+    )
     del model
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    elif device.type == "mps":
-        torch.mps.empty_cache()
-    return fused_hits, pure_hits, val_slices, val_rows
+    _clear_accelerator_cache(device)
+    return f16, p16, f5, p5
 
 
 def _run_wise_ft_gpu_sweep(
@@ -212,8 +588,10 @@ def _run_wise_ft_gpu_sweep(
     embed_alphas: Sequence[float],
     out_dir: Path,
     device_name: str | None,
+    eval_batch_size: int = 32,
+    allow_gate_bypass_for_smoke: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
-    """V4-H1: Dual-Anchor 2D WiSE-FT GPU sweep (stage1_5 & base_v6) measured against Base V6."""
+    """Dual-Anchor 2D WiSE-FT GPU sweep at K=16 & K=5 (FP32 anchors preserved, leak-free, ZERO fallback)."""
     from python.export.merge_wise_ft import interpolate, load_checkpoint, tokenizer_files
 
     files = tokenizer_files(base_model_dir)
@@ -224,22 +602,29 @@ def _run_wise_ft_gpu_sweep(
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
     tok = load_tokenizer(base_model_dir)
 
-    val_rows: list[Any] = []
-    val_slices: list[tuple[str, int, int]] = []
-    for vf in val_files:
-        st = len(val_rows)
-        val_rows.extend(load_rows(vf))
-        val_slices.append((vf.stem, st, len(val_rows)))
+    val_rows_k16, val_slices = _load_sliced_rows(val_files)
+    val_rows_k5 = slice_rows_to_k(val_rows_k16, 5)
 
     base_cpu = load_checkpoint(base_model_dir)
     ft_cpu = load_checkpoint(ft_model_dir)
 
-    base_gpu = base_cpu.to(device=device, dtype=dtype).eval()
-    base_fused, base_pure = validation_hits_batched(base_gpu, tok, val_rows, s2_cfg, None, device, dtype)
-    base_cpu = base_gpu.to("cpu")
+    # Deepcopy before moving to device/dtype so base_cpu stays pristine FP32!
+    base_gpu = copy.deepcopy(base_cpu).to(device=device, dtype=dtype).eval()
+    base_f16, base_p16 = validation_hits_batched(
+        base_gpu, tok, val_rows_k16, s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+    )
+    base_f5, base_p5 = validation_hits_batched(
+        base_gpu, tok, val_rows_k5, s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+    )
+    del base_gpu
+    _clear_accelerator_cache(device)
 
     anchors: list[tuple[str, Any]] = [("base_v6", base_cpu)]
-    if stage1_5_model_dir is not None and (stage1_5_model_dir / "config.json").is_file() and stage1_5_model_dir != base_model_dir:
+    if (
+        stage1_5_model_dir is not None
+        and (stage1_5_model_dir / "config.json").is_file()
+        and stage1_5_model_dir != base_model_dir
+    ):
         anchors.insert(0, ("stage1_5", load_checkpoint(stage1_5_model_dir)))
 
     sweep_records: list[dict[str, Any]] = []
@@ -253,56 +638,80 @@ def _run_wise_ft_gpu_sweep(
                     evaluated_pure_ft = True
                 merged_cpu = interpolate(anchor_cpu, ft_cpu, float(alpha), float(e_alpha))
                 merged_gpu = merged_cpu.to(device=device, dtype=dtype).eval()
-                f_hits, p_hits = validation_hits_batched(merged_gpu, tok, val_rows, s2_cfg, None, device, dtype)
+                del merged_cpu  # Drop CPU alias so GPU tensors are freed cleanly after eval!
+                f16, p16 = validation_hits_batched(
+                    merged_gpu, tok, val_rows_k16, s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+                )
+                f5, p5 = validation_hits_batched(
+                    merged_gpu, tok, val_rows_k5, s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+                )
                 del merged_gpu
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-                elif device.type == "mps":
-                    torch.mps.empty_cache()
+                _clear_accelerator_cache(device)
 
-                gm_f = paired_metrics(val_rows, f_hits, base_fused)
-                gm_p = paired_metrics(val_rows, p_hits, base_pure)
-                slices_rep: dict[str, dict[str, Any]] = {}
-                all_slices_non_regressing = True
-                for sname, s0, s1 in val_slices:
-                    if s1 <= s0:
-                        continue
-                    sf = paired_metrics(val_rows[s0:s1], f_hits[s0:s1], base_fused[s0:s1])
-                    sp = paired_metrics(val_rows[s0:s1], p_hits[s0:s1], base_pure[s0:s1])
-                    slices_rep[sname] = {
-                        "fused": round(sf["strict"], 4),
-                        "pure": round(sp["strict"], 4),
-                        "w": sf["wins"],
-                        "l": sf["losses"],
-                        "pure_w": sp["wins"],
-                        "pure_l": sp["losses"],
-                    }
-                    if sf["wins"] < sf["losses"]:
-                        all_slices_non_regressing = False
+                m16 = summarize_paired_slices(val_rows_k16, val_slices, f16, p16, base_f16, base_p16)
+                m5 = summarize_paired_slices(val_rows_k5, val_slices, f5, p5, base_f5, base_p5)
+                eligible_ok, fail_reasons = evaluate_wise_ft_candidate_eligibility(
+                    k16_metrics=m16,
+                    k5_metrics=m5,
+                    require_strict_improvement=True,
+                )
 
                 rec = {
                     "anchor": anchor_name,
                     "alpha": float(alpha),
                     "embed_alpha": float(e_alpha),
-                    "fused_top1": round(gm_f["strict"], 5),
-                    "pure_top1": round(gm_p["strict"], 5),
-                    "fused_net": gm_f["net"],
-                    "fused_harm": gm_f["harm"],
-                    "pure_net": gm_p["net"],
-                    "pure_harm": gm_p["harm"],
-                    "all_slices_w_ge_l": all_slices_non_regressing,
-                    "slices": slices_rep,
+                    "eligible": eligible_ok,
+                    "fail_reasons": fail_reasons,
+                    "fused_top1": m16["fused_top1"],
+                    "pure_top1": m16["pure_top1"],
+                    "fused_net": m16["fused_net"],
+                    "fused_harm": m16["fused_harm"],
+                    "pure_net": m16["pure_net"],
+                    "pure_harm": m16["pure_harm"],
+                    "all_slices_w_ge_l": m16["all_slices_w_ge_l"],
+                    "k5_all_slices_w_ge_l": m5["all_slices_w_ge_l"],
+                    "k5_fused_top1": m5["fused_top1"],
+                    "k5_pure_top1": m5["pure_top1"],
+                    "k5_fused_net": m5["fused_net"],
+                    "k5_pure_net": m5["pure_net"],
+                    "slices": m16["slices"],
                 }
                 sweep_records.append(rec)
                 print(
-                    f"[wise-ft] anchor={anchor_name} alpha={alpha:.2f} emb={e_alpha:.2f}: "
-                    f"fused={rec['fused_top1']*100:.2f}% (net={rec['fused_net']:+d}, harm={rec['fused_harm']}) | "
-                    f"pure={rec['pure_top1']*100:.2f}% (net={rec['pure_net']:+d})",
+                    f"[wise-ft] anchor={anchor_name} a={alpha:.2f} emb={e_alpha:.2f} | eligible={eligible_ok} | "
+                    f"K16 fused={rec['fused_top1']*100:.2f}% (net={rec['fused_net']:+d}) pure={rec['pure_top1']*100:.2f}% (net={rec['pure_net']:+d}) | "
+                    f"K5 fused_net={rec['k5_fused_net']:+d} pure_net={rec['k5_pure_net']:+d}",
                     flush=True,
                 )
 
-    eligible = [r for r in sweep_records if r["all_slices_w_ge_l"]] or sweep_records
-    best = max(eligible, key=lambda r: (r["pure_top1"], r["fused_top1"], -r["fused_harm"]))
+    eligible = [r for r in sweep_records if r["eligible"]]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {
+        "gate_passed": len(eligible) > 0,
+        "eligible_count": len(eligible),
+        "total_candidates": len(sweep_records),
+        "base_fused_top1": round(sum(base_f16) / max(1, len(val_rows_k16)), 5),
+        "base_pure_top1": round(sum(base_p16) / max(1, len(val_rows_k16)), 5),
+        "base_k5_fused_top1": round(sum(base_f5) / max(1, len(val_rows_k5)), 5),
+        "base_k5_pure_top1": round(sum(base_p5) / max(1, len(val_rows_k5)), 5),
+        "all_candidates": sweep_records,
+    }
+
+    if not eligible:
+        if not allow_gate_bypass_for_smoke:
+            (out_dir / "wise_ft_sweep_report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            del anchors, base_cpu, ft_cpu
+            _clear_accelerator_cache(device)
+            raise RuntimeError(
+                f"Stage 3 WiSE-FT Quality Gate FAILED: 0/{len(sweep_records)} candidates passed all K=16, K=5, "
+                f"and per-slice non-regression criteria vs Base V6. Report saved to {out_dir / 'wise_ft_sweep_report.json'}."
+            )
+        print("[wise-ft] WARNING: --allow-gate-bypass-for-smoke active; selecting best diagnostic candidate.", flush=True)
+        eligible = sweep_records
+
+    best = max(eligible, key=lambda r: (r["pure_top1"], r["fused_top1"], r["k5_fused_net"], -r["fused_harm"]))
     best_anchor = str(best["anchor"])
     best_alpha = float(best["alpha"])
     best_emb_alpha = float(best["embed_alpha"])
@@ -316,23 +725,44 @@ def _run_wise_ft_gpu_sweep(
     for name, data in files.items():
         (out_dir / name).write_bytes(data)
 
-    report = {
-        "base_fused_top1": round(sum(base_fused) / max(1, len(val_rows)), 5),
-        "base_pure_top1": round(sum(base_pure) / max(1, len(val_rows)), 5),
-        "selected_anchor": best_anchor,
-        "selected_alpha": best_alpha,
-        "selected_embed_alpha": best_emb_alpha,
-        "selected": best,
-        "all_candidates": sweep_records,
-    }
+    del winner, anchor_lookup, anchors, base_cpu, ft_cpu
+    _clear_accelerator_cache(device)
+
+    report.update(
+        {
+            "selected_anchor": best_anchor,
+            "selected_alpha": best_alpha,
+            "selected_embed_alpha": best_emb_alpha,
+            "selected": best,
+        }
+    )
     (out_dir / "wise_ft_sweep_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(
-        f"[wise-ft] Selected anchor={best_anchor} alpha={best_alpha:.2f} emb={best_emb_alpha:.2f} -> {out_dir}",
+        f"[wise-ft] Gate PASSED ({len(eligible)} eligible). Selected anchor={best_anchor} "
+        f"alpha={best_alpha:.2f} emb={best_emb_alpha:.2f} -> {out_dir}",
         flush=True,
     )
     return out_dir, report
+
+
+def _run_stream_cmd(cmd: Sequence[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(cmd)}")
 
 
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
@@ -344,8 +774,25 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     output_root = args.output_dir / f"semantic_k16_{tier}"
     output_root.mkdir(parents=True, exist_ok=True)
 
+    ext_cu = _read_external_project_cu(
+        tier=tier,
+        output_dir=args.output_dir,
+        hf_dataset_repo=args.hf_dataset_repo,
+        local_dataset_dir=args.local_dataset_dir,
+        work_dir=work_dir,
+    )
+    cu_limit = spec["default_cu_budget"] if args.cu_budget_guard is None else float(args.cu_budget_guard)
+    cu_tracker = TrainingCUBudgetTracker(
+        output_root / "train_cu_ledger.json",
+        budget_cu=cu_limit,
+        cu_per_hour=args.cu_per_hour,
+        external_project_spent_cu=ext_cu,
+        project_total_ceiling_cu=args.project_cu_ceiling,
+    )
+    cu_tracker.check(context="preflight")
+
     base_model_dir = _ensure_base_model(tier, args.base_model_dir, work_dir)
-    s15_dir, s15_text_dir, s2_dir, val_files = _ensure_dataset(
+    s15_dir, s15_text_dir, s2_dir, val_files, holdout_files = _ensure_dataset(
         tier,
         args.hf_dataset_repo,
         args.local_dataset_dir,
@@ -362,38 +809,60 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         model_path_or_config=base_model_dir,
     )
 
-    # Auto VRAM adjustment for L4 24GB vs A100 40/80GB while keeping eff_bs identical
     device = select_device(args.device)
     low_vram_cuda = False
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
         low_vram_cuda = vram_gb < 32.0
+    eval_bs = 8 if low_vram_cuda else 32
 
     # ------------------------------------------------------------------
-    # Stage 1.5: 4.0B-token semantic CPT + chunked Base V6 Online KD + periodic Val
+    # Stage 1.5: Semantic CPT + Chunked Base V6 Online KD + Hard Dev Gate
     # ------------------------------------------------------------------
     s15_out = output_root / "stage1_5_ckpt"
+    s15_best_dir = s15_out / "best"
+    s15_best_metric_file = s15_best_dir / "best_metric.json"
     s15_done_marker = s15_out / "STAGE1_5_DONE"
+    s15_gate_report: dict[str, Any] | None = None
     if not args.skip_stage1_5 and not s15_done_marker.is_file():
         resume_s15 = _find_latest_checkpoint(s15_out)
+        resume_s15_step = int(resume_s15.name.split("-", 1)[1]) if resume_s15 is not None else 0
         max_steps_15 = args.stage1_5_max_steps or spec["stage1_5_max_steps"]
         s15_bs = args.stage1_5_batch_size or (spec["stage1_5_batch_size"] // 2 if low_vram_cuda else spec["stage1_5_batch_size"])
         s15_ga = args.stage1_5_grad_accum or (spec["stage1_5_grad_accum"] * 2 if low_vram_cuda else spec["stage1_5_grad_accum"])
 
-        # Prepare periodic Dev Val callback (V4-H1)
         val_tok = load_tokenizer(base_model_dir)
         val_dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
-        val_rows_cached: list[Any] = []
-        for vf in val_files:
-            val_rows_cached.extend(load_rows(vf))
+        val_rows_k16, val_slices = _load_sliced_rows(val_files)
+        val_rows_k5 = slice_rows_to_k(val_rows_k16, 5)
+
+        best_s15_score = [-1.0, -1.0]
+        if s15_best_metric_file.is_file():
+            try:
+                prev_bm = json.loads(s15_best_metric_file.read_text(encoding="utf-8"))
+                best_s15_score[0] = float(prev_bm.get("fused_top1", -1.0))
+                best_s15_score[1] = float(prev_bm.get("pure_top1", -1.0))
+            except Exception:
+                pass
 
         def _s15_eval_cb(live_model: torch.nn.Module, step: int) -> None:
-            f_h, p_h = validation_hits_batched(live_model, val_tok, val_rows_cached, s2_eval_cfg, None, device, val_dtype)
+            f_h, p_h = validation_hits_batched(
+                live_model, val_tok, val_rows_k16, s2_eval_cfg, None, device, val_dtype, eval_batch_size=eval_bs
+            )
+            f_acc = sum(f_h) / max(1, len(val_rows_k16))
+            p_acc = sum(p_h) / max(1, len(val_rows_k16))
             print(
-                f"[stage1_5-val] step={step:,} | fused={sum(f_h)/max(1, len(val_rows_cached))*100:.2f}% | "
-                f"pure={sum(p_h)/max(1, len(val_rows_cached))*100:.2f}%",
+                f"[stage1_5-val] step={step:,} | fused={f_acc*100:.2f}% | pure={p_acc*100:.2f}%",
                 flush=True,
             )
+            if (f_acc, p_acc) > (best_s15_score[0], best_s15_score[1]):
+                best_s15_score[0], best_s15_score[1] = f_acc, p_acc
+                save_hf_checkpoint(live_model, val_tok, s15_best_dir, source_tokenizer_dir=base_model_dir)
+                s15_best_metric_file.write_text(
+                    json.dumps({"step": step, "fused_top1": f_acc, "pure_top1": p_acc}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            _clear_accelerator_cache(device)
 
         s15_cfg = Stage1LMConfig(
             input_paths=(s15_dir,),
@@ -413,6 +882,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             save_every_steps=args.stage1_5_save_every,
             eval_every_steps=args.stage1_5_eval_every,
             eval_fn=_s15_eval_cb if args.stage1_5_eval_every > 0 else None,
+            step_budget_cb=cu_tracker.make_step_cb("stage1_5", start_step=resume_s15_step),
             memmap_cache_dir=work_dir / f"s15_memmap_{tier}",
             resume_from_checkpoint=resume_s15,
             device=args.device,
@@ -425,31 +895,90 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             single_doc_mode=True,
         )
         print(
-            f"[pipeline] === Stage 1.5 v4.1 ({tier}, bs={s15_bs}x{s15_ga}, kd_alpha={args.stage1_5_kd_alpha}, "
+            f"[pipeline] === Stage 1.5 v4.2 ({tier}, bs={s15_bs}x{s15_ga}, kd_alpha={args.stage1_5_kd_alpha}, "
             f"input={s15_dir.name}) === -> {s15_out}",
             flush=True,
         )
         train_stage1_lm(s15_cfg)
 
-        print("[pipeline] === Stage 1.5 Dev Val Gate vs Base V6 ===", flush=True)
-        b_f, b_p, _, val_rows = _evaluate_checkpoint_on_val(base_model_dir, base_model_dir, val_files, s2_eval_cfg, args.device)
-        s_f, s_p, _, _ = _evaluate_checkpoint_on_val(s15_out, base_model_dir, val_files, s2_eval_cfg, args.device)
-        gate_rep = {
-            "base_fused_top1": round(sum(b_f) / max(1, len(val_rows)), 4),
-            "s15_fused_top1": round(sum(s_f) / max(1, len(val_rows)), 4),
-            "base_pure_top1": round(sum(b_p) / max(1, len(val_rows)), 4),
-            "s15_pure_top1": round(sum(s_p) / max(1, len(val_rows)), 4),
-        }
-        (s15_out / "stage1_5_gate.json").write_text(json.dumps(gate_rep, indent=2) + "\n", encoding="utf-8")
-        print(f"[pipeline] Stage 1.5 Gate: {json.dumps(gate_rep)}", flush=True)
+        t_g15 = time.monotonic()
+        print("[pipeline] === Stage 1.5 Hard Quality Gate vs Base V6 (K=16 & K=5) ===", flush=True)
+        bf16, bp16, bf5, bp5 = _evaluate_checkpoint_k16_and_k5(
+            base_model_dir, base_model_dir, val_rows_k16, val_rows_k5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+        )
+        candidate_dirs = [s15_out]
+        if (s15_best_dir / "config.json").is_file():
+            candidate_dirs.append(s15_best_dir)
+
+        best_gate_choice: tuple[Path, dict[str, Any]] | None = None
+        for cand_d in candidate_dirs:
+            sf16, sp16, sf5, sp5 = _evaluate_checkpoint_k16_and_k5(
+                cand_d, base_model_dir, val_rows_k16, val_rows_k5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+            )
+            m16 = summarize_paired_slices(val_rows_k16, val_slices, sf16, sp16, bf16, bp16)
+            m5 = summarize_paired_slices(val_rows_k5, val_slices, sf5, sp5, bf5, bp5)
+            g_rep = evaluate_stage1_5_gate(
+                k16_metrics=m16,
+                k5_metrics=m5,
+                min_fused_delta=args.stage1_5_min_fused_delta,
+                min_pure_delta=args.stage1_5_min_pure_delta,
+            )
+            g_rep["evaluated_checkpoint"] = str(cand_d)
+            if best_gate_choice is None:
+                best_gate_choice = (cand_d, g_rep)
+            else:
+                prev_g = best_gate_choice[1]
+                cur_key = (int(g_rep["passed"]), g_rep["k16"]["fused_top1"], g_rep["k16"]["pure_top1"])
+                prev_key = (int(prev_g["passed"]), prev_g["k16"]["fused_top1"], prev_g["k16"]["pure_top1"])
+                if cur_key > prev_key:
+                    best_gate_choice = (cand_d, g_rep)
+
+        assert best_gate_choice is not None
+        chosen_s15_dir, s15_gate_report = best_gate_choice
+        (s15_out / "stage1_5_gate.json").write_text(
+            json.dumps(s15_gate_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        cu_tracker.add_elapsed("stage1_5_gate", time.monotonic() - t_g15)
+        print(
+            f"[pipeline] Stage 1.5 Gate: passed={s15_gate_report['passed']} | ckpt={chosen_s15_dir.name} | "
+            f"K16 fused={s15_gate_report['k16']['fused_top1']*100:.2f}% (delta={s15_gate_report['k16']['fused_delta']*100:+.2f}pt) | "
+            f"pure={s15_gate_report['k16']['pure_top1']*100:.2f}% (delta={s15_gate_report['k16']['pure_delta']*100:+.2f}pt)",
+            flush=True,
+        )
+
+        if not s15_gate_report["passed"]:
+            if not args.allow_gate_bypass_for_smoke:
+                raise RuntimeError(
+                    f"Stage 1.5 Quality Gate FAILED (halting BEFORE Stage 2 to save CU): "
+                    f"{'; '.join(s15_gate_report['failures'])}"
+                )
+            print("[pipeline] WARNING: --allow-gate-bypass-for-smoke bypassed Stage 1.5 gate.", flush=True)
+
+        (s15_out / "SELECTED_CKPT").write_text(str(chosen_s15_dir) + "\n", encoding="utf-8")
         s15_done_marker.write_text("ok\n", encoding="utf-8")
     else:
         print(f"[pipeline] Stage 1.5 skipped/already done: {s15_out}", flush=True)
+        gate_json_path = s15_out / "stage1_5_gate.json"
+        if gate_json_path.is_file():
+            s15_gate_report = json.loads(gate_json_path.read_text(encoding="utf-8"))
+            if not args.skip_stage1_5 and not s15_gate_report.get("passed", False) and not args.allow_gate_bypass_for_smoke:
+                raise RuntimeError(
+                    f"Refusing to resume into Stage 2: saved stage1_5_gate.json has passed=False: "
+                    f"{s15_gate_report.get('failures')}"
+                )
 
-    stage2_init = s15_out if (s15_out / "config.json").is_file() else base_model_dir
+    stage2_init = base_model_dir
+    if not args.skip_stage1_5:
+        sel_marker = s15_out / "SELECTED_CKPT"
+        if sel_marker.is_file():
+            cand_init = Path(sel_marker.read_text(encoding="utf-8").strip())
+            if (cand_init / "config.json").is_file():
+                stage2_init = cand_init
+        elif (s15_out / "config.json").is_file():
+            stage2_init = s15_out
 
     # ------------------------------------------------------------------
-    # Stage 2: 4.0M K=16 listwise + Fork-Safe Arrow IPC mmap + Decoupled Ref/Eval (V4-C3, V4-H1)
+    # Stage 2: 3.44M Unique K=16 Listwise + Arrow IPC mmap + In-Stage CU Guard
     # ------------------------------------------------------------------
     s2_out = output_root / "stage2_ckpt"
     s2_done_marker = s2_out / "STAGE2_DONE"
@@ -462,12 +991,14 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             model_path_or_config=stage2_init,
         )
         resume_s2 = _find_latest_checkpoint(s2_out)
+        resume_s2_step = int(resume_s2.name.split("-", 1)[1]) if resume_s2 is not None else 0
         s2_kwargs: dict[str, Any] = {
             "val_input_paths": tuple(val_files),
             "resume_from_checkpoint": resume_s2,
             "ref_model_path": stage2_init,
             "eval_baseline_model_path": base_model_dir,
             "arrow_ipc_cache_dir": work_dir / f"s2_arrow_ipc_{tier}",
+            "step_budget_cb": cu_tracker.make_step_cb("stage2", start_step=resume_s2_step),
             "device": args.device,
         }
         if low_vram_cuda and args.stage2_batch_size is None and args.stage2_grad_accum is None:
@@ -486,7 +1017,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
         s2_cfg: Stage2Config = replace(base_s2, **s2_kwargs)
         print(
-            f"[pipeline] === Stage 2 v4.1 ({tier}, K=16, Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
+            f"[pipeline] === Stage 2 v4.2 ({tier}, K=16, Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
             flush=True,
         )
         train_stage2(s2_cfg)
@@ -497,123 +1028,302 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     best_s2 = s2_out / "best" if (s2_out / "best" / "config.json").is_file() else s2_out
 
     # ------------------------------------------------------------------
-    # Stage 3: Dual-Anchor 2D WiSE-FT GPU Sweep (V4-H1)
+    # Stage 3: Dual-Anchor 2D WiSE-FT GPU Sweep (Resumable via STAGE3_DONE, ZERO Fallback)
     # ------------------------------------------------------------------
     merged_dir = output_root / "wise_ft_merged"
+    s3_done_marker = merged_dir / "STAGE3_DONE"
     wise_report: dict[str, Any] | None = None
+    wise_gate_passed = False
+
     if not args.skip_wise_ft:
-        alphas = [float(x) for x in args.wise_alphas.split(",") if x.strip()]
-        embed_alphas = [float(x) for x in args.wise_embed_alphas.split(",") if x.strip()]
+        if s3_done_marker.is_file() and (merged_dir / "wise_ft_sweep_report.json").is_file() and (merged_dir / "config.json").is_file():
+            wise_report = json.loads((merged_dir / "wise_ft_sweep_report.json").read_text(encoding="utf-8"))
+            wise_gate_passed = bool(wise_report.get("gate_passed", False))
+            if not wise_gate_passed and not args.allow_gate_bypass_for_smoke:
+                raise RuntimeError("Saved Stage 3 wise_ft_sweep_report.json has gate_passed=False.")
+            final_hf_dir = merged_dir
+            print(f"[pipeline] Stage 3 WiSE-FT already done & verified: {merged_dir}", flush=True)
+        else:
+            t_s3 = time.monotonic()
+            alphas = [float(x) for x in args.wise_alphas.split(",") if x.strip()]
+            embed_alphas = [float(x) for x in args.wise_embed_alphas.split(",") if x.strip()]
+            print(
+                f"[pipeline] === Stage 3 Dual-Anchor WiSE-FT 2D Sweep ({tier}): alphas={alphas}, embed_alphas={embed_alphas} ===",
+                flush=True,
+            )
+            try:
+                final_hf_dir, wise_report = _run_wise_ft_gpu_sweep(
+                    base_model_dir=base_model_dir,
+                    stage1_5_model_dir=stage2_init if stage2_init != base_model_dir else None,
+                    ft_model_dir=best_s2,
+                    val_files=val_files,
+                    s2_cfg=s2_eval_cfg,
+                    alphas=alphas,
+                    embed_alphas=embed_alphas,
+                    out_dir=merged_dir,
+                    device_name=args.device,
+                    eval_batch_size=eval_bs,
+                    allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke,
+                )
+            finally:
+                cu_tracker.add_elapsed("stage3_wise_ft", time.monotonic() - t_s3, record_only=True)
+            cu_tracker.check(context="stage3_wise_ft")
+            wise_gate_passed = bool(wise_report.get("gate_passed", False))
+            s3_done_marker.write_text("ok\n", encoding="utf-8")
+    else:
+        # Even when --skip-wise-ft is used, explicitly verify best_s2 against the Dev Val gate!
+        final_hf_dir = best_s2
+        v_rows_16, v_slices = _load_sliced_rows(val_files)
+        v_rows_5 = slice_rows_to_k(v_rows_16, 5)
+        v_bf16, v_bp16, v_bf5, v_bp5 = _evaluate_checkpoint_k16_and_k5(
+            base_model_dir, base_model_dir, v_rows_16, v_rows_5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+        )
+        v_cf16, v_cp16, v_cf5, v_cp5 = _evaluate_checkpoint_k16_and_k5(
+            final_hf_dir, base_model_dir, v_rows_16, v_rows_5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+        )
+        wise_gate_passed, skip_reasons = evaluate_wise_ft_candidate_eligibility(
+            k16_metrics=summarize_paired_slices(v_rows_16, v_slices, v_cf16, v_cp16, v_bf16, v_bp16),
+            k5_metrics=summarize_paired_slices(v_rows_5, v_slices, v_cf5, v_cp5, v_bf5, v_bp5),
+            require_strict_improvement=True,
+        )
+        if not wise_gate_passed and not args.allow_gate_bypass_for_smoke:
+            raise RuntimeError(f"Stage 3 (--skip-wise-ft) Dev Val Gate FAILED on best_s2: {skip_reasons}")
+
+    # ------------------------------------------------------------------
+    # Stage 4: Holdout + Official AJIMEE/Anthy + Lazy GGUF Export/Verify + Pixel Gate
+    # Wrapped in try/finally so Stage 4 CU is ALWAYS recorded even on crash/error!
+    # ------------------------------------------------------------------
+    t_s4 = time.monotonic()
+    gguf_out_dir = output_root / "gguf"
+    try:
+        print("[pipeline] === Stage 4a Independent Holdout Gate (K=16 & K=5 vs Base V6) ===", flush=True)
+        hold_rows_k16, hold_slices = _load_sliced_rows(holdout_files)
+        hold_rows_k5 = slice_rows_to_k(hold_rows_k16, 5)
+        h_bf16, h_bp16, h_bf5, h_bp5 = _evaluate_checkpoint_k16_and_k5(
+            base_model_dir, base_model_dir, hold_rows_k16, hold_rows_k5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+        )
+        h_cf16, h_cp16, h_cf5, h_cp5 = _evaluate_checkpoint_k16_and_k5(
+            final_hf_dir, base_model_dir, hold_rows_k16, hold_rows_k5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
+        )
+        holdout_gate = evaluate_holdout_gate(
+            k16_metrics=summarize_paired_slices(hold_rows_k16, hold_slices, h_cf16, h_cp16, h_bf16, h_bp16),
+            k5_metrics=summarize_paired_slices(hold_rows_k5, hold_slices, h_cf5, h_cp5, h_bf5, h_bp5),
+            require_strict_improvement=True,
+        )
         print(
-            f"[pipeline] === Stage 3 Dual-Anchor WiSE-FT 2D Sweep ({tier}): alphas={alphas}, embed_alphas={embed_alphas} ===",
+            f"[pipeline] Holdout Gate: passed={holdout_gate['passed']} | "
+            f"K16 fused={holdout_gate['k16']['fused_top1']*100:.2f}% (net={holdout_gate['k16']['fused_net']:+d}) | "
+            f"K5 fused={holdout_gate['k5']['fused_top1']*100:.2f}% (net={holdout_gate['k5']['fused_net']:+d})",
             flush=True,
         )
-        final_hf_dir, wise_report = _run_wise_ft_gpu_sweep(
+
+        print("[pipeline] === Stage 4b Official Benchmark Gate (AJIMEE / Anthy K=16 & K=5) ===", flush=True)
+        official_gate = run_official_benchmark_gate(
+            official_bench_dir=args.official_bench_dir,
             base_model_dir=base_model_dir,
-            stage1_5_model_dir=s15_out if (s15_out / "config.json").is_file() else None,
-            ft_model_dir=best_s2,
-            val_files=val_files,
+            cand_model_dir=final_hf_dir,
             s2_cfg=s2_eval_cfg,
-            alphas=alphas,
-            embed_alphas=embed_alphas,
-            out_dir=merged_dir,
             device_name=args.device,
+            verify_exact_counts=not args.allow_gate_bypass_for_smoke,
+            require_strict_improvement=True,
+            require_k16_cache=not args.allow_gate_bypass_for_smoke,
         )
-    else:
-        final_hf_dir = best_s2
+        print(
+            f"[pipeline] Official Benchmark Gate: status={official_gate['status']} | passed={official_gate['passed']}",
+            flush=True,
+        )
 
-    # ------------------------------------------------------------------
-    # Optional GGUF export (16,000 balanced imatrix lines, 512 chunks)
-    # ------------------------------------------------------------------
-    gguf_out_dir = output_root / "gguf"
-    if not args.skip_gguf:
-        export_script = repo_root / "python/export/export_nazuna.sh"
-        imatrix_corpus = output_root / "imatrix_calib.txt"
-        if not imatrix_corpus.is_file():
-            import pyarrow.parquet as pq
+        if not args.skip_gguf and ((holdout_gate["passed"] and official_gate["passed"]) or args.allow_gate_bypass_for_smoke):
+            from python.export.verify_gguf import find_llama_cpp_paths
 
-            calib_lines: list[str] = []
-            if s15_text_dir is not None:
-                for pf in sorted(s15_text_dir.glob("*.parquet"))[:4]:
-                    for t in pq.read_table(pf, columns=["text"]).column("text").to_pylist():
-                        if isinstance(t, str) and len(t) >= 16:
-                            calib_lines.append(t)
-                        if len(calib_lines) >= 12000:
+            llama_paths = find_llama_cpp_paths()
+            if not llama_paths.is_ready:
+                setup_script = repo_root / "python/export/setup_llama_cpp.sh"
+                print("[pipeline] === Lazy llama.cpp setup (only after Holdout+Official PASS) ===", flush=True)
+                _run_stream_cmd(["bash", str(setup_script)], cwd=repo_root, env=os.environ.copy())
+
+            export_script = repo_root / "python/export/export_nazuna.sh"
+            imatrix_corpus = output_root / "imatrix_calib.txt"
+            if not imatrix_corpus.is_file():
+                calib_lines: list[str] = []
+                if s15_text_dir is not None:
+                    for pf in sorted(s15_text_dir.glob("*.parquet")):
+                        for t in pq.read_table(pf, columns=["text"]).column("text").to_pylist():
+                            if isinstance(t, str) and len(t) >= 16:
+                                calib_lines.append(t)
+                            if len(calib_lines) >= 16000:
+                                break
+                        if len(calib_lines) >= 16000:
                             break
-                    if len(calib_lines) >= 12000:
-                        break
-            for vf in val_files:
-                for row in load_rows(vf):
-                    if row.gold:
-                        st_pref = f"{row.style} " if row.style else ""
-                        calib_lines.append(f"{st_pref}{row.left}{row.gold}{row.right}".strip())
-                    if len(calib_lines) >= 16000:
-                        break
-                if len(calib_lines) >= 16000:
-                    break
-            imatrix_corpus.write_text("\n".join(calib_lines) + "\n", encoding="utf-8")
+                if len(calib_lines) < 64:
+                    for vf in val_files:
+                        for row in load_rows(vf):
+                            if row.gold:
+                                st_pref = f"{row.style} " if row.style else ""
+                                calib_lines.append(f"{st_pref}{row.left}{row.gold}{row.right}".strip())
+                            if len(calib_lines) >= 256:
+                                break
+                imatrix_corpus.write_text("\n".join(calib_lines) + "\n", encoding="utf-8")
 
-        env = dict(
-            os.environ,
-            IMATRIX_CORPUS=str(imatrix_corpus),
-            IMATRIX_CHUNKS="512",
-            PYTHON_BIN=sys.executable,
-        )
-        cmd = ["bash", str(export_script), str(final_hf_dir), str(gguf_out_dir), spec["export_tier"]]
-        print(f"[pipeline] === GGUF export ({tier}, IMATRIX_CHUNKS=512) ===: {' '.join(cmd)}", flush=True)
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"export_nazuna.sh failed with exit code {rc}")
+            env = dict(
+                os.environ,
+                IMATRIX_CORPUS=str(imatrix_corpus),
+                IMATRIX_CHUNKS="512",
+                PYTHON_BIN=sys.executable,
+            )
+            cmd = ["bash", str(export_script), str(final_hf_dir), str(gguf_out_dir), spec["export_tier"]]
+            print(f"[pipeline] === GGUF export ({tier}, IMATRIX_CHUNKS=512) ===: {' '.join(cmd)}", flush=True)
+            _run_stream_cmd(cmd, env=env)
 
+        gguf_gate = evaluate_gguf_gate(
+            gguf_dir=gguf_out_dir if (not args.skip_gguf and gguf_out_dir.is_dir()) else None,
+            tier=spec["export_tier"],
+            hf_model_dir=final_hf_dir,
+            holdout_rows=hold_rows_k16,
+            hf_holdout_pure_hits=h_cp16,
+            cpp_cli_path=args.cpp_cli,
+        )
+        print(
+            f"[pipeline] GGUF Verification Gate: status={gguf_gate['status']} | passed={gguf_gate['passed']}",
+            flush=True,
+        )
+
+        target_gguf_path = gguf_out_dir / f"nazuna-{spec['export_tier']}-{args.pixel_target_quant}.gguf"
+        pixel_gate = check_pixel_device_gate(
+            args.pixel_bench_report,
+            tier=tier,
+            expected_gguf_path=target_gguf_path if target_gguf_path.is_file() else None,
+        )
+        decision = evaluate_release_decision(
+            stage1_5_gate=s15_gate_report,
+            wise_ft_gate_passed=wise_gate_passed,
+            holdout_gate=holdout_gate,
+            official_gate=official_gate,
+            gguf_gate=gguf_gate,
+            pixel_gate=pixel_gate,
+        )
+    finally:
+        cu_tracker.add_elapsed("stage4_release_gate", time.monotonic() - t_s4, record_only=True)
+    cu_tracker.check(context="stage4_release_gate")
+
+    release_report = {
+        "tier": tier,
+        "decision": decision,
+        "stage1_5_gate": s15_gate_report,
+        "wise_ft_gate_passed": wise_gate_passed,
+        "holdout_gate": holdout_gate,
+        "official_benchmark_gate": official_gate,
+        "gguf_gate": gguf_gate,
+        "pixel_device_gate": pixel_gate,
+        "total_spent_cu": round(cu_tracker.total_spent_cu(), 3),
+        "project_spent_cu": round(cu_tracker.project_spent_cu(), 3),
+    }
+    release_report_path = output_root / "release_gate_report.json"
+    release_report_path.write_text(
+        json.dumps(release_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[pipeline] Release Gate Decision: {json.dumps(decision, ensure_ascii=False)}", flush=True)
+
+    hf_push_status = "SKIPPED_NO_REPO"
     if args.push_model_repo:
-        api = HfApi()
-        api.create_repo(repo_id=args.push_model_repo, repo_type="model", private=True, exist_ok=True)
-        api.upload_folder(
-            folder_path=str(final_hf_dir),
-            path_in_repo=f"{tier}/hf",
-            repo_id=args.push_model_repo,
-            repo_type="model",
-            commit_message=f"Upload semantic-k16 v4.1 {tier} HF checkpoint",
-        )
-        if gguf_out_dir.is_dir():
+        if decision["production_release_allowed"]:
+            api = HfApi()
+            api.create_repo(repo_id=args.push_model_repo, repo_type="model", private=True, exist_ok=True)
             api.upload_folder(
-                folder_path=str(gguf_out_dir),
-                path_in_repo=f"{tier}/gguf",
+                folder_path=str(final_hf_dir),
+                path_in_repo=f"{tier}/hf",
                 repo_id=args.push_model_repo,
                 repo_type="model",
-                commit_message=f"Upload semantic-k16 v4.1 {tier} GGUF artifacts",
+                commit_message=f"Release semantic-k16 v4.2 {tier} HF (ALL 6 gates + Pixel verified)",
             )
+            if gguf_out_dir.is_dir():
+                api.upload_folder(
+                    folder_path=str(gguf_out_dir),
+                    path_in_repo=f"{tier}/gguf",
+                    repo_id=args.push_model_repo,
+                    repo_type="model",
+                    commit_message=f"Release semantic-k16 v4.2 {tier} GGUF (ALL 6 gates + Pixel verified)",
+                )
+            api.upload_file(
+                path_or_fileobj=str(release_report_path),
+                path_in_repo=f"{tier}/release_gate_report.json",
+                repo_id=args.push_model_repo,
+                repo_type="model",
+                commit_message=f"Attach verified release_gate_report.json for {tier}",
+            )
+            hf_push_status = "PUSHED_PRODUCTION"
+        elif args.allow_staging_push and decision["staging_upload_allowed"]:
+            run_tag = output_root.parent.name or "run"
+            api = HfApi()
+            api.create_repo(repo_id=args.push_model_repo, repo_type="model", private=True, exist_ok=True)
+            api.upload_folder(
+                folder_path=str(final_hf_dir),
+                path_in_repo=f"staging/{run_tag}/{tier}/hf",
+                repo_id=args.push_model_repo,
+                repo_type="model",
+                commit_message=f"Staging semantic-k16 v4.2 {tier} HF (Holdout+AJIMEE+Anthy+GGUF-meta PASSED; PENDING CLI/Pixel)",
+            )
+            if gguf_out_dir.is_dir():
+                api.upload_folder(
+                    folder_path=str(gguf_out_dir),
+                    path_in_repo=f"staging/{run_tag}/{tier}/gguf",
+                    repo_id=args.push_model_repo,
+                    repo_type="model",
+                    commit_message=f"Staging semantic-k16 v4.2 {tier} GGUF (Holdout+AJIMEE+Anthy+GGUF-meta PASSED; PENDING CLI/Pixel)",
+                )
+            api.upload_file(
+                path_or_fileobj=str(release_report_path),
+                path_in_repo=f"staging/{run_tag}/{tier}/release_gate_report.json",
+                repo_id=args.push_model_repo,
+                repo_type="model",
+                commit_message=f"Attach staging release_gate_report.json for {tier}",
+            )
+            hf_push_status = "PUSHED_STAGING_PENDING_PIXEL"
+        else:
+            hf_push_status = f"BLOCKED:{','.join(decision['production_blockers'])}"
+            print(f"[pipeline] HF PUSH BLOCKED: {hf_push_status}", flush=True)
 
     summary = {
         "tier": tier,
         "base_model_dir": str(base_model_dir),
         "final_hf_dir": str(final_hf_dir),
-        "wise_selected_anchor": wise_report["selected_anchor"] if wise_report else None,
-        "wise_selected_alpha": wise_report["selected_alpha"] if wise_report else None,
-        "wise_selected_embed_alpha": wise_report["selected_embed_alpha"] if wise_report else None,
-        "gguf_dir": str(gguf_out_dir) if not args.skip_gguf else None,
+        "wise_selected_anchor": wise_report.get("selected_anchor") if wise_report else None,
+        "wise_selected_alpha": wise_report.get("selected_alpha") if wise_report else None,
+        "wise_selected_embed_alpha": wise_report.get("selected_embed_alpha") if wise_report else None,
+        "gguf_dir": str(gguf_out_dir) if (not args.skip_gguf and gguf_out_dir.is_dir()) else None,
+        "hf_push_status": hf_push_status,
+        "decision": decision,
+        "total_spent_cu": round(cu_tracker.total_spent_cu(), 3),
+        "project_spent_cu": round(cu_tracker.project_spent_cu(), 3),
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
     (output_root / "run_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"[pipeline] COMPLETE: {json.dumps(summary, ensure_ascii=False)}", flush=True)
+    print(f"[pipeline] SUMMARY: {json.dumps(summary, ensure_ascii=False)}", flush=True)
+
+    if not args.allow_gate_bypass_for_smoke:
+        if not holdout_gate["passed"]:
+            raise RuntimeError(f"Stage 4a Holdout Gate FAILED: {'; '.join(holdout_gate['failures'])}")
+        if not official_gate["passed"]:
+            raise RuntimeError(
+                f"Stage 4b Official Benchmark Gate FAILED ({official_gate['status']}): "
+                f"{'; '.join(official_gate['failures'])}"
+            )
+        if not decision["staging_upload_allowed"]:
+            raise RuntimeError(
+                f"Stage 4c Staging Gate FAILED: {'; '.join(decision['staging_blockers'])}"
+            )
+        if not decision["production_release_allowed"] and not args.allow_staging_push:
+            raise RuntimeError(
+                f"Stage 4d Production Release Gate FAILED: {'; '.join(decision['production_blockers'])}"
+            )
+
     return summary
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Nazuna Semantic-K16 v4.1 full training pipeline (2,000 CU scale).")
+    ap = argparse.ArgumentParser(description="Nazuna Semantic-K16 v4.2 full training pipeline (2,000 CU scale).")
     ap.add_argument("--tier", choices=("xsmall", "small"), required=True)
     ap.add_argument("--hf-dataset-repo", type=str, default=None)
     ap.add_argument("--local-dataset-dir", type=Path, default=None)
@@ -621,9 +1331,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--work-dir", type=Path, default=Path("/content/nazuna_train_work"))
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument("--push-model-repo", type=str, default=None)
+    ap.add_argument("--allow-staging-push", action="store_true", help="Allow staging/ HF upload when Holdout+Official+GGUF-meta pass and only CLI/Pixel remain.")
+    ap.add_argument("--official-bench-dir", type=Path, default=None, help="Directory with ajimee_v2.jsonl, anthy.jsonl, legacy_v1.json, dev.json, test.json, reading_to_nbest_k16.jsonl.")
+    ap.add_argument("--cpp-cli", type=Path, default=None, help="Path to ime_reranker_cli for post-quantization GGUF accuracy check.")
+    ap.add_argument("--pixel-bench-report", type=Path, default=None, help="Verified Pixel hardware K=5/K=16 latency & RSS JSON report.")
+    ap.add_argument("--pixel-target-quant", choices=("q4_k_m", "q8_0"), default="q4_k_m")
+    ap.add_argument("--cu-budget-guard", type=float, default=None, help="Cumulative CU ceiling for this tier run (default: xsmall=400, small=600).")
+    ap.add_argument("--project-cu-ceiling", type=float, default=PROJECT_TOTAL_CU_CEILING)
+    ap.add_argument("--cu-per-hour", type=float, default=15.0)
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--seed", type=int, default=606)
     ap.add_argument("--allow-raw-stage2", action="store_true")
+    ap.add_argument("--allow-gate-bypass-for-smoke", action="store_true", help="Smoke/unit tests ONLY: do not halt on tiny 2-step quality gate failures.")
     ap.add_argument("--skip-stage1-5", action="store_true")
     ap.add_argument("--stage1-5-seq-len", type=int, default=192)
     ap.add_argument("--stage1-5-lr", type=float, default=None)
@@ -633,6 +1352,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--stage1-5-save-every", type=int, default=5000)
     ap.add_argument("--stage1-5-eval-every", type=int, default=10000)
     ap.add_argument("--stage1-5-kd-alpha", type=float, default=0.25)
+    ap.add_argument("--stage1-5-min-fused-delta", type=float, default=0.0)
+    ap.add_argument("--stage1-5-min-pure-delta", type=float, default=0.0)
     ap.add_argument("--stage2-max-steps", type=int, default=None)
     ap.add_argument("--stage2-eval-every", type=int, default=None)
     ap.add_argument("--stage2-save-every", type=int, default=None)

@@ -352,6 +352,7 @@ class Stage1LMConfig:
     log_every_steps: int = 10
     eval_every_steps: int = 0
     eval_fn: Callable[[torch.nn.Module, int], None] | None = None
+    step_budget_cb: Any = None
     memmap_cache_dir: Path | None = None
     resume_from_checkpoint: Path | None = None
     device: str | None = None
@@ -549,120 +550,157 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         flush=True,
     )
 
-    while global_step < total_steps:
-        dataloader = _make_loader(epoch_idx, offset_in_epoch)
-        epoch_idx += 1
-        offset_in_epoch = 0
-        for batch in dataloader:
-            consumed_samples += int(batch["input_ids"].shape[0])
-            input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
-            attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
-            labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
+    last_budget_ts = time.monotonic()
+    try:
+        while global_step < total_steps:
+            dataloader = _make_loader(epoch_idx, offset_in_epoch)
+            epoch_idx += 1
+            offset_in_epoch = 0
+            for batch in dataloader:
+                consumed_samples += int(batch["input_ids"].shape[0])
+                input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
+                attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
+                labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
 
-            if teacher_model is not None:
-                with torch.no_grad(), autocast_context(device, dtype):
-                    t_logits = teacher_model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        use_cache=False,
-                    ).logits
-                with autocast_context(device, dtype):
-                    s_logits = model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        use_cache=False,
-                    ).logits
-                    loss, _, _ = compute_stage1_kd_loss(
-                        s_logits,
-                        t_logits,
-                        labels,
-                        kd_alpha=config.kd_alpha,
-                        kd_temp=config.kd_temp,
-                        chunk_tokens=config.kd_chunk_tokens,
-                    )
-            else:
-                with autocast_context(device, dtype):
-                    outputs = model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels=labels,
-                    )
-                    loss = outputs.loss
-
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss encountered at step {global_step}: {loss}")
-
-            scaled_loss = loss / config.gradient_accumulation_steps
-            if use_grad_scaler:
-                scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            accum_loss += float(loss.detach().item())
-            micro_step += 1
-
-            if micro_step % config.gradient_accumulation_steps == 0:
-                if use_grad_scaler:
-                    scaler.unscale_(optimizer)
-                if config.max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
-
-                if use_grad_scaler:
-                    scaler.step(optimizer)
-                    scaler.update()
+                if teacher_model is not None:
+                    with torch.no_grad(), autocast_context(device, dtype):
+                        t_logits = teacher_model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            use_cache=False,
+                        ).logits
+                    with autocast_context(device, dtype):
+                        s_logits = model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            use_cache=False,
+                        ).logits
+                        loss, _, _ = compute_stage1_kd_loss(
+                            s_logits,
+                            t_logits,
+                            labels,
+                            kd_alpha=config.kd_alpha,
+                            kd_temp=config.kd_temp,
+                            chunk_tokens=config.kd_chunk_tokens,
+                        )
                 else:
-                    optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
+                    with autocast_context(device, dtype):
+                        outputs = model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            labels=labels,
+                        )
+                        loss = outputs.loss
 
-                global_step += 1
-                step_loss = accum_loss / config.gradient_accumulation_steps
-                loss_history.append(step_loss)
-                accum_loss = 0.0
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss encountered at step {global_step}: {loss}")
 
-                if global_step == start_step + 1 or global_step % 100 == 0 or global_step == total_steps:
-                    elapsed = max(time.monotonic() - t_train_start, 1e-6)
-                    done_now = global_step - start_step
-                    sps = done_now / elapsed
-                    eta_min = max(0, total_steps - global_step) / max(sps, 1e-6) / 60.0
-                    cur_lr = scheduler.get_last_lr()[0]
-                    max_w_abs = max(
-                        float(p.detach().abs().max().item())
-                        for p in model.parameters()
-                        if p.numel() > 0
-                    )
-                    print(
-                        f"[stage1_lm] step={global_step:,}/{total_steps:,} "
-                        f"({global_step / max(1, total_steps) * 100:.1f}%) | "
-                        f"loss={step_loss:.4f} | lr={cur_lr:.2e} | max|w|={max_w_abs:.3f} | "
-                        f"{sps:.2f} step/s | ETA {eta_min:.1f} min",
-                        flush=True,
-                    )
+                scaled_loss = loss / config.gradient_accumulation_steps
+                if use_grad_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
 
-                if (
-                    config.eval_fn is not None
-                    and config.eval_every_steps > 0
-                    and global_step % config.eval_every_steps == 0
-                ):
-                    config.eval_fn(model, global_step)
-                    model.train()
+                accum_loss += float(loss.detach().item())
+                micro_step += 1
 
-                if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
-                    ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
-                    save_hf_checkpoint(
-                        model=model,
-                        tokenizer=tokenizer,
-                        output_dir=ckpt_dir,
-                        source_tokenizer_dir=config.tokenizer_dir,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        global_step=global_step,
-                        loss_history=loss_history,
-                        extra_state={"consumed_samples": consumed_samples},
-                    )
+                if micro_step % config.gradient_accumulation_steps == 0:
+                    if use_grad_scaler:
+                        scaler.unscale_(optimizer)
+                    if config.max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
 
-                if global_step >= total_steps:
-                    break
+                    if use_grad_scaler:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+
+                    global_step += 1
+                    step_loss = accum_loss / config.gradient_accumulation_steps
+                    loss_history.append(step_loss)
+                    accum_loss = 0.0
+
+                    if global_step == start_step + 1 or global_step % 100 == 0 or global_step == total_steps:
+                        elapsed = max(time.monotonic() - t_train_start, 1e-6)
+                        done_now = global_step - start_step
+                        sps = done_now / elapsed
+                        eta_min = max(0, total_steps - global_step) / max(sps, 1e-6) / 60.0
+                        cur_lr = scheduler.get_last_lr()[0]
+                        max_w_abs = max(
+                            float(p.detach().abs().max().item())
+                            for p in model.parameters()
+                            if p.numel() > 0
+                        )
+                        print(
+                            f"[stage1_lm] step={global_step:,}/{total_steps:,} "
+                            f"({global_step / max(1, total_steps) * 100:.1f}%) | "
+                            f"loss={step_loss:.4f} | lr={cur_lr:.2e} | max|w|={max_w_abs:.3f} | "
+                            f"{sps:.2f} step/s | ETA {eta_min:.1f} min",
+                            flush=True,
+                        )
+
+                    if (
+                        config.eval_fn is not None
+                        and config.eval_every_steps > 0
+                        and global_step % config.eval_every_steps == 0
+                    ):
+                        config.eval_fn(model, global_step)
+                        model.train()
+
+                    saved_now = False
+                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
+                        ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                        save_hf_checkpoint(
+                            model=model,
+                            tokenizer=tokenizer,
+                            output_dir=ckpt_dir,
+                            source_tokenizer_dir=config.tokenizer_dir,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            global_step=global_step,
+                            loss_history=loss_history,
+                            extra_state={"consumed_samples": consumed_samples},
+                        )
+                        saved_now = True
+
+                    budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
+                    if config.step_budget_cb is not None and (
+                        global_step % budget_cadence == 0 or global_step == total_steps
+                    ):
+                        now_ts = time.monotonic()
+                        delta_s = now_ts - last_budget_ts
+                        last_budget_ts = now_ts
+                        try:
+                            config.step_budget_cb(global_step, total_steps, delta_s)
+                        except Exception:
+                            if not saved_now and global_step > start_step:
+                                ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                                save_hf_checkpoint(
+                                    model=model,
+                                    tokenizer=tokenizer,
+                                    output_dir=ckpt_dir,
+                                    source_tokenizer_dir=config.tokenizer_dir,
+                                    optimizer=optimizer,
+                                    scheduler=scheduler,
+                                    global_step=global_step,
+                                    loss_history=loss_history,
+                                    extra_state={"consumed_samples": consumed_samples},
+                                )
+                            raise
+
+                    if global_step >= total_steps:
+                        break
+    finally:
+        if config.step_budget_cb is not None:
+            rem_s = max(0.0, time.monotonic() - last_budget_ts)
+            if rem_s > 0.0:
+                try:
+                    config.step_budget_cb(global_step, total_steps, rem_s, record_only=True)
+                except Exception:
+                    pass
 
     save_hf_checkpoint(
         model=model,

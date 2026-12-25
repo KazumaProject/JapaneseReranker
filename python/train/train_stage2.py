@@ -120,6 +120,7 @@ class Stage2Config:
     ref_model_path: Path | None = None
     eval_baseline_model_path: Path | None = None
     arrow_ipc_cache_dir: Path | None = None
+    step_budget_cb: Any = None
 
     @classmethod
     def from_yaml(
@@ -1287,6 +1288,7 @@ def validation_hits_batched(
     dtype,
     *,
     eval_batch_size: int = 32,
+    accepted_surfaces_per_row: Sequence[frozenset[str]] | None = None,
 ) -> tuple[list[bool], list[bool]]:
     """H1 fix: Batched GPU validation (<15s for 10.5k rows) returning (fused_hits, pure_lm_hits)."""
     was_training = model.training
@@ -1317,11 +1319,23 @@ def validation_hits_batched(
                         raw_s, fused_s = scorer.score_with_fusion(
                             row.costs, fusion_config, is_noisy=row.noisy, **row.inputs()
                         )
-                        pure_hits[idx] = top1(raw_s) == row.gold_idx
-                        fused_hits[idx] = top1(fused_s) == row.gold_idx
+                        p_idx = top1(raw_s)
+                        f_idx = top1(fused_s)
+                        if accepted_surfaces_per_row is not None:
+                            acc = accepted_surfaces_per_row[idx]
+                            pure_hits[idx] = 0 <= p_idx < len(row.candidates) and row.candidates[p_idx] in acc
+                            fused_hits[idx] = 0 <= f_idx < len(row.candidates) and row.candidates[f_idx] in acc
+                        else:
+                            pure_hits[idx] = p_idx == row.gold_idx
+                            fused_hits[idx] = f_idx == row.gold_idx
                     else:
                         scores = scorer.score_candidates(**row.inputs())
-                        pure_hits[idx] = top1(scores) == row.gold_idx
+                        p_idx = top1(scores)
+                        if accepted_surfaces_per_row is not None:
+                            acc = accepted_surfaces_per_row[idx]
+                            pure_hits[idx] = 0 <= p_idx < len(row.candidates) and row.candidates[p_idx] in acc
+                        else:
+                            pure_hits[idx] = p_idx == row.gold_idx
                         fused_hits[idx] = pure_hits[idx]
             return fused_hits, pure_hits
 
@@ -1425,9 +1439,17 @@ def validation_hits_batched(
                 fused_preds = pure_preds
 
             for local_s, orig_i in enumerate(b_idxs):
-                g = rows[orig_i].gold_idx
-                pure_hits[orig_i] = pure_preds[local_s] == g
-                fused_hits[orig_i] = fused_preds[local_s] == g
+                if accepted_surfaces_per_row is not None:
+                    acc = accepted_surfaces_per_row[orig_i]
+                    cands_i = rows[orig_i].candidates
+                    p_i = pure_preds[local_s]
+                    f_i = fused_preds[local_s]
+                    pure_hits[orig_i] = 0 <= p_i < len(cands_i) and cands_i[p_i] in acc
+                    fused_hits[orig_i] = 0 <= f_i < len(cands_i) and cands_i[f_i] in acc
+                else:
+                    g = rows[orig_i].gold_idx
+                    pure_hits[orig_i] = pure_preds[local_s] == g
+                    fused_hits[orig_i] = fused_preds[local_s] == g
 
         elapsed = max(time.perf_counter() - t_val, 1e-6)
         print(
@@ -1664,223 +1686,267 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
 
     validation_history = []
     stopped = False
-    while global_step < total_steps and not stopped:
-        dataloader = _make_stage2_loader(epoch_idx, offset_in_epoch)
-        epoch_idx += 1
-        offset_in_epoch = 0
-        for batch in dataloader:
-            consumed_samples += int(batch["labels"].shape[0])
-            input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
-            attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
-            cand_mask = batch["cand_mask"].to(device, non_blocking=(device.type == "cuda"))
-            sample_indices = batch["sample_indices"].to(device, non_blocking=(device.type == "cuda"))
-            cand_indices = batch["cand_indices"].to(device, non_blocking=(device.type == "cuda"))
-            labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
-            viterbi_scores = (
-                batch["viterbi_scores"].to(device) if "viterbi_scores" in batch else None
-            )
-            viterbi_mask = (
-                batch["viterbi_mask"].to(device) if "viterbi_mask" in batch else None
-            )
-            teacher_scores = (
-                batch["teacher_scores"].to(device) if "teacher_scores" in batch else None
-            )
-            teacher_mask = (
-                batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
-            )
-            teacher_tier_weight = (
-                batch["teacher_tier_weight"].to(device) if "teacher_tier_weight" in batch else None
-            )
-            style_alt_mask = (
-                batch["style_alt_mask"].to(device) if "style_alt_mask" in batch else None
-            )
-            has_context = (
-                batch["has_context"].to(device) if "has_context" in batch else None
-            )
-            is_noisy = batch["is_noisy"].to(device) if "is_noisy" in batch else None
+    last_budget_ts = time.perf_counter()
+    try:
+        while global_step < total_steps and not stopped:
+            dataloader = _make_stage2_loader(epoch_idx, offset_in_epoch)
+            epoch_idx += 1
+            offset_in_epoch = 0
+            for batch in dataloader:
+                consumed_samples += int(batch["labels"].shape[0])
+                input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
+                attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
+                cand_mask = batch["cand_mask"].to(device, non_blocking=(device.type == "cuda"))
+                sample_indices = batch["sample_indices"].to(device, non_blocking=(device.type == "cuda"))
+                cand_indices = batch["cand_indices"].to(device, non_blocking=(device.type == "cuda"))
+                labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
+                viterbi_scores = (
+                    batch["viterbi_scores"].to(device) if "viterbi_scores" in batch else None
+                )
+                viterbi_mask = (
+                    batch["viterbi_mask"].to(device) if "viterbi_mask" in batch else None
+                )
+                teacher_scores = (
+                    batch["teacher_scores"].to(device) if "teacher_scores" in batch else None
+                )
+                teacher_mask = (
+                    batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
+                )
+                teacher_tier_weight = (
+                    batch["teacher_tier_weight"].to(device) if "teacher_tier_weight" in batch else None
+                )
+                style_alt_mask = (
+                    batch["style_alt_mask"].to(device) if "style_alt_mask" in batch else None
+                )
+                has_context = (
+                    batch["has_context"].to(device) if "has_context" in batch else None
+                )
+                is_noisy = batch["is_noisy"].to(device) if "is_noisy" in batch else None
 
-            active_mask = cand_mask > 0.5
-            ref_active_logits: torch.Tensor | None = None
-            if ref_model is not None:
-                with torch.no_grad(), autocast_context(device, dtype):
-                    ref_hidden = ref_model.model(
+                active_mask = cand_mask > 0.5
+                ref_active_logits: torch.Tensor | None = None
+                if ref_model is not None:
+                    with torch.no_grad(), autocast_context(device, dtype):
+                        ref_hidden = ref_model.model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            use_cache=False,
+                        ).last_hidden_state[:, :-1, :]
+                        ref_active_logits = ref_model.lm_head(ref_hidden[active_mask])
+
+                with autocast_context(device, dtype):
+                    stu_hidden = model.model(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         use_cache=False,
                     ).last_hidden_state[:, :-1, :]
-                    ref_active_logits = ref_model.lm_head(ref_hidden[active_mask])
+                    stu_active_logits = model.lm_head(stu_hidden[active_mask])
+                    total_loss, listwise_loss, lm_loss, _ = compute_stage2_loss_from_active_logits(
+                        active_logits=stu_active_logits,
+                        input_ids=input_ids,
+                        cand_mask=cand_mask,
+                        sample_indices=sample_indices,
+                        cand_indices=cand_indices,
+                        labels=labels,
+                        alpha=config.length_penalty_alpha,
+                        tau=config.temperature_tau,
+                        lm_lambda=config.lm_loss_lambda,
+                        viterbi_scores=viterbi_scores,
+                        viterbi_mask=viterbi_mask,
+                        fusion_cost_weight=(
+                            config.fusion_cost_weight if config.use_viterbi_fusion else 0.0
+                        ),
+                        fusion_cost_scale=config.fusion_cost_scale,
+                        fusion_rank_weight=(
+                            config.fusion_rank_weight if config.use_viterbi_fusion else 0.0
+                        ),
+                        use_context_adaptive_fusion=(
+                            config.use_context_adaptive_fusion and config.use_viterbi_fusion
+                        ),
+                        has_context=has_context,
+                        is_noisy=is_noisy,
+                        fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
+                        fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
+                        teacher_scores=teacher_scores,
+                        teacher_mask=teacher_mask,
+                        teacher_tier_weight=teacher_tier_weight,
+                        teacher_kd_lambda=config.teacher_kd_lambda,
+                        teacher_tau=config.teacher_tau,
+                        stop_teacher_on_confident_mismatch=config.stop_teacher_on_confident_mismatch,
+                        teacher_mismatch_threshold=config.teacher_mismatch_threshold,
+                        teacher_entropy_weighting=config.teacher_entropy_weighting,
+                        fusion_config=fusion,
+                        ref_active_logits=ref_active_logits,
+                        ref_kl_lambda=config.ref_kl_lambda,
+                        style_alt_mask=style_alt_mask,
+                        style_margin=config.style_margin,
+                        style_margin_lambda=config.style_margin_lambda,
+                        hard_neg_margin=config.hard_neg_margin,
+                        hard_neg_margin_lambda=config.hard_neg_margin_lambda,
+                    )
 
-            with autocast_context(device, dtype):
-                stu_hidden = model.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                ).last_hidden_state[:, :-1, :]
-                stu_active_logits = model.lm_head(stu_hidden[active_mask])
-                total_loss, listwise_loss, lm_loss, _ = compute_stage2_loss_from_active_logits(
-                    active_logits=stu_active_logits,
-                    input_ids=input_ids,
-                    cand_mask=cand_mask,
-                    sample_indices=sample_indices,
-                    cand_indices=cand_indices,
-                    labels=labels,
-                    alpha=config.length_penalty_alpha,
-                    tau=config.temperature_tau,
-                    lm_lambda=config.lm_loss_lambda,
-                    viterbi_scores=viterbi_scores,
-                    viterbi_mask=viterbi_mask,
-                    fusion_cost_weight=(
-                        config.fusion_cost_weight if config.use_viterbi_fusion else 0.0
-                    ),
-                    fusion_cost_scale=config.fusion_cost_scale,
-                    fusion_rank_weight=(
-                        config.fusion_rank_weight if config.use_viterbi_fusion else 0.0
-                    ),
-                    use_context_adaptive_fusion=(
-                        config.use_context_adaptive_fusion and config.use_viterbi_fusion
-                    ),
-                    has_context=has_context,
-                    is_noisy=is_noisy,
-                    fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
-                    fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
-                    teacher_scores=teacher_scores,
-                    teacher_mask=teacher_mask,
-                    teacher_tier_weight=teacher_tier_weight,
-                    teacher_kd_lambda=config.teacher_kd_lambda,
-                    teacher_tau=config.teacher_tau,
-                    stop_teacher_on_confident_mismatch=config.stop_teacher_on_confident_mismatch,
-                    teacher_mismatch_threshold=config.teacher_mismatch_threshold,
-                    teacher_entropy_weighting=config.teacher_entropy_weighting,
-                    fusion_config=fusion,
-                    ref_active_logits=ref_active_logits,
-                    ref_kl_lambda=config.ref_kl_lambda,
-                    style_alt_mask=style_alt_mask,
-                    style_margin=config.style_margin,
-                    style_margin_lambda=config.style_margin_lambda,
-                    hard_neg_margin=config.hard_neg_margin,
-                    hard_neg_margin_lambda=config.hard_neg_margin_lambda,
-                )
+                if not torch.isfinite(total_loss):
+                    raise RuntimeError(
+                        f"Non-finite Stage 2 loss encountered at step {global_step}: {total_loss}"
+                    )
 
-            if not torch.isfinite(total_loss):
-                raise RuntimeError(
-                    f"Non-finite Stage 2 loss encountered at step {global_step}: {total_loss}"
-                )
-
-            scaled_loss = total_loss / config.gradient_accumulation_steps
-            if use_grad_scaler:
-                scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            accum_total += float(total_loss.detach().item())
-            accum_list += float(listwise_loss.detach().item())
-            accum_lm += float(lm_loss.detach().item())
-            micro_step += 1
-
-            if micro_step % config.gradient_accumulation_steps == 0:
+                scaled_loss = total_loss / config.gradient_accumulation_steps
                 if use_grad_scaler:
-                    scaler.unscale_(optimizer)
-                if config.max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
-
-                if use_grad_scaler:
-                    scaler.step(optimizer)
-                    scaler.update()
+                    scaler.scale(scaled_loss).backward()
                 else:
-                    optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
+                    scaled_loss.backward()
 
-                global_step += 1
-                denom = float(config.gradient_accumulation_steps)
-                loss_history.append(accum_total / denom)
-                listwise_history.append(accum_list / denom)
-                lm_history.append(accum_lm / denom)
-                accum_total = 0.0
-                accum_list = 0.0
-                accum_lm = 0.0
+                accum_total += float(total_loss.detach().item())
+                accum_list += float(listwise_loss.detach().item())
+                accum_lm += float(lm_loss.detach().item())
+                micro_step += 1
 
-                if global_step % 100 == 0 or global_step == total_steps:
-                    elapsed = max(time.perf_counter() - train_start_time, 1e-6)
-                    done_steps = max(global_step - start_step, 1)
-                    steps_per_sec = done_steps / elapsed
-                    eta_min = max(total_steps - global_step, 0) / max(steps_per_sec, 1e-6) / 60.0
-                    cur_lr = scheduler.get_last_lr()[0]
-                    print(
-                        f"[stage2] step={global_step}/{total_steps} ({global_step/total_steps*100:.1f}%) | "
-                        f"loss={loss_history[-1]:.4f} | list={listwise_history[-1]:.4f} | "
-                        f"lm={lm_history[-1]:.4f} | lr={cur_lr:.2e} | "
-                        f"{steps_per_sec:.2f} step/s | eta={eta_min:.1f}m",
-                        flush=True,
-                    )
+                if micro_step % config.gradient_accumulation_steps == 0:
+                    if use_grad_scaler:
+                        scaler.unscale_(optimizer)
+                    if config.max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
 
-                if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
-                    ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
-                    save_hf_checkpoint(
-                        model=model,
-                        tokenizer=tokenizer,
-                        output_dir=ckpt_dir,
-                        source_tokenizer_dir=config.tokenizer_dir,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        global_step=global_step,
-                        loss_history=loss_history,
-                        extra_state={
-                            "consumed_samples": consumed_samples,
-                            "best_score": best_score,
-                            "best_step": best_step,
-                            "stale": stale,
-                        },
-                    )
-
-                if val_rows and (
-                    global_step % config.eval_every_steps == 0 or global_step == total_steps
-                ):
-                    hits, pure_hits = validation_hits_batched(
-                        model, tokenizer, val_rows, config, fusion, device, dtype
-                    )
-                    metrics = validation_metrics(val_rows, hits, ref_hits)
-                    val_pure_top1 = sum(pure_hits) / max(1, len(val_rows))
-                    per_slice: dict[str, dict[str, Any]] = {}
-                    for sname, s0, s1 in val_slices:
-                        if s1 > s0:
-                            sm = paired_metrics(val_rows[s0:s1], hits[s0:s1], ref_hits[s0:s1])
-                            pm = paired_metrics(val_rows[s0:s1], pure_hits[s0:s1], ref_pure_hits[s0:s1])
-                            per_slice[sname] = {
-                                "fused": round(sm["strict"], 4),
-                                "pure": round(pm["strict"], 4),
-                                "w": sm["wins"],
-                                "l": sm["losses"],
-                                "pure_w": pm["wins"],
-                                "pure_l": pm["losses"],
-                            }
-                    validation_history.append({"step": global_step, **metrics})
-                    rich_entry = {
-                        "step": global_step,
-                        **metrics,
-                        "val_pure_top1": val_pure_top1,
-                        "slices": per_slice,
-                    }
-                    print(f"[stage2] {json.dumps(rich_entry, ensure_ascii=False)}", flush=True)
-                    config.output_dir.mkdir(parents=True, exist_ok=True)
-                    with (config.output_dir / "validation_slices_history.jsonl").open("a", encoding="utf-8") as sf:
-                        sf.write(json.dumps(rich_entry, ensure_ascii=False) + "\n")
-                    if metrics["val_fused_top1"] > best_score:
-                        best_score = metrics["val_fused_top1"]
-                        stale = 0
-                        best_step = global_step
-                        save_hf_checkpoint(
-                            model,
-                            tokenizer,
-                            config.output_dir / "best",
-                            source_tokenizer_dir=config.tokenizer_dir,
-                        )
+                    if use_grad_scaler:
+                        scaler.step(optimizer)
+                        scaler.update()
                     else:
-                        stale += 1
-                        stopped = stale >= config.early_stop_patience
+                        optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
 
-                if stopped or global_step >= total_steps:
-                    break
+                    global_step += 1
+                    denom = float(config.gradient_accumulation_steps)
+                    loss_history.append(accum_total / denom)
+                    listwise_history.append(accum_list / denom)
+                    lm_history.append(accum_lm / denom)
+                    accum_total = 0.0
+                    accum_list = 0.0
+                    accum_lm = 0.0
+
+                    if global_step % 100 == 0 or global_step == total_steps:
+                        elapsed = max(time.perf_counter() - train_start_time, 1e-6)
+                        done_steps = max(global_step - start_step, 1)
+                        steps_per_sec = done_steps / elapsed
+                        eta_min = max(total_steps - global_step, 0) / max(steps_per_sec, 1e-6) / 60.0
+                        cur_lr = scheduler.get_last_lr()[0]
+                        print(
+                            f"[stage2] step={global_step}/{total_steps} ({global_step/total_steps*100:.1f}%) | "
+                            f"loss={loss_history[-1]:.4f} | list={listwise_history[-1]:.4f} | "
+                            f"lm={lm_history[-1]:.4f} | lr={cur_lr:.2e} | "
+                            f"{steps_per_sec:.2f} step/s | eta={eta_min:.1f}m",
+                            flush=True,
+                        )
+
+                    # Run validation BEFORE checkpoint save so best_score/best_step/stale are synchronized!
+                    if val_rows and (
+                        global_step % config.eval_every_steps == 0 or global_step == total_steps
+                    ):
+                        hits, pure_hits = validation_hits_batched(
+                            model, tokenizer, val_rows, config, fusion, device, dtype
+                        )
+                        metrics = validation_metrics(val_rows, hits, ref_hits)
+                        val_pure_top1 = sum(pure_hits) / max(1, len(val_rows))
+                        per_slice: dict[str, dict[str, Any]] = {}
+                        for sname, s0, s1 in val_slices:
+                            if s1 > s0:
+                                sm = paired_metrics(val_rows[s0:s1], hits[s0:s1], ref_hits[s0:s1])
+                                pm = paired_metrics(val_rows[s0:s1], pure_hits[s0:s1], ref_pure_hits[s0:s1])
+                                per_slice[sname] = {
+                                    "fused": round(sm["strict"], 4),
+                                    "pure": round(pm["strict"], 4),
+                                    "w": sm["wins"],
+                                    "l": sm["losses"],
+                                    "pure_w": pm["wins"],
+                                    "pure_l": pm["losses"],
+                                }
+                        validation_history.append({"step": global_step, **metrics})
+                        rich_entry = {
+                            "step": global_step,
+                            **metrics,
+                            "val_pure_top1": val_pure_top1,
+                            "slices": per_slice,
+                        }
+                        print(f"[stage2] {json.dumps(rich_entry, ensure_ascii=False)}", flush=True)
+                        config.output_dir.mkdir(parents=True, exist_ok=True)
+                        with (config.output_dir / "validation_slices_history.jsonl").open("a", encoding="utf-8") as sf:
+                            sf.write(json.dumps(rich_entry, ensure_ascii=False) + "\n")
+                        if metrics["val_fused_top1"] > best_score:
+                            best_score = metrics["val_fused_top1"]
+                            stale = 0
+                            best_step = global_step
+                            save_hf_checkpoint(
+                                model,
+                                tokenizer,
+                                config.output_dir / "best",
+                                source_tokenizer_dir=config.tokenizer_dir,
+                            )
+                        else:
+                            stale += 1
+                            stopped = stale >= config.early_stop_patience
+
+                    saved_now = False
+                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
+                        ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                        save_hf_checkpoint(
+                            model=model,
+                            tokenizer=tokenizer,
+                            output_dir=ckpt_dir,
+                            source_tokenizer_dir=config.tokenizer_dir,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            global_step=global_step,
+                            loss_history=loss_history,
+                            extra_state={
+                                "consumed_samples": consumed_samples,
+                                "best_score": best_score,
+                                "best_step": best_step,
+                                "stale": stale,
+                            },
+                        )
+                        saved_now = True
+
+                    budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
+                    if config.step_budget_cb is not None and (
+                        global_step % budget_cadence == 0 or global_step == total_steps or stopped
+                    ):
+                        now_ts = time.perf_counter()
+                        delta_s = now_ts - last_budget_ts
+                        last_budget_ts = now_ts
+                        try:
+                            config.step_budget_cb(global_step, total_steps, delta_s)
+                        except Exception:
+                            if not saved_now and global_step > start_step:
+                                ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                                save_hf_checkpoint(
+                                    model=model,
+                                    tokenizer=tokenizer,
+                                    output_dir=ckpt_dir,
+                                    source_tokenizer_dir=config.tokenizer_dir,
+                                    optimizer=optimizer,
+                                    scheduler=scheduler,
+                                    global_step=global_step,
+                                    loss_history=loss_history,
+                                    extra_state={
+                                        "consumed_samples": consumed_samples,
+                                        "best_score": best_score,
+                                        "best_step": best_step,
+                                        "stale": stale,
+                                    },
+                                )
+                            raise
+
+                    if stopped or global_step >= total_steps:
+                        break
+
+    finally:
+        if config.step_budget_cb is not None:
+            rem_s = max(0.0, time.perf_counter() - last_budget_ts)
+            if rem_s > 0.0:
+                try:
+                    config.step_budget_cb(global_step, total_steps, rem_s, record_only=True)
+                except Exception:
+                    pass
 
     save_hf_checkpoint(
         model=model,

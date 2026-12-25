@@ -426,3 +426,364 @@ def test_pretokenized_memmap_stage1_5_and_arrow_ipc_stage2_decoupled_ref_eval(tm
     assert res2.global_step == 3
     assert (tmp_path / "arrow_ipc_cache" / "stage2_records.arrow").is_file()
     assert all(math.isfinite(x) for x in res2.listwise_loss_history)
+
+
+def test_global_4_teacher_cu_budget_cannot_exceed_ceiling_across_restarts(tmp_path: Path) -> None:
+    from python.train.distill_hf_shards import GlobalDistillCUBudgetTracker
+
+    ledger = tmp_path / "cu_ledger.json"
+    plan = [
+        (1, "t1_qwen14b", 10000),
+        (1, "t1_llmjp13b", 10000),
+        (2, "t2_qwen7b", 10000),
+        (2, "t2_llmjp3b", 10000),
+    ]
+    tracker = GlobalDistillCUBudgetTracker(
+        total_budget_cu=950.0,
+        cu_per_hour=15.0,
+        teacher_plan=plan,
+        ledger_path=ledger,
+    )
+    # Slow measured rate on teacher #1: 100 rows in 200s = 0.5 rows/s
+    # Single teacher would project ~83 CU, but ALL 4 teachers together project > 950 CU -> MUST ABORT!
+    with pytest.raises(RuntimeError, match="GLOBAL distillation CU budget guard tripped"):
+        tracker.record_shard_and_check(slug="t1_qwen14b", rows_scored=100, elapsed_sec=10000.0)
+
+    # Ledger must persist actual spent CU across Colab restarts!
+    assert ledger.is_file()
+    tracker_restarted = GlobalDistillCUBudgetTracker(
+        total_budget_cu=40.0,
+        cu_per_hour=15.0,
+        teacher_plan=[(1, "t1_qwen14b", 0), (1, "t1_llmjp13b", 0), (2, "t2_qwen7b", 0), (2, "t2_llmjp3b", 0)],
+        ledger_path=ledger,
+    )
+    assert tracker_restarted.total_spent_cu() > 40.0
+    with pytest.raises(RuntimeError, match="GLOBAL distillation CU budget exceeded"):
+        tracker_restarted.check_budget()
+
+
+def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_path: Path) -> None:
+    from python.train.distill_hf_shards import (
+        SCORER_VERSION,
+        _write_score_shard,
+        compute_distill_recipe_sha256,
+        row_input_fingerprint,
+        validate_and_read_score_shard,
+        validate_distilled_shard,
+    )
+
+    rows = [
+        {"style": "", "left": "赤い", "right": "を食べる", "reading": "りんご", "candidates": ["林檎", "りんご"], "distill_tier": 1},
+        {"style": "", "left": "青い", "right": "を見る", "reading": "そら", "candidates": ["空", "宙"], "distill_tier": 1},
+    ]
+    fps = {i: row_input_fingerprint(r) for i, r in enumerate(rows)}
+    sc_path = tmp_path / "shard_000.parquet"
+    _write_score_shard(
+        sc_path,
+        {0: [-1.0, -2.0], 1: [-0.5, -3.0]},
+        fps,
+        raw_shard_sha256="aaa111",
+        teacher_model_id="Qwen/Qwen2.5-14B",
+        tier_id=1,
+        max_seq_len=192,
+        expected_row_count=2,
+    )
+
+    # 1) Exact match passes
+    ok_map, err = validate_and_read_score_shard(
+        sc_path,
+        rows=rows,
+        expected_target_idxs=[0, 1],
+        raw_shard_sha256="aaa111",
+        teacher_model_id="Qwen/Qwen2.5-14B",
+        tier_id=1,
+        max_seq_len=192,
+    )
+    assert err is None and ok_map is not None and len(ok_map) == 2
+
+    # 2) Changed raw shard SHA is rejected
+    bad_map, err = validate_and_read_score_shard(
+        sc_path,
+        rows=rows,
+        expected_target_idxs=[0, 1],
+        raw_shard_sha256="bbb222",
+        teacher_model_id="Qwen/Qwen2.5-14B",
+        tier_id=1,
+        max_seq_len=192,
+    )
+    assert bad_map is None and err is not None and "raw_sha_mismatch" in err
+
+    # 3) Swapped candidate order (same SHA forced) is rejected by row_fp!
+    rows_swapped = [dict(rows[0], candidates=["りんご", "林檎"]), rows[1]]
+    bad_map2, err2 = validate_and_read_score_shard(
+        sc_path,
+        rows=rows_swapped,
+        expected_target_idxs=[0, 1],
+        raw_shard_sha256="aaa111",
+        teacher_model_id="Qwen/Qwen2.5-14B",
+        tier_id=1,
+        max_seq_len=192,
+    )
+    assert bad_map2 is None and err2 is not None and "row_fingerprint_mismatch" in err2
+
+    # 4) Distilled shard validation rejects mismatched SHA or recipe
+    recipe = compute_distill_recipe_sha256(
+        teacher_models=["Qwen/Qwen2.5-14B"],
+        teacher_weights=[1.0],
+        teacher_temps=[1.5],
+        tier2_teacher_models=[],
+        tier2_teacher_weights=[],
+        tier2_teacher_temps=[],
+        b3_consensus_margin=0.5,
+        max_seq_len=192,
+    )
+    d_rows = [dict(r, row_fp=fps[i], teacher_scores=[-1.0, -2.0]) for i, r in enumerate(rows)]
+    tbl = pa.Table.from_pylist(d_rows).replace_schema_metadata(
+        {
+            b"raw_shard_sha256": b"aaa111",
+            b"distill_recipe_sha256": recipe.encode("utf-8"),
+            b"scorer_version": SCORER_VERSION.encode("utf-8"),
+            b"expected_raw_rows": b"2",
+            b"kept_rows": b"2",
+        }
+    )
+    d_path = tmp_path / "distill_000.parquet"
+    pq.write_table(tbl, d_path)
+    assert validate_distilled_shard(d_path, raw_rows=rows, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)[0]
+    assert not validate_distilled_shard(d_path, raw_rows=rows, raw_shard_sha256="ccc333", distill_recipe_sha256=recipe)[0]
+    assert not validate_distilled_shard(d_path, raw_rows=rows_swapped, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)[0]
+
+    # 5) Tampered candidate order with unchanged row_fp inside distilled file MUST be rejected!
+    d_rows_tampered = [dict(d_rows[0], candidates=["りんご", "林檎"]), d_rows[1]]
+    tbl_t = pa.Table.from_pylist(d_rows_tampered).replace_schema_metadata(tbl.schema.metadata)
+    d_tampered = tmp_path / "distill_tampered.parquet"
+    pq.write_table(tbl_t, d_tampered)
+    ok_t, reason_t, _ = validate_distilled_shard(d_tampered, raw_rows=rows, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)
+    assert not ok_t and reason_t is not None and "recomputed_row_fp_mismatch" in reason_t
+
+    # 6) Explicit output schema handles all-Tier-3 (null teacher_scores) and empty shards without pa.null() crash
+    from python.train.distill_hf_shards import build_distilled_output_schema
+
+    raw_tbl = pa.Table.from_pylist(rows)
+    out_schema = build_distilled_output_schema(raw_tbl.schema)
+    tier3_tbl = pa.Table.from_pylist(
+        [dict(rows[0], distill_tier=3, row_fp=fps[0], teacher_scores=None, teacher_scores_per_model=None)],
+        schema=out_schema,
+    )
+    empty_tbl = pa.Table.from_pylist([], schema=out_schema)
+    assert tier3_tbl.schema == empty_tbl.schema
+    assert pa.types.is_list(tier3_tbl.schema.field("teacher_scores").type)
+
+
+def test_training_preflight_requires_100pct_shards_and_matching_raw_sha(tmp_path: Path) -> None:
+    from python.train.distill_hf_shards import SCORER_VERSION, file_sha256
+    from python.train.run_semantic_k16_train import verify_distilled_dataset_completeness
+
+    d_dir = tmp_path / "stage2_k16_distill"
+    d_dir.mkdir()
+    dist_shas = {}
+    for name, sha in (("shard_000.parquet", "sha0"), ("shard_001.parquet", "sha1")):
+        tbl = pa.table({"x": [1]}).replace_schema_metadata(
+            {
+                b"raw_shard_sha256": sha.encode("utf-8"),
+                b"distill_recipe_sha256": b"rec123",
+                b"scorer_version": SCORER_VERSION.encode("utf-8"),
+            }
+        )
+        fp = d_dir / name
+        pq.write_table(tbl, fp)
+        dist_shas[name] = file_sha256(fp)
+
+    # 1) Missing 1 shard (2 of 3 present) -> MUST FAIL
+    with pytest.raises(RuntimeError, match="Incomplete or mismatched"):
+        verify_distilled_dataset_completeness(
+            s2_distill_dir=d_dir,
+            expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet", "shard_002.parquet"},
+            expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1", "shard_002.parquet": "sha2"},
+        )
+
+    # 2) Missing DISTILL_MANIFEST.json -> MUST FAIL
+    with pytest.raises(FileNotFoundError, match="DISTILL_MANIFEST.json"):
+        verify_distilled_dataset_completeness(
+            s2_distill_dir=d_dir,
+            expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
+            expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1"},
+        )
+
+    # 3) Manifest with complete=True + matching raw, recipe & distilled SHAs -> PASSES
+    manifest = {
+        "scorer_version": SCORER_VERSION,
+        "distill_recipe_sha256": "rec123",
+        "complete": True,
+        "total_raw_shards": 2,
+        "verified_distilled_shards": 2,
+        "shards": {
+            "shard_000.parquet": {"raw_shard_sha256": "sha0", "distilled_shard_sha256": dist_shas["shard_000.parquet"]},
+            "shard_001.parquet": {"raw_shard_sha256": "sha1", "distilled_shard_sha256": dist_shas["shard_001.parquet"]},
+        },
+    }
+    (d_dir / "DISTILL_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    verify_distilled_dataset_completeness(
+        s2_distill_dir=d_dir,
+        expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
+        expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1"},
+    )
+
+    # 4) Stale raw SHA mismatch -> MUST FAIL
+    with pytest.raises(RuntimeError, match="stale raw data"):
+        verify_distilled_dataset_completeness(
+            s2_distill_dir=d_dir,
+            expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
+            expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "NEW_SHA1"},
+        )
+
+    # 5) Missing expected_raw_shas entry -> MUST FAIL (never silently skip SHA check!)
+    with pytest.raises(RuntimeError, match="without raw SHA-256"):
+        verify_distilled_dataset_completeness(
+            s2_distill_dir=d_dir,
+            expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
+            expected_raw_shas={"shard_000.parquet": "sha0"},
+        )
+
+
+def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
+    from python.eval.release_gate import (
+        check_pixel_device_gate,
+        evaluate_release_decision,
+        evaluate_stage1_5_gate,
+        evaluate_wise_ft_candidate_eligibility,
+        extract_replay_candidate_cost,
+    )
+    from python.train.run_semantic_k16_train import TrainingCUBudgetTracker
+
+    # 0) Replay candidate cost parser matches real ajimee_v2.jsonl nested schema
+    assert extract_replay_candidate_cost({"hypothesis": {"viterbi_cost": 4321.5}, "dict_cost": 999.0}, 2) == 4321.5
+    assert extract_replay_candidate_cost({"dict_cost": 1234.0}, 2) == 1234.0
+
+    # 1) Stage 1.5 gate rejects K=16 or K=5 pure/fused regression below Base V6
+    bad_s15 = evaluate_stage1_5_gate(
+        k16_metrics={"base_fused_top1": 0.80, "fused_top1": 0.79, "fused_delta": -0.01, "base_pure_top1": 0.70, "pure_top1": 0.71, "pure_delta": 0.01, "slices": {}},
+        k5_metrics={"base_fused_top1": 0.85, "fused_top1": 0.85, "fused_delta": 0.0, "base_pure_top1": 0.75, "pure_top1": 0.75, "pure_delta": 0.0},
+    )
+    assert not bad_s15["passed"] and bad_s15["failures"]
+
+    bad_s15_k5_pure = evaluate_stage1_5_gate(
+        k16_metrics={"base_fused_top1": 0.80, "fused_top1": 0.81, "fused_delta": 0.01, "base_pure_top1": 0.70, "pure_top1": 0.71, "pure_delta": 0.01, "slices": {}},
+        k5_metrics={"base_fused_top1": 0.85, "fused_top1": 0.85, "fused_delta": 0.0, "base_pure_top1": 0.75, "pure_top1": 0.73, "pure_delta": -0.02},
+    )
+    assert not bad_s15_k5_pure["passed"]
+
+    good_s15 = evaluate_stage1_5_gate(
+        k16_metrics={"base_fused_top1": 0.80, "fused_top1": 0.81, "fused_delta": 0.01, "base_pure_top1": 0.70, "pure_top1": 0.72, "pure_delta": 0.02, "slices": {"s1": {"n": 100, "net": 2}}},
+        k5_metrics={"base_fused_top1": 0.85, "fused_top1": 0.86, "fused_delta": 0.01, "base_pure_top1": 0.75, "pure_top1": 0.76, "pure_delta": 0.01},
+    )
+    assert good_s15["passed"]
+
+    # 2) WiSE-FT eligibility rejects K=5 regression or K=5 slice regression
+    ok_w, reasons_w = evaluate_wise_ft_candidate_eligibility(
+        k16_metrics={"all_slices_w_ge_l": True, "fused_net": 10, "pure_net": 15},
+        k5_metrics={"all_slices_w_ge_l": False, "regressing_slices": ["s1"], "fused_net": 5, "pure_net": 5},
+    )
+    assert not ok_w and any("k5_slice_regression" in r for r in reasons_w)
+
+    # 3) Pixel gate rejects NaN, bool, missing expected_gguf_path, and over-budget latency
+    gguf_file = tmp_path / "nazuna-xsmall-q4_k_m.gguf"
+    gguf_file.write_bytes(b"fake-gguf-content")
+    import hashlib
+    gguf_sha = hashlib.sha256(b"fake-gguf-content").hexdigest()
+
+    assert not check_pixel_device_gate(None, tier="xsmall", expected_gguf_path=gguf_file)["passed"]
+    pix_json = tmp_path / "pixel.json"
+    pix_json.write_text(
+        json.dumps({
+            "device_model": "Pixel 9 Pro",
+            "k5_p50_ms": 12.0,
+            "k5_p95_ms": 22.0,
+            "k16_p50_ms": 40.0,
+            "k16_p95_ms": 68.0,
+            "peak_rss_mb": 72.0,
+            "gguf_sha256": gguf_sha,
+        }),
+        encoding="utf-8",
+    )
+    assert check_pixel_device_gate(pix_json, tier="xsmall", expected_gguf_path=gguf_file)["passed"]
+    assert not check_pixel_device_gate(pix_json, tier="xsmall", expected_gguf_path=None)["passed"]
+
+    # NaN / bool bypass attempts MUST FAIL
+    pix_nan = tmp_path / "pixel_nan.json"
+    pix_nan.write_text(
+        '{"device_model":"Pixel 9","k5_p50_ms":10,"k5_p95_ms":NaN,"k16_p50_ms":20,"k16_p95_ms":30,"peak_rss_mb":50,"gguf_sha256":"' + gguf_sha + '"}',
+        encoding="utf-8",
+    )
+    assert not check_pixel_device_gate(pix_nan, tier="xsmall", expected_gguf_path=gguf_file)["passed"]
+
+    pix_bool = tmp_path / "pixel_bool.json"
+    pix_bool.write_text(
+        json.dumps({"device_model": "Pixel 9", "k5_p50_ms": True, "k5_p95_ms": True, "k16_p50_ms": 20, "k16_p95_ms": 30, "peak_rss_mb": 50, "gguf_sha256": gguf_sha}),
+        encoding="utf-8",
+    )
+    assert not check_pixel_device_gate(pix_bool, tier="xsmall", expected_gguf_path=gguf_file)["passed"]
+
+    # 4) Release decision requires GGUF + Official + Holdout + Pixel for production
+    gguf_meta_ok = {"passed": False, "status": "METADATA_OK_PENDING_CLI_ACCURACY"}
+    gguf_full_ok = {"passed": True, "status": "PASSED"}
+    dec_staging = evaluate_release_decision(
+        stage1_5_gate=good_s15,
+        wise_ft_gate_passed=True,
+        holdout_gate={"passed": True},
+        official_gate={"passed": True, "status": "PASSED"},
+        gguf_gate=gguf_meta_ok,
+        pixel_gate={"passed": False, "status": "PENDING_PIXEL_BENCHMARK"},
+    )
+    assert dec_staging["staging_upload_allowed"]
+    assert not dec_staging["production_release_allowed"]
+
+    dec_prod = evaluate_release_decision(
+        stage1_5_gate=good_s15,
+        wise_ft_gate_passed=True,
+        holdout_gate={"passed": True},
+        official_gate={"passed": True, "status": "PASSED"},
+        gguf_gate=gguf_full_ok,
+        pixel_gate={"passed": True, "status": "PASSED"},
+    )
+    assert dec_prod["staging_upload_allowed"] and dec_prod["production_release_allowed"]
+
+    # 5) TrainingCUBudgetTracker enforces in-stage projected remaining CU + global 2000 CU ceiling + corrupted ledger fail
+    bad_ledger = tmp_path / "corrupt_ledger.json"
+    bad_ledger.write_text("{truncated", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted training CU ledger"):
+        TrainingCUBudgetTracker(bad_ledger, budget_cu=400.0)
+
+    tr_ledger = tmp_path / "train_ledger.json"
+    tr = TrainingCUBudgetTracker(tr_ledger, budget_cu=400.0, cu_per_hour=15.0, external_project_spent_cu=1700.0, project_total_ceiling_cu=2000.0)
+    cb = tr.make_step_cb("stage2", start_step=0)
+    # 100 steps took 36000s (150 CU), remaining 900 steps project 1350 CU -> trips tier & global 2000 CU ceiling!
+    with pytest.raises(RuntimeError, match="CU budget"):
+        cb(100, 1000, 36000.0)
+
+    # 6) evaluate_gguf_gate exercises real verify_gguf_file import & kwargs (fails cleanly on invalid GGUF bytes, never ImportError)
+    from python.eval.release_gate import evaluate_gguf_gate
+    from python.train.run_semantic_k16_train import _read_external_project_cu
+
+    bad_gguf_dir = tmp_path / "gguf_bad"
+    bad_gguf_dir.mkdir()
+    (bad_gguf_dir / "nazuna-xsmall-q8_0.gguf").write_bytes(b"not-a-valid-gguf")
+    (bad_gguf_dir / "nazuna-xsmall-q4_k_m.gguf").write_bytes(b"not-a-valid-gguf")
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    g_rep = evaluate_gguf_gate(gguf_dir=bad_gguf_dir, tier="xsmall", hf_model_dir=tok_dir)
+    assert not g_rep["passed"]
+    assert any("verify_gguf_file failed" in f or "without 'gguf' package" in f for f in g_rep["failures"])
+
+    # 7) _read_external_project_cu fails fast on corrupted local distillation CU ledger
+    fake_ds = tmp_path / "fake_ds"
+    (fake_ds / "stage2_k16_scores").mkdir(parents=True)
+    (fake_ds / "stage2_k16_scores" / "cu_ledger.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted local distillation CU ledger"):
+        _read_external_project_cu(
+            tier="xsmall",
+            output_dir=tmp_path / "out_ext",
+            hf_dataset_repo=None,
+            local_dataset_dir=fake_ds,
+            work_dir=tmp_path / "work_ext",
+        )
+
