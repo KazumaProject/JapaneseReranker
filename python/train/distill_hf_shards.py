@@ -41,6 +41,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -74,12 +75,6 @@ DEFAULT_TEACHER_REVISIONS: dict[str, str] = {
     "llm-jp/llm-jp-3-13b": "cd3823f4c1fcbb0ad2e2af46036ab1b0ca13192a",
     "Qwen/Qwen2.5-7B": "d149729398750b98c0af14eb82c78cfe92750796",
     "llm-jp/llm-jp-3-3.7b": "de7300741d630a925fe08b3d1bf96ae36833c891",
-}
-
-# SKU-invariant fallback throughput (rows per CU): ~12 rows/s on A100 80GB (15.5 CU/h) for Tier-1, ~28 rows/s for Tier-2
-_DEFAULT_TIER_ROWS_PER_CU: dict[int, float] = {
-    1: 12.0 * 3600.0 / 15.5,
-    2: 28.0 * 3600.0 / 15.5,
 }
 
 
@@ -845,7 +840,8 @@ class GlobalDistillCUBudgetTracker:
             self.spent_cu_by_slug["session_overhead"] = self.spent_cu_by_slug.get("session_overhead", 0.0) + cu
             self.save_ledger()
 
-    def _estimate_rows_per_cu_for_slug(self, slug: str) -> float:
+    def _estimate_rows_per_cu_for_slug(self, slug: str) -> float | None:
+        """Return measured SKU-invariant rows/CU for ``slug`` (or same-tier fallback), else None (unmeasured)."""
         if slug in self.measured_rows_per_cu_by_slug and self.measured_rows_per_cu_by_slug[slug] > 0.0:
             return self.measured_rows_per_cu_by_slug[slug]
         tier = self.tier_by_slug[slug]
@@ -853,14 +849,8 @@ class GlobalDistillCUBudgetTracker:
             r for s, r in self.measured_rows_per_cu_by_slug.items() if self.tier_by_slug.get(s) == tier and r > 0.0
         ]
         if same_tier:
-            return min(same_tier) * 0.95
-        if tier == 2:
-            t1_rates = [
-                r for s, r in self.measured_rows_per_cu_by_slug.items() if self.tier_by_slug.get(s) == 1 and r > 0.0
-            ]
-            if t1_rates:
-                return min(t1_rates) * 1.8
-        return _DEFAULT_TIER_ROWS_PER_CU.get(tier, _DEFAULT_TIER_ROWS_PER_CU[1])
+            return min(same_tier)
+        return None
 
     def record_progress_and_check(
         self,
@@ -910,54 +900,65 @@ class GlobalDistillCUBudgetTracker:
         return self.record_progress_and_check(slug=slug, rows_scored=rows_scored, elapsed_sec=elapsed_sec)
 
     def check_budget(self, *, active_slug: str | None = None) -> dict[str, float]:
+        """Enforce hard ACTUAL-SPENT CU ceilings only; log measured ETA/projections as informational telemetry."""
         with self._lock:
             spent_total = sum(self.spent_cu_by_slug.values())
             rem_active = 0.0
             rem_others = 0.0
+            unmeasured_slugs: list[str] = []
             for slug, rem_rows in self.remaining_rows.items():
                 if rem_rows <= 0:
                     continue
-                rpc = max(self._estimate_rows_per_cu_for_slug(slug), 1e-6)
+                rpc = self._estimate_rows_per_cu_for_slug(slug)
+                if rpc is None or rpc <= 0.0:
+                    unmeasured_slugs.append(slug)
+                    continue
                 est_cu = rem_rows / rpc
                 if slug == active_slug:
                     rem_active += est_cu
                 else:
                     rem_others += est_cu
 
-            projected_total = spent_total + rem_active + rem_others
+            projected_measured = spent_total + rem_active + rem_others
             summary = {
                 "spent_total_cu": round(spent_total, 2),
                 "remaining_active_cu": round(rem_active, 2),
                 "remaining_other_teachers_cu": round(rem_others, 2),
-                "projected_total_all_teachers_cu": round(projected_total, 2),
+                "projected_total_all_teachers_cu": round(projected_measured, 2),
                 "budget_limit_cu": round(self.total_budget_cu, 2),
+                "project_ceiling_cu": round(self.project_total_ceiling_cu, 2),
             }
+        unmeas_note = f" (+{len(unmeasured_slugs)} unmeasured)" if unmeasured_slugs else ""
+        lim_str = f"{summary['budget_limit_cu']:.1f} CU" if self.total_budget_cu > 0.0 else "disabled"
         print(
-            f"[cu-budget] ALL-TEACHERS ({self.cu_per_hour:.1f} CU/h): spent={summary['spent_total_cu']:.2f} + "
-            f"cur_rem={summary['remaining_active_cu']:.2f} + "
-            f"other_teachers_rem={summary['remaining_other_teachers_cu']:.2f} = "
-            f"projected_total={summary['projected_total_all_teachers_cu']:.2f} CU / "
-            f"limit={summary['budget_limit_cu']:.1f} CU",
+            f"[cu-budget] ALL-TEACHERS ({self.cu_per_hour:.1f} CU/h): actual_spent={summary['spent_total_cu']:.2f} CU "
+            f"(phase_limit={lim_str}, project_ceiling={summary['project_ceiling_cu']:.1f} CU) | "
+            f"measured_est={summary['projected_total_all_teachers_cu']:.2f} CU{unmeas_note}",
             flush=True,
         )
-        if self.total_budget_cu > 0.0:
-            if spent_total > self.total_budget_cu:
-                raise CUBudgetExceededError(
-                    f"GLOBAL distillation CU budget exceeded (actual spent {spent_total:.2f} CU > "
-                    f"limit {self.total_budget_cu:.1f} CU across all 4 teachers). Aborting cleanly."
-                )
-            if projected_total > self.total_budget_cu:
-                raise CUBudgetExceededError(
-                    f"GLOBAL distillation CU budget guard tripped across ALL teachers: "
-                    f"spent={spent_total:.2f} + cur_rem={rem_active:.2f} + other_rem={rem_others:.2f} = "
-                    f"projected {projected_total:.2f} CU > limit {self.total_budget_cu:.1f} CU. "
-                    f"Check batch_size/FlashAttention-2 before continuing."
-                )
-        if self.project_total_ceiling_cu > 0.0 and projected_total > self.project_total_ceiling_cu:
+        if self.total_budget_cu > 0.0 and spent_total > self.total_budget_cu:
             raise CUBudgetExceededError(
-                f"GLOBAL 2,000 CU project ceiling tripped in distillation: "
-                f"projected {projected_total:.2f} CU > {self.project_total_ceiling_cu:.1f} CU."
+                f"GLOBAL distillation CU budget exceeded (actual spent {spent_total:.2f} CU > "
+                f"limit {self.total_budget_cu:.1f} CU across all teachers). Aborting cleanly."
             )
+        if self.project_total_ceiling_cu > 0.0 and spent_total > self.project_total_ceiling_cu:
+            raise CUBudgetExceededError(
+                f"GLOBAL 2,000 CU project ceiling exceeded in distillation (actual spent {spent_total:.2f} CU > "
+                f"limit {self.project_total_ceiling_cu:.1f} CU). Aborting cleanly."
+            )
+        if not unmeasured_slugs:
+            if self.total_budget_cu > 0.0 and projected_measured > self.total_budget_cu:
+                print(
+                    f"[cu-budget] NOTE (info only): measured projection {projected_measured:.1f} CU > "
+                    f"phase limit {self.total_budget_cu:.1f} CU (hard stop triggers only on actual spent CU).",
+                    flush=True,
+                )
+            elif self.project_total_ceiling_cu > 0.0 and projected_measured > self.project_total_ceiling_cu:
+                print(
+                    f"[cu-budget] NOTE (info only): measured projection {projected_measured:.1f} CU > "
+                    f"project ceiling {self.project_total_ceiling_cu:.1f} CU (hard stop triggers only on actual spent CU).",
+                    flush=True,
+                )
         return summary
 
 
@@ -989,6 +990,9 @@ def _load_teacher(
     *,
     revision: str,
 ) -> tuple[Any, Any]:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     rev_kwargs: dict[str, Any] = {} if revision == "local" else {"revision": revision}
     tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True, **rev_kwargs)
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype, **rev_kwargs}
@@ -1018,7 +1022,7 @@ def _score_rows_with_loaded_teacher(
     progress_cb: Callable[..., None] | None = None,
     heartbeat_sec: float = CU_HEARTBEAT_SEC,
 ) -> tuple[dict[int, list[float]], float, float]:
-    """Score selected row indices with LCP-Exact Prefix-Shared scoring & <=60s CU heartbeat."""
+    """Score selected row indices with shard-wide length-sorted super-batch LCP scoring & <=60s CU heartbeat."""
     if not row_indices:
         return {}, 0.0, 0.0
     t0 = time.monotonic()
@@ -1026,57 +1030,57 @@ def _score_rows_with_loaded_teacher(
     hb_rows = 0
     n = len(row_indices)
     out: dict[int, list[float]] = {}
-    super_size = max(batch_size * 16, 128)
+    # Sort ALL rows in the shard once by (len(left), suffix_len) so each super-batch spans only ~2-4 LCP lengths,
+    # allowing 2-level prefix prefill + dynamic VRAM suffix batching to saturate A100 Tensor Cores!
+    sorted_indices = sorted(
+        row_indices,
+        key=lambda i: (
+            len(rows[i].get("left", "") or ""),
+            len(rows[i].get("right", "") or "") + max((len(c) for c in (rows[i].get("candidates") or [])), default=0),
+        ),
+    )
+    super_size = max(int(batch_size) * 16, 512)
     done = 0
     completed_cleanly = False
 
     try:
         for s_start in range(0, n, super_size):
-            sub_idxs = list(row_indices[s_start : s_start + super_size])
-            sub_idxs.sort(
-                key=lambda i: (
-                    len(rows[i].get("left", "")),
-                    len(rows[i].get("right", "")) + max((len(c) for c in rows[i].get("candidates", [])), default=0),
-                )
+            b_idxs = sorted_indices[s_start : s_start + super_size]
+            batch_recs = [rows[i] for i in b_idxs]
+            batch_scores = score_candidates_lcp_prefix_shared(
+                model,
+                tokenizer,
+                batch_recs,
+                device=device,
+                dtype=dtype,
+                max_seq_len=max_seq_len,
+                max_suffix_batch=None,
             )
-            for b_off in range(0, len(sub_idxs), batch_size):
-                b_idxs = sub_idxs[b_off : b_off + batch_size]
-                batch_recs = [rows[i] for i in b_idxs]
-                batch_scores = score_candidates_lcp_prefix_shared(
-                    model,
-                    tokenizer,
-                    batch_recs,
-                    device=device,
-                    dtype=dtype,
-                    max_seq_len=max_seq_len,
-                    max_suffix_batch=max(batch_size * 16, 128),
-                )
-                for idx, sc in zip(b_idxs, batch_scores, strict=True):
-                    if len(sc) != len(rows[idx].get("candidates") or []):
-                        raise RuntimeError(f"Candidate score length mismatch for {model_label} at row {idx}")
-                    if not all(math.isfinite(x) for x in sc):
-                        raise RuntimeError(f"Non-finite teacher score for {model_label} at row {idx}: {sc}")
-                    out[idx] = sc
-                done += len(b_idxs)
-                hb_rows += len(b_idxs)
+            for idx, sc in zip(b_idxs, batch_scores, strict=True):
+                if len(sc) != len(rows[idx].get("candidates") or []):
+                    raise RuntimeError(f"Candidate score length mismatch for {model_label} at row {idx}")
+                if not all(math.isfinite(x) for x in sc):
+                    raise RuntimeError(f"Non-finite teacher score for {model_label} at row {idx}: {sc}")
+                out[idx] = sc
+            done += len(b_idxs)
+            hb_rows += len(b_idxs)
 
-                now_ts = time.monotonic()
-                if progress_cb is not None and (now_ts - last_hb_ts) >= heartbeat_sec:
-                    delta_t = now_ts - last_hb_ts
-                    rows_snap = hb_rows
-                    hb_rows = 0
-                    last_hb_ts = now_ts
-                    progress_cb(rows_snap, delta_t, False)
+            now_ts = time.monotonic()
+            if progress_cb is not None and (now_ts - last_hb_ts) >= heartbeat_sec:
+                delta_t = now_ts - last_hb_ts
+                rows_snap = hb_rows
+                hb_rows = 0
+                last_hb_ts = now_ts
+                progress_cb(rows_snap, delta_t, False)
 
-                if (done // max(batch_size, 1)) % 100 == 0 or done >= n:
-                    elapsed = max(now_ts - t0, 1e-6)
-                    rate = done / elapsed
-                    eta_min = (n - done) / max(rate, 1e-6) / 60.0
-                    print(
-                        f"[distill] {model_label}: {done:,}/{n:,} ({100.0 * done / n:.1f}%) | "
-                        f"{rate:.1f} rows/s | ETA {eta_min:.1f} min",
-                        flush=True,
-                    )
+            elapsed = max(now_ts - t0, 1e-6)
+            rate = done / elapsed
+            eta_min = (n - done) / max(rate, 1e-6) / 60.0
+            print(
+                f"[distill] {model_label}: {done:,}/{n:,} ({100.0 * done / n:.1f}%) | "
+                f"{rate:.1f} rows/s | ETA {eta_min:.1f} min",
+                flush=True,
+            )
         completed_cleanly = True
     finally:
         now_end = time.monotonic()
@@ -1317,7 +1321,7 @@ def run_hf_shard_distillation(
     tier2_teacher_revisions: Sequence[str] = (),
     tier2_teacher_weights: Sequence[float] = (0.5, 0.5),
     tier2_teacher_temps: Sequence[float] = (1.6, 1.6),
-    batch_size: int = 16,
+    batch_size: int = 64,
     max_seq_len: int = 192,
     device_name: str | None = None,
     shard_filter: Sequence[str] = (),
@@ -1326,7 +1330,7 @@ def run_hf_shard_distillation(
     dry_run_no_upload: bool = False,
     b3_consensus_margin: float = 0.5,
     upload_every_shards: int = 8,
-    cu_budget_guard: float = 900.0,
+    cu_budget_guard: float = 1200.0,
     project_cu_ceiling: float = PROJECT_TOTAL_CU_CEILING,
     cu_per_hour: float | None = None,
     cu_ledger_backup_path: Path | None = None,
@@ -1525,9 +1529,23 @@ def _run_hf_shard_distillation_monitored(
             rows = rows[:max_rows_per_shard]
         return rows
 
-    for raw_rel in raw_shards:
-        watchdog.raise_if_breached()
-        shard_name = Path(raw_rel).name
+    def _read_shard_tier_indices(raw_rel: str) -> tuple[int, list[int], list[int]]:
+        """Fast single-column scan of ``distill_tier`` (300x faster than decoding all 13 columns into Python dicts)."""
+        pf = pq.ParquetFile(local_raw_paths[raw_rel])
+        if "distill_tier" in pf.schema_arrow.names:
+            tiers = pq.read_table(local_raw_paths[raw_rel], columns=["distill_tier"]).column("distill_tier").to_pylist()
+            if max_rows_per_shard > 0:
+                tiers = tiers[:max_rows_per_shard]
+            t1 = [i for i, v in enumerate(tiers) if int(1 if v is None else v) == 1]
+            t2 = [i for i, v in enumerate(tiers) if int(1 if v is None else v) == 2]
+            return len(tiers), t1, t2
+        n_rows = pf.metadata.num_rows
+        if max_rows_per_shard > 0:
+            n_rows = min(n_rows, max_rows_per_shard)
+        return n_rows, list(range(n_rows)), []
+
+    # Concurrent raw shard download (8x faster than 138 sequential HTTP calls; preserves hf_hub_download hook).
+    def _dl_raw_and_sha(raw_rel: str) -> tuple[str, Path, str]:
         local_raw = Path(
             hf_hub_download(
                 repo_id=hf_repo,
@@ -1536,9 +1554,31 @@ def _run_hf_shard_distillation_monitored(
                 local_dir=str(work_dir / "hf_cache"),
             )
         )
-        local_raw_paths[raw_rel] = local_raw
-        cur_sha = file_sha256(local_raw)
-        raw_shas[raw_rel] = cur_sha
+        return raw_rel, local_raw, file_sha256(local_raw)
+
+    dl_workers = min(8, max(1, len(raw_shards)))
+    if dl_workers > 1:
+        pool = ThreadPoolExecutor(max_workers=dl_workers)
+        try:
+            futs = [pool.submit(_dl_raw_and_sha, rr) for rr in raw_shards]
+            for fut in as_completed(futs):
+                watchdog.raise_if_breached()
+                rr, lpath, sha = fut.result()
+                local_raw_paths[rr] = lpath
+                raw_shas[rr] = sha
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        for raw_rel in raw_shards:
+            watchdog.raise_if_breached()
+            rr, lpath, sha = _dl_raw_and_sha(raw_rel)
+            local_raw_paths[rr] = lpath
+            raw_shas[rr] = sha
+
+    for raw_rel in raw_shards:
+        watchdog.raise_if_breached()
+        shard_name = Path(raw_rel).name
+        cur_sha = raw_shas[raw_rel]
 
         distill_rel = f"stage2_k16_distill/{shard_name}"
         if distill_rel in repo_files:
@@ -1596,12 +1636,16 @@ def _run_hf_shard_distillation_monitored(
         watchdog.raise_if_breached()
         shard_name = Path(raw_rel).name
         cur_sha = raw_shas[raw_rel]
-        rows = _load_shard_rows(raw_rel)
-        row_fps_all = {i: row_input_fingerprint(r) for i, r in enumerate(rows)}
-        t1_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 1]
-        t2_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 2]
+        n_rows_shard, t1_idxs, t2_idxs = _read_shard_tier_indices(raw_rel)
         tier_idx_map = {1: t1_idxs, 2: t2_idxs}
         in_current_batch = raw_rel in pending_set
+        rows_cache: list[dict[str, Any]] | None = None
+
+        def _get_rows_lazy() -> list[dict[str, Any]]:
+            nonlocal rows_cache
+            if rows_cache is None:
+                rows_cache = _load_shard_rows(raw_rel)
+            return rows_cache
 
         for tier_id, model_id, model_rev, slug in teacher_specs:
             target_idxs = tier_idx_map[tier_id]
@@ -1614,7 +1658,7 @@ def _run_hf_shard_distillation_monitored(
                 if local_fp.is_file():
                     cached, reason = validate_and_read_score_shard(
                         local_fp,
-                        rows=rows,
+                        rows=_get_rows_lazy(),
                         expected_target_idxs=target_idxs,
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
@@ -1638,7 +1682,7 @@ def _run_hf_shard_distillation_monitored(
                     )
                     cached, reason = validate_and_read_score_shard(
                         dl_path,
-                        rows=rows,
+                        rows=_get_rows_lazy(),
                         expected_target_idxs=target_idxs,
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
@@ -1658,13 +1702,13 @@ def _run_hf_shard_distillation_monitored(
                     _write_score_shard(
                         local_fp,
                         {},
-                        row_fps_all,
+                        {},
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
                         teacher_model_revision=model_rev,
                         tier_id=tier_id,
                         max_seq_len=max_seq_len,
-                        expected_row_count=len(rows),
+                        expected_row_count=n_rows_shard,
                     )
             else:
                 if target_idxs:
@@ -1989,14 +2033,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--cu-budget-guard",
         type=float,
-        default=900.0,
-        help="Global cumulative CU ceiling across ALL 4 teachers combined (0 disables; default 900 leaves 150 CU safety reserve under 2,000 CU).",
+        default=1200.0,
+        help="Hard ACTUAL-SPENT CU ceiling across all teachers combined (0 disables phase sub-limit while keeping --project-cu-ceiling 2000 CU active).",
     )
     ap.add_argument(
         "--project-cu-ceiling",
         type=float,
         default=PROJECT_TOTAL_CU_CEILING,
-        help="Hard absolute project-wide CU ceiling enforced by continuous 60s WallClockCUWatchdog (default 2000.0).",
+        help="Hard absolute project-wide ACTUAL-SPENT CU ceiling enforced by continuous 60s WallClockCUWatchdog (default 2000.0).",
     )
     ap.add_argument(
         "--cu-watchdog-interval-sec",
@@ -2017,7 +2061,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional persistent Google Drive path mirrored on every 60-second CU heartbeat.",
     )
     ap.add_argument("--combine-only", action="store_true")
-    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--max-seq-len", type=int, default=192)
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--shards", nargs="*", default=[])

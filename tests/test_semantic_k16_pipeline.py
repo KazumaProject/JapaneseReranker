@@ -213,10 +213,10 @@ def test_colab_notebooks_ast_and_safety_invariants(nb_rel: str) -> None:
         assert "TIER1_TEACHER_REVISIONS" in full_code and "TIER2_TEACHER_REVISIONS" in full_code
         assert "--teacher-revisions" in full_code and "--tier2-teacher-revisions" in full_code
         assert "--cu-ledger-backup-path" in full_code
-        assert "TOTAL_DISTILL_CU_BUDGET = 900.0" in full_code
+        assert "TOTAL_DISTILL_CU_BUDGET = 1200.0" in full_code
     else:
         assert "--distill-cu-ledger-backup" in full_code
-        assert "380.0" in full_code and "570.0" in full_code
+        assert "TRAIN_CU_BUDGET = 0.0" in full_code
 
 
 def test_run_semantic_k16_train_imports_and_configs() -> None:
@@ -441,33 +441,49 @@ def test_global_4_teacher_cu_budget_cannot_exceed_ceiling_across_restarts(tmp_pa
 
     ledger = tmp_path / "cu_ledger.json"
     plan = [
-        (1, "t1_qwen14b", 10000),
-        (1, "t1_llmjp13b", 10000),
-        (2, "t2_qwen7b", 10000),
-        (2, "t2_llmjp3b", 10000),
+        (1, "t1_qwen14b", 1_766_647),
+        (1, "t1_llmjp13b", 1_766_647),
+        (2, "t2_qwen7b", 1_428_576),
+        (2, "t2_llmjp3b", 1_428_576),
     ]
     tracker = GlobalDistillCUBudgetTracker(
-        total_budget_cu=950.0,
-        cu_per_hour=15.0,
+        total_budget_cu=1200.0,
+        cu_per_hour=13.0,
         teacher_plan=plan,
         ledger_path=ledger,
     )
-    # Slow measured rate on teacher #1: 100 rows in 200s = 0.5 rows/s
-    # Single teacher would project ~83 CU, but ALL 4 teachers together project > 950 CU -> MUST ABORT!
-    with pytest.raises(RuntimeError, match="GLOBAL distillation CU budget guard tripped"):
-        tracker.record_shard_and_check(slug="t1_qwen14b", rows_scored=100, elapsed_sec=10000.0)
+    # 1) Unmeasured 0/138 shards (reproduces 1e2c2b1 A100 40GB failure: spent=2.81 CU) MUST NOT abort on speculation!
+    tracker.record_overhead(778.0)  # ~2.81 CU
+    pre_summary = tracker.check_budget()
+    assert pre_summary["spent_total_cu"] == pytest.approx(2.81, abs=0.05)
 
-    # Ledger must persist actual spent CU across Colab restarts!
+    # 2) Slow temporary rate (projected > 1200 CU, actual spent ~36 CU << 1200 CU) logs telemetry ONLY, NEVER aborts!
+    mid_summary = tracker.record_shard_and_check(slug="t1_qwen14b", rows_scored=100, elapsed_sec=10000.0)
+    assert mid_summary["spent_total_cu"] < 50.0
+    assert mid_summary["projected_total_all_teachers_cu"] > 1200.0
+
+    # 3) Ledger persists actual spent CU across Colab restarts and HARD-ABORTS when ACTUAL spent > limit!
     assert ledger.is_file()
     tracker_restarted = GlobalDistillCUBudgetTracker(
-        total_budget_cu=40.0,
-        cu_per_hour=15.0,
+        total_budget_cu=35.0,
+        cu_per_hour=13.0,
         teacher_plan=[(1, "t1_qwen14b", 0), (1, "t1_llmjp13b", 0), (2, "t2_qwen7b", 0), (2, "t2_llmjp3b", 0)],
         ledger_path=ledger,
     )
-    assert tracker_restarted.total_spent_cu() > 40.0
+    assert tracker_restarted.total_spent_cu() > 35.0
     with pytest.raises(RuntimeError, match="GLOBAL distillation CU budget exceeded"):
         tracker_restarted.check_budget()
+
+    # 4) Global 2,000 CU project ceiling still hard-aborts even when phase cap total_budget_cu=0 (disabled)!
+    tracker_proj = GlobalDistillCUBudgetTracker(
+        total_budget_cu=0.0,
+        cu_per_hour=13.0,
+        teacher_plan=[(1, "t1_qwen14b", 0)],
+        ledger_path=ledger,
+        project_total_ceiling_cu=35.0,
+    )
+    with pytest.raises(RuntimeError, match="GLOBAL 2,000 CU project ceiling exceeded"):
+        tracker_proj.check_budget()
 
 
 def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_path: Path) -> None:
@@ -1002,7 +1018,7 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     )
     assert not dec_forged_hold["staging_upload_allowed"] and "holdout_gate_failed" in dec_forged_hold["production_blockers"]
 
-    # 5) TrainingCUBudgetTracker enforces in-stage projected remaining CU + global 2000 CU ceiling + corrupted ledger fail
+    # 5) TrainingCUBudgetTracker enforces ACTUAL spent tier & global 2000 CU ceiling (no speculative projection aborts!)
     bad_ledger = tmp_path / "corrupt_ledger.json"
     bad_ledger.write_text("{truncated", encoding="utf-8")
     with pytest.raises(ValueError, match="Corrupted training CU ledger"):
@@ -1011,9 +1027,11 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     tr_ledger = tmp_path / "train_ledger.json"
     tr = TrainingCUBudgetTracker(tr_ledger, budget_cu=400.0, cu_per_hour=15.0, external_project_spent_cu=1700.0, project_total_ceiling_cu=2000.0)
     cb = tr.make_step_cb("stage2", start_step=0)
-    # 100 steps took 36000s (150 CU), remaining 900 steps project 1350 CU -> trips tier & global 2000 CU ceiling!
-    with pytest.raises(RuntimeError, match="CU budget"):
-        cb(100, 1000, 36000.0)
+    # 100 steps took 36000s = 150 CU actual spent -> actual global = 1850 CU <= 2000 CU (does NOT abort on projection!)
+    cb(100, 1000, 36000.0)
+    # Next 100 steps took 40000s = +166.7 CU -> actual global = 2016.7 CU > 2000 CU -> MUST HARD-ABORT!
+    with pytest.raises(RuntimeError, match="GLOBAL 2,000 CU project ceiling exceeded"):
+        cb(200, 1000, 40000.0)
 
     # 6) evaluate_gguf_gate exercises real verify_gguf_file import & kwargs (fails cleanly on invalid GGUF bytes, never ImportError)
     from python.eval.release_gate import evaluate_gguf_gate
@@ -1489,19 +1507,19 @@ def test_v43_pinned_revisions_gpu_sku_cu_clamping_and_drive_backup_merge(
     summary_h100 = t_h100.check_budget(active_slug="t1_qwen")
     assert summary_h100["projected_total_all_teachers_cu"] < 400.0
 
-    # Round #7: Startup/warmup overhead (is_overhead=True) & <50 steps do NOT cause false projection blowup!
+    # Round #7 + v4.8: Startup/warmup overhead & slow projection do NOT false-abort; actual spend > limit DOES abort!
     tr_startup = TrainingCUBudgetTracker(tmp_path / "startup_tr.json", budget_cu=380.0, cu_per_hour=15.5)
     cb_s = tr_startup.make_step_cb("stage1_5", start_step=0)
-    # 120s setup + 70s first-step CUDA compile + 60s on steps 2..15: would have blown up to >3,000 CU before!
     cb_s(0, 31392, 120.0, is_overhead=True)
     cb_s(1, 31392, 70.0, is_overhead=True)
     cb_s(15, 31392, 60.0)
     assert tr_startup.total_spent_cu() > 0.0  # Overhead IS billed to actual spent CU!
-    # Steady-state steps 16..65 taking 25s total (0.5s/step -> 31,327 * 0.5s = 4.35h = 67.4 CU < 380 CU) -> passes!
     cb_s(65, 31392, 25.0)
-    # Slow steady-state stall at step 120 (55 steps took 5,000s -> projects > 380 CU) -> MUST trip!
-    with pytest.raises(RuntimeError, match="Training CU budget guard tripped"):
-        cb_s(120, 31392, 5000.0)
+    # Momentary slowdown (5,000s = 21.5 CU actual, projected > 380 CU) logs warning ONLY, does NOT false-abort!
+    cb_s(120, 31392, 5000.0)
+    # Actual spend exceeding 380 CU hard limit -> MUST abort!
+    with pytest.raises(RuntimeError, match="Training CU budget exceeded"):
+        cb_s(200, 31392, 90000.0)
 
     # 3) _read_external_project_cu takes max(HF/local ledger, Google Drive 60s heartbeat backup ledger)
     fake_ds = tmp_path / "ds"
@@ -3070,6 +3088,278 @@ def test_v47_content_sha256_dataset_binding_blocks_same_size_swaps_and_stale_com
         stripped_s3_fp, expected_cand_dir=s3_dir, require_dataset_sha256=True
     )
     assert not ok_req_s3 and err_req_s3 == "missing_val_dataset_sha256"
+
+
+def test_v48_2level_lcp_parity_oom_recovery_vram_budget_and_concurrent_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies v4.8 distillation optimizations:
+    1. 2-level LCP prefix-shared scoring + individual suffix length-sorting + batched fast tokenization +
+       chunked lm_head matches full-forward score_candidates_with_teacher_model to < 1e-4 on BOTH
+       LlamaForCausalLM and Qwen2ForCausalLM even with max_suffix_batch=2 (proving pref_pkv immutability!).
+    2. Automatic CUDA OOM backoff recovers cleanly on suffix-chunk OOM and prefix-chunk OOM with identical
+       scores and zero KV-cache leaks.
+    3. Dynamic VRAM budget accurately accounts for llm-jp-3-13b MHA (800 KB/tok) vs Qwen2.5-14B GQA (192 KB/tok).
+    4. Multi-shard concurrent raw download + single-column distill_tier preflight completes cleanly without
+       decoding full rows when no cached score shards exist.
+    """
+    from types import SimpleNamespace
+    import weakref
+    from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+    import python.train.distill_hf_shards as dmod
+    import python.train.precompute_teacher as pmod
+
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
+
+    # Mix of: same plen with wildly different intra-record & cross-record suffix lengths,
+    # different plen, empty left fallback, single-candidate fallback, and long-left trim!
+    records = [
+        {
+            "left": "この先生はこのライブをする。このライブをする。",
+            "right": "をする。",
+            "candidates": ["ライブ変換", "ライブ返還", "変換", "この先生はライブ変換をする。", "。"],
+        },
+        {
+            "left": "この先生はこのライブをする。このライブをする。",
+            "right": "",
+            "candidates": ["変換", "ライブ返還をする。変換", "返還"],
+        },
+        {
+            "left": "この先生はこのライブをする。",
+            "right": "をする。",
+            "candidates": ["ライブ変換", "返還", "生き残る"],
+        },
+        {
+            "left": "",
+            "right": "をする。",
+            "candidates": ["ライブ変換", "変換", "。"],
+        },
+        {
+            "left": "",
+            "right": "",
+            "candidates": ["を"],
+        },
+    ]
+
+    for cls, cfg in (
+        (
+            LlamaForCausalLM,
+            LlamaConfig(
+                vocab_size=21,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=192,
+                tie_word_embeddings=True,
+            ),
+        ),
+        (
+            Qwen2ForCausalLM,
+            Qwen2Config(
+                vocab_size=21,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=192,
+                tie_word_embeddings=True,
+            ),
+        ),
+    ):
+        torch.manual_seed(99)
+        model = cls(cfg).eval()
+        ref_scores = pmod.score_candidates_with_teacher_model(
+            model, tok, records, device=torch.device("cpu"), dtype=torch.float32, max_seq_len=64
+        )
+        # Force multiple suffix sub-chunks per shared pref_pkv (max_suffix_batch=2) to prove pref_pkv isn't mutated!
+        lcp_scores = pmod.score_candidates_lcp_prefix_shared(
+            model,
+            tok,
+            records,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            max_seq_len=64,
+            min_shared_prefix=3,
+            max_suffix_batch=2,
+        )
+        assert len(ref_scores) == len(lcp_scores) == len(records)
+        for r_ref, r_lcp in zip(ref_scores, lcp_scores, strict=True):
+            assert len(r_ref) == len(r_lcp)
+            for a, b in zip(r_ref, r_lcp, strict=True):
+                assert abs(a - b) < 1e-4, f"{cls.__name__} 2-level LCP parity mismatch: ref={a} vs lcp={b}"
+
+    # 2) Simulated CUDA OOM recovery on suffix sub-chunk + WeakRef check that DynamicCache isn't leaked!
+    torch.manual_seed(11)
+    oom_model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=21,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=192,
+            tie_word_embeddings=True,
+        )
+    ).eval()
+    expected_oom = pmod.score_candidates_with_teacher_model(
+        oom_model, tok, records, device=torch.device("cpu"), dtype=torch.float32, max_seq_len=64
+    )
+    orig_suf_runner = pmod._run_lcp_suffix_chunk
+    orig_pref_runner = pmod._run_lcp_prefix_chunk
+    pkv_refs: list[weakref.ref] = []
+    oom_injected = {"suf": 0, "pref": 0}
+
+    def _tracked_pref(base_model, pref_ids_cpu, **kwargs):
+        if int(pref_ids_cpu.shape[0]) > 1 and oom_injected["pref"] == 0:
+            oom_injected["pref"] += 1
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+        pkv = orig_pref_runner(base_model, pref_ids_cpu, **kwargs)
+        pkv_refs.append(weakref.ref(pkv))
+        return pkv
+
+    def _flaky_suf(base_model, lm_head, pref_pkv, suf_ids_cpu, suf_active_cpu, rec_map_list, **kwargs):
+        if int(suf_ids_cpu.shape[0]) > 2 and oom_injected["suf"] == 0:
+            oom_injected["suf"] += 1
+            raise RuntimeError("CUDA out of memory. Tried to allocate 4.00 GiB")
+        return orig_suf_runner(base_model, lm_head, pref_pkv, suf_ids_cpu, suf_active_cpu, rec_map_list, **kwargs)
+
+    monkeypatch.setattr(pmod, "_run_lcp_prefix_chunk", _tracked_pref)
+    monkeypatch.setattr(pmod, "_run_lcp_suffix_chunk", _flaky_suf)
+    recovered = pmod.score_candidates_lcp_prefix_shared(
+        oom_model,
+        tok,
+        records,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        max_seq_len=64,
+        min_shared_prefix=3,
+        max_suffix_batch=16,
+    )
+    assert oom_injected["pref"] == 1 and oom_injected["suf"] == 1
+    for r_ref, r_rec in zip(expected_oom, recovered, strict=True):
+        for a, b in zip(r_ref, r_rec, strict=True):
+            assert abs(a - b) < 1e-4
+    import gc as _gc
+    _gc.collect()
+    assert pkv_refs and all(ref() is None for ref in pkv_refs), "DynamicCache pref_pkv leaked after LCP scoring!"
+
+    # 3) Dynamic KV-cache byte calculation & sliding-window guard (Round #17 HIGH #1)
+    qwen14_fake = SimpleNamespace(
+        config=SimpleNamespace(
+            num_hidden_layers=48,
+            num_attention_heads=40,
+            num_key_value_heads=8,
+            hidden_size=5120,
+            use_sliding_window=False,
+            sliding_window=131072,
+        )
+    )
+    llmjp13_fake = SimpleNamespace(
+        config=SimpleNamespace(
+            num_hidden_layers=40,
+            num_attention_heads=40,
+            num_key_value_heads=40,
+            hidden_size=5120,
+        )
+    )
+    assert pmod._estimate_kv_bytes_per_token(qwen14_fake, torch.bfloat16) == 192 * 1024
+    assert pmod._estimate_kv_bytes_per_token(llmjp13_fake, torch.bfloat16) == 800 * 1024
+    assert not pmod._has_active_sliding_window(qwen14_fake)
+    assert not pmod._has_active_sliding_window(llmjp13_fake)
+
+    torch.manual_seed(77)
+    sw_model = Qwen2ForCausalLM(
+        Qwen2Config(
+            vocab_size=21,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=192,
+            tie_word_embeddings=True,
+            use_sliding_window=True,
+            sliding_window=8,
+            max_window_layers=0,
+        )
+    ).eval()
+    assert pmod._has_active_sliding_window(sw_model)
+    sw_ref = pmod.score_candidates_with_teacher_model(
+        sw_model, tok, records, device=torch.device("cpu"), dtype=torch.float32, max_seq_len=64
+    )
+    sw_lcp = pmod.score_candidates_lcp_prefix_shared(
+        sw_model, tok, records, device=torch.device("cpu"), dtype=torch.float32, max_seq_len=64, min_shared_prefix=3
+    )
+    for r_ref, r_sw in zip(sw_ref, sw_lcp, strict=True):
+        for a, b in zip(r_ref, r_sw, strict=True):
+            assert abs(a - b) < 1e-4, f"Sliding-window fallback mismatch: ref={a} vs lcp={b}"
+
+    # 4) Concurrent multi-shard raw download + single-column distill_tier preflight
+    raw_dir = tmp_path / "multi_raw" / "stage2_k16_raw"
+    raw_dir.mkdir(parents=True)
+    shard_paths: dict[str, Path] = {}
+    for s_idx in range(3):
+        name = f"shard_{s_idx:03d}.parquet"
+        fp = raw_dir / name
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "style": "",
+                        "left": "赤い",
+                        "right": "を食べる",
+                        "reading": "りんご",
+                        "candidates": ["林檎", "りんご"],
+                        "label": 0,
+                        "viterbi_costs": [1000.0, 1500.0],
+                        "pillar": "general_k16",
+                        "distill_tier": 1 if s_idx < 2 else 2,
+                        "is_noisy": False,
+                        "style_alt_indices": [],
+                        "teacher_tier_weight": 1.0,
+                    }
+                ]
+            ),
+            fp,
+        )
+        shard_paths[f"stage2_k16_raw/{name}"] = fp
+
+    class _MultiFakeApi:
+        def list_repo_files(self, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            return sorted(shard_paths.keys())
+
+    monkeypatch.setattr(dmod, "HfApi", _MultiFakeApi)
+    monkeypatch.setattr(dmod, "hf_hub_download", lambda **kwargs: str(shard_paths[kwargs["filename"]]))
+    monkeypatch.setattr(dmod, "_load_teacher", lambda *args, **kwargs: (object(), object()))
+    monkeypatch.setattr(dmod, "score_candidates_lcp_prefix_shared", lambda m, t, recs, **kw: [[-0.5, -1.5] for _ in recs])
+
+    t1_d = tmp_path / "t1_multi"
+    t2_d = tmp_path / "t2_multi"
+    t1_d.mkdir()
+    t2_d.mkdir()
+    done_multi = dmod.run_hf_shard_distillation(
+        hf_repo="dummy/multi",
+        work_dir=tmp_path / "multi_work",
+        teacher_models=[str(t1_d)],
+        teacher_weights=[1.0],
+        teacher_temps=[1.5],
+        tier2_teacher_models=[str(t2_d)],
+        tier2_teacher_weights=[1.0],
+        tier2_teacher_temps=[1.6],
+        device_name="cpu",
+        dry_run_no_upload=True,
+        cu_budget_guard=1200.0,
+        evict_teacher_cache=False,
+        heartbeat_sec=0.0,
+    )
+    assert len(done_multi) == 3
+
 
 
 

@@ -117,7 +117,7 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.20,
         "stage1_5_weight_decay": 0.05,
-        "default_cu_budget": 380.0,
+        "default_cu_budget": 0.0,
         "export_tier": "xsmall",
     },
     "small": {
@@ -130,7 +130,7 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.15,
         "stage1_5_weight_decay": 0.05,
-        "default_cu_budget": 570.0,
+        "default_cu_budget": 0.0,
         "export_tier": "small",
     },
 }
@@ -284,30 +284,35 @@ class TrainingCUBudgetTracker:
         return _cb
 
     def check(self, *, context: str = "", projected_remaining_cu: float = 0.0) -> None:
+        """Enforce hard ACTUAL-SPENT CU ceilings only; log projected remaining CU as informational telemetry."""
         with self._lock:
             spent = sum(self.spent_by_stage.values())
-            proj_tier = spent + max(projected_remaining_cu, 0.0)
-            proj_global = self.external_project_spent_cu + proj_tier
+            actual_global = self.external_project_spent_cu + spent
+            proj_rem = max(projected_remaining_cu, 0.0)
+            proj_tier = spent + proj_rem
+            proj_global = actual_global + proj_rem
+        tier_lim_str = f"{self.budget_cu:.1f} CU" if self.budget_cu > 0.0 else "disabled"
         print(
-            f"[train-cu-budget] ({context}) tier_spent={spent:.2f} + rem={projected_remaining_cu:.2f} = "
-            f"{proj_tier:.2f}/{self.budget_cu:.1f} CU | "
-            f"global_project={proj_global:.2f}/{self.project_total_ceiling_cu:.1f} CU",
+            f"[train-cu-budget] ({context}) tier_spent={spent:.2f} CU (tier_limit={tier_lim_str}) | "
+            f"global_actual={actual_global:.2f}/{self.project_total_ceiling_cu:.1f} CU | "
+            f"est_rem={proj_rem:.2f} CU (est_global={proj_global:.2f} CU)",
             flush=True,
         )
-        if self.budget_cu > 0.0:
-            if spent > self.budget_cu:
-                raise CUBudgetExceededError(
-                    f"Training CU budget exceeded at {context}: actual spent {spent:.2f} CU > tier limit {self.budget_cu:.1f} CU."
-                )
-            if proj_tier > self.budget_cu:
-                raise CUBudgetExceededError(
-                    f"Training CU budget guard tripped at {context}: projected {proj_tier:.2f} CU > tier limit {self.budget_cu:.1f} CU."
-                )
-        if self.project_total_ceiling_cu > 0.0 and proj_global > self.project_total_ceiling_cu:
+        if self.budget_cu > 0.0 and spent > self.budget_cu:
             raise CUBudgetExceededError(
-                f"GLOBAL 2,000 CU project ceiling tripped at {context}: "
-                f"external({self.external_project_spent_cu:.1f}) + tier_proj({proj_tier:.1f}) = "
-                f"{proj_global:.1f} CU > {self.project_total_ceiling_cu:.1f} CU."
+                f"Training CU budget exceeded at {context}: actual spent {spent:.2f} CU > tier limit {self.budget_cu:.1f} CU."
+            )
+        if self.project_total_ceiling_cu > 0.0 and actual_global > self.project_total_ceiling_cu:
+            raise CUBudgetExceededError(
+                f"GLOBAL 2,000 CU project ceiling exceeded at {context}: "
+                f"external({self.external_project_spent_cu:.2f}) + tier({spent:.2f}) = "
+                f"{actual_global:.2f} CU > {self.project_total_ceiling_cu:.1f} CU."
+            )
+        if proj_rem > 0.0 and self.project_total_ceiling_cu > 0.0 and proj_global > self.project_total_ceiling_cu:
+            print(
+                f"[train-cu-budget] NOTE (info only): estimated total {proj_global:.1f} CU > "
+                f"project ceiling {self.project_total_ceiling_cu:.1f} CU (hard stop triggers only on actual spent CU).",
+                flush=True,
             )
 
     def _save(self) -> None:
@@ -2380,7 +2385,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cpp-cli", type=Path, default=None, help="Path to ime_reranker_cli for post-quantization GGUF accuracy check.")
     ap.add_argument("--pixel-bench-report", type=Path, default=None, help="Verified Pixel hardware K=5/K=16 latency & RSS JSON report.")
     ap.add_argument("--pixel-target-quant", choices=("q4_k_m", "q8_0"), default="q4_k_m")
-    ap.add_argument("--cu-budget-guard", type=float, default=None, help="Cumulative CU ceiling for this tier run (default: xsmall=380, small=570).")
+    ap.add_argument("--cu-budget-guard", type=float, default=None, help="Optional per-tier actual-spent CU cap (default: 0.0 = governed directly by --project-cu-ceiling 2000.0).")
     ap.add_argument("--project-cu-ceiling", type=float, default=PROJECT_TOTAL_CU_CEILING)
     ap.add_argument("--cu-per-hour", type=float, default=None, help="Optional explicit CU/h (default auto-detects conservative GPU SKU rate; never under-bills faster GPUs).")
     ap.add_argument("--distill-cu-ledger-backup", type=Path, default=None, help="Optional Google Drive backup path for distillation 60s heartbeat CU ledger.")
