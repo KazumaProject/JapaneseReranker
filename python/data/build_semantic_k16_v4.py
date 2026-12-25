@@ -72,6 +72,11 @@ from python.data.build_semantic_k16_vnext import (
 import re as _re
 
 _SPACE_LIST_CHUNK_RE = _re.compile(r"(?:\S+\s+){4,}")
+_PUNCT_SPACE_RE = _re.compile(r"[。、！？!?…・「」『』（）()\[\]【】《》〈〉,:;.\-\s　]+")
+
+
+def _has_min_ctx(lc: str, rc: str, min_chars: int = 3) -> bool:
+    return len(_PUNCT_SPACE_RE.sub("", lc + rc)) >= min_chars
 from python.data.converters.base import is_valid_hiragana_reading
 from python.data.generate_fim import DEFAULT_MIN_LEAK_MATCH_CHARS
 from python.data.generate_v6_generalization import (
@@ -1003,7 +1008,7 @@ def run_pass0_val(
             ):
                 continue
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.40, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             rows_hs.append(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="sense_contrast_k16", distill_tier=1))
             selected_sources.append(f"{left}{gold}{right}")
@@ -1019,7 +1024,7 @@ def run_pass0_val(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             rows_gen.append(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="homophone_zipf_k16", distill_tier=1))
             selected_sources.append(f"{left}{gold}{right}")
@@ -1087,7 +1092,7 @@ def run_pass0_val(
             if not any(_KANJI_RE.search(c) for c in cands if c != gold):
                 continue
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             rows_hi.append(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="hiragana_guard_k16", distill_tier=1))
             selected_sources.append(f"{left}{gold}{right}")
@@ -1111,7 +1116,7 @@ def run_pass0_val(
                     cands.append(gold)
                     costs.append(float(costs[0] + pen))
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.50, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             rows_om.append(_make_stage2_row(left=lc, right=rc, reading=nrd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="omission_flick_rescue_k16", distill_tier=1, is_noisy=True))
             selected_sources.append(f"{left}{gold}{right}")
@@ -1123,7 +1128,7 @@ def run_pass0_val(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.50, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             rows_om.append(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="omission_flick_guard_k16", distill_tier=2, is_noisy=False))
             selected_sources.append(f"{left}{gold}{right}")
@@ -1140,7 +1145,7 @@ def run_pass0_val(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.45)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             lbl = cands.index(gold)
             baits = [s for s in find_style_bait_styles(lc, rc, cands, lbl) if s in (STYLE_KANA, STYLE_FORMAL)]
@@ -1155,7 +1160,7 @@ def run_pass0_val(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.45)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             grp = find_canonical_orthography_group(lc, rc, cands, cands.index(gold))
             if grp is not None:
@@ -1933,7 +1938,7 @@ def run_pass2_stage2(
             ):
                 continue
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.40, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             dt = 1 if counts["sense_contrast_k16"] < tier1_caps["sense_contrast_k16"] else 2
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="sense_contrast_k16", distill_tier=dt), "sense_contrast_k16")
@@ -1950,17 +1955,17 @@ def run_pass2_stage2(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.40, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             dt = 1 if counts["homophone_zipf_k16"] < tier1_caps["homophone_zipf_k16"] else 2
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="homophone_zipf_k16", distill_tier=dt), "homophone_zipf_k16")
             rd_counts_b2[rd] += 1
 
-        # Assemble B3 zero_ctx_short_k16
+        # Assemble B3 zero_ctx_short_k16 (strictly 1 unique row per reading: zero duplicates!)
         for _, _, rd, gold in merged["b3_zero"]:
             if b3_rescue_cnt >= b3_rescue_target and b3_protect_cnt >= b3_protect_target:
                 break
-            if seen_b3_rd[rd] >= 12:
+            if seen_b3_rd[rd] >= 1:
                 continue
             hit = k16_lru.get(rd)
             if not hit or gold not in hit[0] or len(hit[0]) < 2:
@@ -2000,7 +2005,7 @@ def run_pass2_stage2(
             if not any(_KANJI_RE.search(c) for c in cands if c != gold):
                 continue
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             dt = 1 if counts["hiragana_guard_k16"] < tier1_caps["hiragana_guard_k16"] else 2
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="hiragana_guard_k16", distill_tier=dt), "hiragana_guard_k16")
@@ -2015,7 +2020,7 @@ def run_pass2_stage2(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="general_prose_k16", distill_tier=2), "general_prose_fresh_k16")
 
@@ -2035,7 +2040,7 @@ def run_pass2_stage2(
                     cands.append(gold)
                     costs.append(float(costs[0] + pen))
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.50, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             dt = 1 if counts["omission_flick_rescue_k16"] < tier1_caps["omission_flick_rescue_k16"] else 2
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=nrd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="omission_flick_rescue_k16", distill_tier=dt, is_noisy=True), "omission_flick_rescue_k16")
@@ -2048,7 +2053,7 @@ def run_pass2_stage2(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.50, w_bidir=0.40)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             _emit_row(_make_stage2_row(left=lc, right=rc, reading=rd, candidates=cands, costs=costs, label=cands.index(gold), style=_choose_safe_non_b7_style(gold, lc, rc, rng), pillar="omission_flick_guard_k16", distill_tier=2, is_noisy=False), "omission_flick_guard_k16")
 
@@ -2061,7 +2066,7 @@ def run_pass2_stage2(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.45)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             lbl = cands.index(gold)
             baits = [s for s in find_style_bait_styles(lc, rc, cands, lbl) if s in (STYLE_KANA, STYLE_FORMAL)]
@@ -2076,7 +2081,7 @@ def run_pass2_stage2(
                 continue
             cands, costs = hit
             lc, rc = _clip_non_empty_context(left, right, rng, w_left=0.45, w_bidir=0.45)
-            if not lc and not rc:
+            if not _has_min_ctx(lc, rc):
                 continue
             grp = find_canonical_orthography_group(lc, rc, cands, cands.index(gold))
             if grp is not None:

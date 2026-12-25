@@ -96,13 +96,16 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
     }
 
     # --- 2. Audit Val & Holdout first (build substring LeakFilter to check Train!) ---
-    def _scan_stage2_dir(d: Path, label_name: str) -> tuple[dict[str, Any], set[str], list[str]]:
+    def _scan_stage2_dir(d: Path, label_name: str) -> tuple[dict[str, Any], set[str], list[str], set[tuple[str, str, str, str]], set[tuple[str, str, str]]]:
         p_counts = Counter()
         tier_counts = Counter()
         issues = Counter()
         b3_readings: set[str] = set()
         full_texts: list[str] = []
         samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        slrr_golds: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+        slrr_cnt = Counter()
+        lrr_set: set[tuple[str, str, str]] = set()
 
         for pf in sorted(d.glob("*.parquet")):
             t = pq.read_table(pf)
@@ -126,6 +129,10 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
                 if any(not c for c in cands) or not all(math.isfinite(float(x)) for x in costs):
                     issues["empty_cand_or_nan_cost"] += 1
                 gold = cands[lbl]
+                slrr_k = (st, lc, rc, rd)
+                slrr_cnt[slrr_k] += 1
+                slrr_golds[slrr_k].add(gold)
+                lrr_set.add((lc, rc, rd))
                 full = f"{lc}{gold}{rc}"
                 full_texts.append(full)
                 if official_lf.is_leaked(full):
@@ -169,6 +176,13 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
                         "tier": tier,
                     }
 
+        dups = sum(c - 1 for c in slrr_cnt.values() if c > 1)
+        confs = sum(1 for gs in slrr_golds.values() if len(gs) > 1)
+        if dups > 0:
+            issues["duplicate_model_input"] = dups
+        if confs > 0:
+            issues["label_conflict"] = confs
+
         return (
             {
                 "name": label_name,
@@ -180,11 +194,13 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
             },
             b3_readings,
             full_texts,
+            set(slrr_cnt.keys()),
+            lrr_set,
         )
 
-    dev_res, dev_b3_rds, dev_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_val", "dev_val")
-    hold_res, hold_b3_rds, hold_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_holdout", "holdout_val")
-    train_res, train_b3_rds, train_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_raw", "train")
+    dev_res, dev_b3_rds, dev_texts, dev_slrr, dev_lrr = _scan_stage2_dir(dataset_dir / "stage2_k16_val", "dev_val")
+    hold_res, hold_b3_rds, hold_texts, hold_slrr, hold_lrr = _scan_stage2_dir(dataset_dir / "stage2_k16_holdout", "holdout_val")
+    train_res, train_b3_rds, train_texts, tr_slrr, tr_lrr = _scan_stage2_dir(dataset_dir / "stage2_k16_raw", "train")
 
     # Cross-split leak checks (FastAhoLeakFilter: exact >=15-char, ~100x faster)
     val_lf = FastAhoLeakFilter(dev_texts + hold_texts, min_match_chars=DEFAULT_MIN_LEAK_MATCH_CHARS)
@@ -225,11 +241,21 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
     ov_td = len(train_b3_rds & dev_b3_rds)
     ov_th = len(train_b3_rds & hold_b3_rds)
     ov_dh = len(dev_b3_rds & hold_b3_rds)
+    ov_lrr_td = len(tr_lrr & dev_lrr)
+    ov_lrr_th = len(tr_lrr & hold_lrr)
+    ov_lrr_dh = len(dev_lrr & hold_lrr)
+    ov_slrr_td = len(tr_slrr & dev_slrr)
+    ov_slrr_th = len(tr_slrr & hold_slrr)
 
     report["cross_split"] = {
         "b3_zero_ctx_train_dev_reading_overlap": ov_td,
         "b3_zero_ctx_train_holdout_reading_overlap": ov_th,
         "b3_zero_ctx_dev_holdout_reading_overlap": ov_dh,
+        "train_dev_slrr_overlap": ov_slrr_td,
+        "train_holdout_slrr_overlap": ov_slrr_th,
+        "train_dev_lrr_overlap": ov_lrr_td,
+        "train_holdout_lrr_overlap": ov_lrr_th,
+        "dev_holdout_lrr_overlap": ov_lrr_dh,
         "stage1_5_val_substring_leaks": s15_val_leak,
         "stage2_train_val_substring_leaks": s2_val_leak,
     }
@@ -253,6 +279,7 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
     _chk(s15_val_leak == 0, f"Stage1.5 vs Val substring leaks={s15_val_leak}")
     _chk(s2_val_leak == 0, f"Stage2 Train vs Val substring leaks={s2_val_leak}")
     _chk(ov_td == 0 and ov_th == 0 and ov_dh == 0, f"B3 zero-ctx reading overlap td={ov_td} th={ov_th} dh={ov_dh}")
+    _chk(ov_slrr_td == 0 and ov_slrr_th == 0 and ov_lrr_td == 0 and ov_lrr_th == 0 and ov_lrr_dh == 0, f"Exact/LRR cross-split overlap td={ov_lrr_td} th={ov_lrr_th} dh={ov_lrr_dh}")
     for res in (train_res, dev_res, hold_res):
         for ik, iv in res["issues"].items():
             _chk(iv == 0, f"{res['name']} issue {ik}={iv}")
