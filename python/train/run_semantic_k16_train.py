@@ -46,7 +46,9 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 from python.eval.release_gate import (
     _clear_accelerator_cache,
+    _reject_json_constant,
     check_pixel_device_gate,
+    compute_checkpoint_fingerprint,
     evaluate_gguf_gate,
     evaluate_holdout_gate,
     evaluate_release_decision,
@@ -55,6 +57,9 @@ from python.eval.release_gate import (
     run_official_benchmark_gate,
     slice_rows_to_k,
     summarize_paired_slices,
+    validate_stage1_5_gate_report,
+    validate_wise_ft_report,
+    verify_checkpoint_fingerprint,
 )
 from python.eval.validation import Row, load_rows
 from python.tokenizer.train_tokenizer import load_tokenizer
@@ -732,12 +737,17 @@ def _evaluate_checkpoint_k16_and_k5(
 def verify_stage1_5_resume_gate(
     s15_out: Path,
     *,
+    expected_base_model_dir: Path | None = None,
     allow_gate_bypass_for_smoke: bool = False,
 ) -> tuple[dict[str, Any], Path]:
-    """Fail-closed Stage 1.5 resume verification before allowing Stage 2 to run.
+    """Fail-closed Stage 1.5 resume verification with strict K16/K5 schema + SHA-256 weight binding.
 
-    Refuses to proceed into Stage 2 if ``STAGE1_5_DONE`` exists without a valid, passing
-    ``stage1_5_gate.json`` report and a matching verified checkpoint inside ``s15_out``.
+    Refuses to proceed into Stage 2 if ``STAGE1_5_DONE`` exists without:
+      1. Valid, non-empty K=16 & K=5 paired metrics matching recomputed ``evaluate_stage1_5_gate``.
+      2. Exact ``SELECTED_CKPT`` match constrained inside ``s15_out``.
+      3. Cryptographic SHA-256 verification of ``config.json``, weight files, and tokenizer files on disk
+         (blocks weight replacement even when the directory path is unchanged!).
+      4. Matching ``base_model_sha256`` when ``expected_base_model_dir`` is supplied.
     """
     gate_json_path = s15_out / "stage1_5_gate.json"
     if not gate_json_path.is_file():
@@ -746,27 +756,21 @@ def verify_stage1_5_resume_gate(
             f"{gate_json_path} is MISSING. Delete STAGE1_5_DONE and re-run Stage 1.5 evaluation."
         )
     try:
-        s15_gate_report = json.loads(gate_json_path.read_text(encoding="utf-8"))
+        s15_gate_report = json.loads(
+            gate_json_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
     except Exception as exc:
         raise RuntimeError(
             f"Refusing to resume into Stage 2: corrupted {gate_json_path}: {exc}"
         ) from exc
 
-    if (
-        not isinstance(s15_gate_report, dict)
-        or not isinstance(s15_gate_report.get("k16"), dict)
-        or not isinstance(s15_gate_report.get("k5"), dict)
-    ):
+    metric_errs = validate_stage1_5_gate_report(
+        s15_gate_report, allow_failed_for_smoke=allow_gate_bypass_for_smoke
+    )
+    if metric_errs:
         raise RuntimeError(
-            f"Refusing to resume into Stage 2: {gate_json_path} is missing required k16/k5 evaluation metrics."
-        )
-
-    if not allow_gate_bypass_for_smoke and (
-        s15_gate_report.get("passed") is not True or bool(s15_gate_report.get("failures"))
-    ):
-        raise RuntimeError(
-            f"Refusing to resume into Stage 2: saved {gate_json_path} has passed={s15_gate_report.get('passed')!r}, "
-            f"failures={s15_gate_report.get('failures')!r}."
+            f"Refusing to resume into Stage 2: invalid or failed Stage 1.5 metrics in {gate_json_path}: "
+            f"{'; '.join(metric_errs)}"
         )
 
     eval_ckpt = s15_gate_report.get("evaluated_checkpoint")
@@ -797,58 +801,111 @@ def verify_stage1_5_resume_gate(
         raise RuntimeError(
             f"Refusing to resume into Stage 2: SELECTED_CKPT ({cand_init}) points outside Stage 1.5 dir ({s15_out})."
         )
-    has_weights = (cand_init / "model.safetensors").is_file() or (cand_init / "pytorch_model.bin").is_file()
-    if not (cand_init / "config.json").is_file() or not has_weights:
+
+    # Cryptographic SHA-256 verification of the actual checkpoint weights/config on disk!
+    ok_fp, fp_err = verify_checkpoint_fingerprint(
+        cand_init,
+        expected_sha256=s15_gate_report.get("evaluated_checkpoint_sha256"),
+        expected_files=s15_gate_report.get("evaluated_checkpoint_files"),
+    )
+    if not ok_fp:
         raise RuntimeError(
-            f"Refusing to resume into Stage 2: selected Stage 1.5 checkpoint {cand_init} is incomplete "
-            f"(missing config.json or weights)."
+            f"Refusing to resume into Stage 2: Stage 1.5 checkpoint {cand_init} failed SHA-256 integrity binding "
+            f"against {gate_json_path}: {fp_err}"
         )
+
+    if expected_base_model_dir is not None:
+        ok_base, base_err = verify_checkpoint_fingerprint(
+            expected_base_model_dir, expected_sha256=s15_gate_report.get("base_model_sha256")
+        )
+        if not ok_base:
+            raise RuntimeError(
+                f"Refusing to resume into Stage 2: Base V6 checkpoint {expected_base_model_dir} no longer matches "
+                f"stage1_5_gate.json base_model_sha256: {base_err}"
+            )
+
     return s15_gate_report, cand_init
 
 
 def verify_stage3_resume_gate(
     merged_dir: Path,
     *,
+    expected_ft_model_dir: Path | None = None,
+    expected_base_model_dir: Path | None = None,
+    expected_stage1_5_model_dir: Path | None = None,
     allow_gate_bypass_for_smoke: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Fail-closed Stage 3 WiSE-FT resume verification when STAGE3_DONE exists."""
+    """Fail-closed Stage 3 WiSE-FT resume verification with metric recomputation + SHA-256 weight binding."""
     report_path = merged_dir / "wise_ft_sweep_report.json"
     if not report_path.is_file():
         raise RuntimeError(
             f"Refusing to resume Stage 3: {merged_dir / 'STAGE3_DONE'} exists but {report_path} is MISSING."
         )
     try:
-        wise_report = json.loads(report_path.read_text(encoding="utf-8"))
+        wise_report = json.loads(
+            report_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
     except Exception as exc:
         raise RuntimeError(f"Refusing to resume Stage 3: corrupted {report_path}: {exc}") from exc
 
     if not isinstance(wise_report, dict):
         raise RuntimeError(f"Refusing to resume Stage 3: {report_path} root must be a JSON object.")
 
-    has_weights = (merged_dir / "model.safetensors").is_file() or (merged_dir / "pytorch_model.bin").is_file()
-    if not (merged_dir / "config.json").is_file() or not has_weights:
+    # Cryptographically verify merged checkpoint weights/config/tokenizer on disk!
+    ok_merged, merged_err = verify_checkpoint_fingerprint(
+        merged_dir,
+        expected_sha256=wise_report.get("merged_checkpoint_sha256"),
+        expected_files=wise_report.get("merged_checkpoint_files"),
+    )
+    if not ok_merged:
         raise RuntimeError(
-            f"Refusing to resume Stage 3: merged checkpoint {merged_dir} is incomplete (missing config.json or weights)."
+            f"Refusing to resume Stage 3: merged checkpoint {merged_dir} failed SHA-256 integrity binding "
+            f"against {report_path}: {merged_err}"
         )
 
-    elig_cnt = wise_report.get("eligible_count")
-    selected = wise_report.get("selected")
-    strict_ok = (
-        wise_report.get("gate_passed") is True
-        and isinstance(elig_cnt, int)
-        and not isinstance(elig_cnt, bool)
-        and elig_cnt >= 1
-        and isinstance(selected, dict)
-        and selected.get("eligible") is True
-    )
+    if expected_ft_model_dir is not None:
+        ok_ft, ft_err = verify_checkpoint_fingerprint(
+            expected_ft_model_dir, expected_sha256=wise_report.get("ft_source_checkpoint_sha256")
+        )
+        if not ok_ft:
+            raise RuntimeError(
+                f"Refusing to resume Stage 3: Stage 2 source checkpoint {expected_ft_model_dir} no longer matches "
+                f"wise_ft_sweep_report.json ft_source_checkpoint_sha256: {ft_err}"
+            )
+
+    if expected_base_model_dir is not None:
+        ok_base, base_err = verify_checkpoint_fingerprint(
+            expected_base_model_dir, expected_sha256=wise_report.get("base_model_sha256")
+        )
+        if not ok_base:
+            raise RuntimeError(
+                f"Refusing to resume Stage 3: Base V6 checkpoint {expected_base_model_dir} no longer matches "
+                f"wise_ft_sweep_report.json base_model_sha256: {base_err}"
+            )
+
+    if expected_stage1_5_model_dir is not None:
+        ok_s15, s15_err = verify_checkpoint_fingerprint(
+            expected_stage1_5_model_dir, expected_sha256=wise_report.get("stage1_5_anchor_sha256")
+        )
+        if not ok_s15:
+            raise RuntimeError(
+                f"Refusing to resume Stage 3: Stage 1.5 anchor {expected_stage1_5_model_dir} no longer matches "
+                f"wise_ft_sweep_report.json stage1_5_anchor_sha256: {s15_err}"
+            )
+
+    strict_errs = validate_wise_ft_report(wise_report, allow_failed_for_smoke=False)
+    strict_ok = len(strict_errs) == 0
     if not strict_ok:
         if not allow_gate_bypass_for_smoke:
             raise RuntimeError(
-                f"Refusing to resume Stage 3: {report_path} failed strict integrity check "
-                f"(gate_passed={wise_report.get('gate_passed')!r}, eligible_count={elig_cnt!r})."
+                f"Refusing to resume Stage 3: {report_path} failed strict metric/eligibility recomputation: "
+                f"{'; '.join(strict_errs)}"
             )
-        if not isinstance(selected, dict):
-            raise RuntimeError(f"Refusing to resume Stage 3: {report_path} missing selected candidate.")
+        smoke_errs = validate_wise_ft_report(wise_report, allow_failed_for_smoke=True)
+        if smoke_errs:
+            raise RuntimeError(
+                f"Refusing to resume Stage 3 (smoke): {report_path} has malformed metrics: {'; '.join(smoke_errs)}"
+            )
     return wise_report, strict_ok
 
 
@@ -959,6 +1016,8 @@ def _run_wise_ft_gpu_sweep(
                     "k5_fused_net": m5["fused_net"],
                     "k5_pure_net": m5["pure_net"],
                     "slices": m16["slices"],
+                    "k16": m16,
+                    "k5": m5,
                 }
                 sweep_records.append(rec)
                 print(
@@ -1012,12 +1071,25 @@ def _run_wise_ft_gpu_sweep(
     del winner, anchor_lookup, anchors, base_cpu, ft_cpu
     _clear_accelerator_cache(device)
 
+    merged_fp = compute_checkpoint_fingerprint(out_dir)
+    ft_fp = compute_checkpoint_fingerprint(ft_model_dir)
+    base_fp = compute_checkpoint_fingerprint(base_model_dir)
+    s15_anchor_sha = (
+        compute_checkpoint_fingerprint(stage1_5_model_dir)["checkpoint_sha256"]
+        if (stage1_5_model_dir is not None and (stage1_5_model_dir / "config.json").is_file() and stage1_5_model_dir != base_model_dir)
+        else None
+    )
     report.update(
         {
             "selected_anchor": best_anchor,
             "selected_alpha": best_alpha,
             "selected_embed_alpha": best_emb_alpha,
             "selected": best,
+            "merged_checkpoint_sha256": merged_fp["checkpoint_sha256"],
+            "merged_checkpoint_files": merged_fp["files"],
+            "ft_source_checkpoint_sha256": ft_fp["checkpoint_sha256"],
+            "base_model_sha256": base_fp["checkpoint_sha256"],
+            "stage1_5_anchor_sha256": s15_anchor_sha,
         }
     )
     (out_dir / "wise_ft_sweep_report.json").write_text(
@@ -1247,6 +1319,7 @@ def _run_pipeline_monitored(
 
         with watchdog.phase("stage1_5_gate"):
             print("[pipeline] === Stage 1.5 Hard Quality Gate vs Base V6 (K=16 & K=5) ===", flush=True)
+            base_fp_s15 = compute_checkpoint_fingerprint(base_model_dir)
             bf16, bp16, bf5, bp5 = _evaluate_checkpoint_k16_and_k5(
                 base_model_dir, base_model_dir, val_rows_k16, val_rows_k5, s2_eval_cfg, args.device, eval_batch_size=eval_bs
             )
@@ -1268,7 +1341,11 @@ def _run_pipeline_monitored(
                     min_fused_delta=args.stage1_5_min_fused_delta,
                     min_pure_delta=args.stage1_5_min_pure_delta,
                 )
+                cand_fp = compute_checkpoint_fingerprint(cand_d)
                 g_rep["evaluated_checkpoint"] = str(cand_d)
+                g_rep["evaluated_checkpoint_sha256"] = cand_fp["checkpoint_sha256"]
+                g_rep["evaluated_checkpoint_files"] = cand_fp["files"]
+                g_rep["base_model_sha256"] = base_fp_s15["checkpoint_sha256"]
                 if best_gate_choice is None:
                     best_gate_choice = (cand_d, g_rep)
                 else:
@@ -1306,9 +1383,11 @@ def _run_pipeline_monitored(
         (output_root / "wise_ft_merged" / "STAGE3_DONE").unlink(missing_ok=True)
         stage2_init = chosen_s15_dir
     elif not args.skip_stage1_5:
-        print(f"[pipeline] Stage 1.5 already marked done; verifying saved Stage 1.5 gate report: {s15_out}", flush=True)
+        print(f"[pipeline] Stage 1.5 already marked done; verifying saved Stage 1.5 gate report & SHA-256: {s15_out}", flush=True)
         s15_gate_report, stage2_init = verify_stage1_5_resume_gate(
-            s15_out, allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke
+            s15_out,
+            expected_base_model_dir=base_model_dir,
+            allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke,
         )
     else:
         print("[pipeline] Stage 1.5 explicitly skipped (--skip-stage1-5); release gate will block production upload.", flush=True)
@@ -1378,10 +1457,14 @@ def _run_pipeline_monitored(
     if not args.skip_wise_ft:
         if s3_done_marker.is_file():
             wise_report, wise_gate_passed = verify_stage3_resume_gate(
-                merged_dir, allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke
+                merged_dir,
+                expected_ft_model_dir=best_s2,
+                expected_base_model_dir=base_model_dir,
+                expected_stage1_5_model_dir=stage2_init if stage2_init != base_model_dir else None,
+                allow_gate_bypass_for_smoke=args.allow_gate_bypass_for_smoke,
             )
             final_hf_dir = merged_dir
-            print(f"[pipeline] Stage 3 WiSE-FT already done & verified: {merged_dir}", flush=True)
+            print(f"[pipeline] Stage 3 WiSE-FT already done & SHA-256 verified: {merged_dir}", flush=True)
         else:
             alphas = [float(x) for x in args.wise_alphas.split(",") if x.strip()]
             embed_alphas = [float(x) for x in args.wise_embed_alphas.split(",") if x.strip()]

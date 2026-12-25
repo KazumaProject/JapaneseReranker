@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -60,6 +61,489 @@ PIXEL_BUDGETS_BY_TIER: dict[str, dict[str, float]] = {
         "max_peak_rss_mb": 220.0,
     },
 }
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_CHECKPOINT_EXACT_FILES: frozenset[str] = frozenset(
+    {
+        "config.json",
+        "generation_config.json",
+        "adapter_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "spiece.model",
+        "added_tokens.json",
+        "merges.txt",
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+    }
+)
+_EXCLUDED_NON_MODEL_BIN_NAMES: frozenset[str] = frozenset(
+    {
+        "training_args.bin",
+        "optimizer.bin",
+        "scheduler.bin",
+    }
+)
+
+
+def _is_nonbool_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_nonbool_finite_float(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _is_checkpoint_weight_file(name: str) -> bool:
+    if name.endswith(".safetensors"):
+        return True
+    if name.endswith(".bin") and name not in _EXCLUDED_NON_MODEL_BIN_NAMES:
+        return True
+    return False
+
+
+def _is_checkpoint_tracked_aux_file(name: str) -> bool:
+    if name in _CHECKPOINT_EXACT_FILES:
+        return True
+    if name.endswith(".index.json") or name.endswith(".py"):
+        return True
+    if name.startswith("tokenizer.") or name.startswith("vocab."):
+        return True
+    if name.startswith("sentencepiece") and name.endswith(".model"):
+        return True
+    if name.startswith("chat_template") and name.endswith(".jinja"):
+        return True
+    return False
+
+
+def _validate_files_manifest_digest(files_manifest: Any, expected_sha256: Any) -> tuple[bool, str | None]:
+    """Verify files_manifest schema (size>=0, 64-hex sha256) and canonical digest parity with expected_sha256."""
+    if not isinstance(expected_sha256, str) or not _HEX64_RE.match(expected_sha256):
+        return False, f"invalid_or_missing_checkpoint_sha256:{expected_sha256!r}"
+    if not isinstance(files_manifest, Mapping) or not files_manifest:
+        return False, "invalid_or_empty_checkpoint_files_manifest"
+    normalized: dict[str, dict[str, Any]] = {}
+    has_cfg = False
+    has_weight = False
+    for fname, entry in files_manifest.items():
+        if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname:
+            return False, f"invalid_manifest_filename:{fname!r}"
+        if not isinstance(entry, Mapping):
+            return False, f"invalid_manifest_entry:{fname}"
+        sz = entry.get("size")
+        fsha = entry.get("sha256")
+        if not _is_nonbool_int(sz) or int(sz) < 0:
+            return False, f"invalid_manifest_size:{fname}={sz!r}"
+        if not isinstance(fsha, str) or not _HEX64_RE.match(fsha):
+            return False, f"invalid_manifest_sha256:{fname}={fsha!r}"
+        if fname == "config.json" and int(sz) > 0:
+            has_cfg = True
+        if _is_checkpoint_weight_file(fname) and int(sz) > 0:
+            has_weight = True
+        normalized[fname] = {"size": int(sz), "sha256": fsha}
+    if not has_cfg or not has_weight:
+        return False, "manifest_missing_config_or_weights"
+    digest = hashlib.sha256(
+        json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if digest != expected_sha256:
+        return False, f"manifest_digest_mismatch(computed={digest[:12]} vs expected={expected_sha256[:12]})"
+    return True, None
+
+
+def compute_checkpoint_fingerprint(ckpt_dir: Path) -> dict[str, Any]:
+    """Compute a deterministic SHA-256 manifest over ALL config, weight, adapter, code, and tokenizer files."""
+    if not ckpt_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
+        raise FileNotFoundError(f"Checkpoint missing non-empty config.json: {ckpt_dir}")
+
+    weight_files = sorted(
+        p for p in ckpt_dir.iterdir() if p.is_file() and _is_checkpoint_weight_file(p.name)
+    )
+    if not weight_files:
+        raise FileNotFoundError(f"Checkpoint missing model weight files (*.safetensors / *.bin): {ckpt_dir}")
+
+    selected_paths: dict[str, Path] = {p.name: p for p in weight_files}
+    for p in sorted(ckpt_dir.iterdir()):
+        if p.is_file() and _is_checkpoint_tracked_aux_file(p.name):
+            selected_paths[p.name] = p
+
+    files_manifest: dict[str, dict[str, Any]] = {}
+    for fname in sorted(selected_paths.keys()):
+        fp = selected_paths[fname]
+        files_manifest[fname] = {
+            "size": int(fp.stat().st_size),
+            "sha256": _sha256_file(fp),
+        }
+
+    digest = hashlib.sha256(
+        json.dumps(files_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "checkpoint_sha256": digest,
+        "files": files_manifest,
+    }
+
+
+def verify_checkpoint_fingerprint(
+    ckpt_dir: Path,
+    *,
+    expected_sha256: Any,
+    expected_files: Any = None,
+) -> tuple[bool, str | None]:
+    """Verify that ``ckpt_dir`` on disk cryptographically matches its evaluated SHA-256 fingerprint."""
+    if not isinstance(expected_sha256, str) or not _HEX64_RE.match(expected_sha256):
+        return False, f"invalid_or_missing_checkpoint_sha256:{expected_sha256!r}"
+    if expected_files is not None:
+        ok_m, err_m = _validate_files_manifest_digest(expected_files, expected_sha256)
+        if not ok_m:
+            return False, err_m
+    try:
+        actual = compute_checkpoint_fingerprint(ckpt_dir)
+    except Exception as exc:
+        return False, f"checkpoint_fingerprint_compute_failed:{exc}"
+
+    if actual["checkpoint_sha256"] != expected_sha256:
+        return (
+            False,
+            f"checkpoint_sha256_mismatch(actual={actual['checkpoint_sha256'][:12]} vs expected={expected_sha256[:12]})",
+        )
+    if expected_files is not None and actual["files"] != dict(expected_files):
+        return False, "checkpoint_files_manifest_mismatch"
+    return True, None
+
+
+def validate_paired_metrics_schema(
+    metrics: Any,
+    *,
+    label: str,
+    require_slices: bool = True,
+) -> list[str]:
+    """Strictly validate paired evaluation metrics (rejects empty dicts, n=0, NaN, bool, and inconsistent math)."""
+    errors: list[str] = []
+    if not isinstance(metrics, Mapping) or not metrics:
+        return [f"{label}: missing or empty metrics dict"]
+
+    n = metrics.get("n")
+    if not _is_nonbool_int(n) or int(n) < 1:
+        errors.append(f"{label}: invalid sample count n={n!r}")
+        return errors
+    n_i = int(n)
+
+    for key in ("base_fused_top1", "base_pure_top1", "fused_top1", "pure_top1"):
+        val = metrics.get(key)
+        if not _is_nonbool_finite_float(val) or not (0.0 <= float(val) <= 1.0):
+            errors.append(f"{label}: invalid probability {key}={val!r}")
+
+    for key in ("fused_delta", "pure_delta"):
+        val = metrics.get(key)
+        if not _is_nonbool_finite_float(val) or not (-1.0 <= float(val) <= 1.0):
+            errors.append(f"{label}: invalid delta {key}={val!r}")
+
+    for prefix in ("fused", "pure"):
+        w = metrics.get(f"{prefix}_wins")
+        l = metrics.get(f"{prefix}_losses")
+        net = metrics.get(f"{prefix}_net")
+        p_val = metrics.get(f"{prefix}_mcnemar_p")
+        if not _is_nonbool_int(w) or int(w) < 0:
+            errors.append(f"{label}: invalid {prefix}_wins={w!r}")
+        if not _is_nonbool_int(l) or int(l) < 0:
+            errors.append(f"{label}: invalid {prefix}_losses={l!r}")
+        if not _is_nonbool_int(net):
+            errors.append(f"{label}: invalid {prefix}_net={net!r}")
+        if not _is_nonbool_finite_float(p_val) or not (0.0 <= float(p_val) <= 1.0):
+            errors.append(f"{label}: invalid {prefix}_mcnemar_p={p_val!r}")
+        if _is_nonbool_int(w) and _is_nonbool_int(l) and int(w) >= 0 and int(l) >= 0:
+            if int(w) + int(l) > n_i:
+                errors.append(f"{label}: {prefix}_wins({w}) + {prefix}_losses({l}) > n({n_i})")
+            if _is_nonbool_int(net) and int(net) != int(w) - int(l):
+                errors.append(f"{label}: {prefix}_net({net}) != {prefix}_wins({w}) - {prefix}_losses({l})")
+            if _is_nonbool_finite_float(p_val):
+                exp_p = exact_mcnemar_one_sided_p(int(w), int(l))
+                if abs(float(p_val) - exp_p) > 2e-4:
+                    errors.append(f"{label}: {prefix}_mcnemar_p({p_val}) != exact({exp_p:.6f})")
+            if _is_nonbool_finite_float(metrics.get(f"{prefix}_delta")):
+                exp_delta = (int(w) - int(l)) / float(n_i)
+                if abs(float(metrics[f"{prefix}_delta"]) - exp_delta) > 2e-4:
+                    errors.append(f"{label}: {prefix}_delta({metrics[f'{prefix}_delta']}) != net/n({exp_delta:.5f})")
+
+    if not errors:
+        if abs((float(metrics["fused_top1"]) - float(metrics["base_fused_top1"])) - float(metrics["fused_delta"])) > 2e-4:
+            errors.append(f"{label}: fused_top1 - base_fused_top1 != fused_delta")
+        if abs((float(metrics["pure_top1"]) - float(metrics["base_pure_top1"])) - float(metrics["pure_delta"])) > 2e-4:
+            errors.append(f"{label}: pure_top1 - base_pure_top1 != pure_delta")
+
+    slices = metrics.get("slices")
+    if require_slices:
+        if not isinstance(slices, Mapping) or not slices:
+            errors.append(f"{label}: missing or empty slices dict")
+        else:
+            slice_n_sum = 0
+            slice_w_sum = 0
+            slice_l_sum = 0
+            all_slices_ok = True
+            for sname, srep in slices.items():
+                if not isinstance(srep, Mapping):
+                    errors.append(f"{label}.slices[{sname!r}]: must be dict")
+                    continue
+                sn = srep.get("n")
+                sw = srep.get("w")
+                sl = srep.get("l")
+                snet = srep.get("net")
+                if not _is_nonbool_int(sn) or int(sn) < 1:
+                    errors.append(f"{label}.slices[{sname!r}]: invalid n={sn!r}")
+                    continue
+                slice_n_sum += int(sn)
+                if not _is_nonbool_int(sw) or int(sw) < 0 or not _is_nonbool_int(sl) or int(sl) < 0:
+                    errors.append(f"{label}.slices[{sname!r}]: invalid w={sw!r}/l={sl!r}")
+                else:
+                    slice_w_sum += int(sw)
+                    slice_l_sum += int(sl)
+                    if int(sw) < int(sl):
+                        all_slices_ok = False
+                    if int(sw) + int(sl) > int(sn):
+                        errors.append(f"{label}.slices[{sname!r}]: w+l > n")
+                if not _is_nonbool_int(snet) or (_is_nonbool_int(sw) and _is_nonbool_int(sl) and int(snet) != int(sw) - int(sl)):
+                    errors.append(f"{label}.slices[{sname!r}]: invalid net={snet!r}")
+                for sk in ("fused", "pure"):
+                    sv = srep.get(sk)
+                    if not _is_nonbool_finite_float(sv) or not (0.0 <= float(sv) <= 1.0):
+                        errors.append(f"{label}.slices[{sname!r}]: invalid {sk}={sv!r}")
+            if slice_n_sum != n_i:
+                errors.append(f"{label}: sum(slice.n)={slice_n_sum} != total n={n_i}")
+            if _is_nonbool_int(metrics.get("fused_wins")) and slice_w_sum != int(metrics["fused_wins"]):
+                errors.append(f"{label}: sum(slice.w)={slice_w_sum} != fused_wins={metrics['fused_wins']}")
+            if _is_nonbool_int(metrics.get("fused_losses")) and slice_l_sum != int(metrics["fused_losses"]):
+                errors.append(f"{label}: sum(slice.l)={slice_l_sum} != fused_losses={metrics['fused_losses']}")
+            if "all_slices_w_ge_l" in metrics and metrics["all_slices_w_ge_l"] is not all_slices_ok:
+                errors.append(
+                    f"{label}: all_slices_w_ge_l={metrics['all_slices_w_ge_l']!r} contradicts slice counts ({all_slices_ok!r})"
+                )
+
+    return errors
+
+
+def validate_stage1_5_gate_report(
+    report: Any,
+    *,
+    allow_failed_for_smoke: bool = False,
+) -> list[str]:
+    """Validate Stage 1.5 gate JSON structure, non-empty K=16/K=5 metrics, thresholds, and recomputed verdict."""
+    if not isinstance(report, Mapping):
+        return ["stage1_5_gate: must be a dict"]
+
+    errors: list[str] = []
+    errors.extend(validate_paired_metrics_schema(report.get("k16"), label="stage1_5.k16", require_slices=True))
+    errors.extend(validate_paired_metrics_schema(report.get("k5"), label="stage1_5.k5", require_slices=True))
+
+    thresholds = report.get("thresholds")
+    min_f = 0.0
+    min_p = 0.0
+    max_drop = 1.0
+    if not isinstance(thresholds, Mapping):
+        errors.append("stage1_5_gate: missing thresholds dict")
+    else:
+        mf = thresholds.get("min_fused_delta")
+        mp = thresholds.get("min_pure_delta")
+        md = thresholds.get("max_single_slice_drop_pt")
+        if not _is_nonbool_finite_float(mf) or float(mf) < 0.0:
+            errors.append(f"stage1_5_gate: invalid min_fused_delta={mf!r} (must be >= 0.0)")
+        else:
+            min_f = float(mf)
+        if not _is_nonbool_finite_float(mp) or float(mp) < 0.0:
+            errors.append(f"stage1_5_gate: invalid min_pure_delta={mp!r} (must be >= 0.0)")
+        else:
+            min_p = float(mp)
+        if not _is_nonbool_finite_float(md) or not (0.0 <= float(md) <= 1.0):
+            errors.append(f"stage1_5_gate: invalid max_single_slice_drop_pt={md!r} (must be in [0, 1])")
+        else:
+            max_drop = float(md)
+
+    if errors:
+        return errors
+
+    k16 = report["k16"]
+    k5 = report["k5"]
+    if int(k16["n"]) != int(k5["n"]):
+        errors.append(f"stage1_5_gate: k16.n({k16['n']}) != k5.n({k5['n']})")
+        return errors
+
+    recomp = evaluate_stage1_5_gate(
+        k16_metrics=k16,
+        k5_metrics=k5,
+        min_fused_delta=min_f,
+        min_pure_delta=min_p,
+        max_single_slice_drop_pt=max_drop,
+    )
+    if report.get("passed") is not recomp["passed"]:
+        errors.append(
+            f"stage1_5_gate: stored passed={report.get('passed')!r} contradicts recomputed passed={recomp['passed']!r}"
+        )
+    if not allow_failed_for_smoke:
+        if recomp["passed"] is not True:
+            errors.append(f"stage1_5_gate: recomputed gate FAILED: {recomp['failures']}")
+        if bool(report.get("failures")):
+            errors.append(f"stage1_5_gate: non-empty failures={report.get('failures')!r}")
+    return errors
+
+
+def validate_wise_ft_report(
+    report: Any,
+    *,
+    allow_failed_for_smoke: bool = False,
+) -> list[str]:
+    """Validate Stage 3 wise_ft_sweep_report.json metrics & recompute strict WiSE-FT eligibility."""
+    if not isinstance(report, Mapping):
+        return ["wise_ft_report: must be a dict"]
+    errors: list[str] = []
+    sel = report.get("selected")
+    if not isinstance(sel, Mapping):
+        return ["wise_ft_report: missing selected candidate dict"]
+
+    k16 = sel.get("k16")
+    k5 = sel.get("k5")
+    errors.extend(validate_paired_metrics_schema(k16, label="wise_ft.selected.k16", require_slices=True))
+    errors.extend(validate_paired_metrics_schema(k5, label="wise_ft.selected.k5", require_slices=True))
+    if errors:
+        return errors
+
+    assert isinstance(k16, Mapping) and isinstance(k5, Mapping)
+    if int(k16["n"]) != int(k5["n"]):
+        return [f"wise_ft_report: selected k16.n({k16['n']}) != k5.n({k5['n']})"]
+
+    # Verify summary fields on `selected` match the underlying k16/k5 paired metrics (no tampering!)
+    checks = (
+        ("fused_top1", float(k16["fused_top1"])),
+        ("pure_top1", float(k16["pure_top1"])),
+        ("k5_fused_top1", float(k5["fused_top1"])),
+        ("k5_pure_top1", float(k5["pure_top1"])),
+    )
+    for field_name, expected_f in checks:
+        val = sel.get(field_name)
+        if not _is_nonbool_finite_float(val) or abs(float(val) - expected_f) > 2e-4:
+            errors.append(f"wise_ft_report: selected.{field_name}({val!r}) != metrics({expected_f})")
+    int_checks = (
+        ("fused_net", int(k16["fused_net"])),
+        ("pure_net", int(k16["pure_net"])),
+        ("k5_fused_net", int(k5["fused_net"])),
+        ("k5_pure_net", int(k5["pure_net"])),
+    )
+    for field_name, expected_i in int_checks:
+        val = sel.get(field_name)
+        if not _is_nonbool_int(val) or int(val) != expected_i:
+            errors.append(f"wise_ft_report: selected.{field_name}({val!r}) != metrics({expected_i})")
+
+    for bkey, expected_b in (
+        ("base_fused_top1", float(k16["base_fused_top1"])),
+        ("base_pure_top1", float(k16["base_pure_top1"])),
+        ("base_k5_fused_top1", float(k5["base_fused_top1"])),
+        ("base_k5_pure_top1", float(k5["base_pure_top1"])),
+    ):
+        if bkey in report:
+            bv = report.get(bkey)
+            if not _is_nonbool_finite_float(bv) or abs(float(bv) - expected_b) > 2e-4:
+                errors.append(f"wise_ft_report: {bkey}({bv!r}) != metrics({expected_b})")
+
+    if errors:
+        return errors
+
+    recomp_ok, recomp_reasons = evaluate_wise_ft_candidate_eligibility(
+        k16_metrics=k16, k5_metrics=k5, require_strict_improvement=True
+    )
+    if sel.get("eligible") is not recomp_ok:
+        errors.append(
+            f"wise_ft_report: selected.eligible={sel.get('eligible')!r} contradicts recomputed={recomp_ok!r}"
+        )
+    if not allow_failed_for_smoke:
+        elig_cnt = report.get("eligible_count")
+        if report.get("gate_passed") is not True:
+            errors.append(f"wise_ft_report: gate_passed={report.get('gate_passed')!r} != True")
+        if not _is_nonbool_int(elig_cnt) or int(elig_cnt) < 1:
+            errors.append(f"wise_ft_report: eligible_count={elig_cnt!r} < 1")
+        if not recomp_ok:
+            errors.append(f"wise_ft_report: recomputed WiSE-FT eligibility FAILED: {recomp_reasons}")
+    return errors
+
+
+def validate_holdout_gate_report(report: Any) -> list[str]:
+    """Validate Stage 4a holdout_gate report schema & recompute exact McNemar holdout eligibility."""
+    if not isinstance(report, Mapping):
+        return ["holdout_gate: must be a dict"]
+    errors: list[str] = []
+    errors.extend(validate_paired_metrics_schema(report.get("k16"), label="holdout.k16", require_slices=True))
+    errors.extend(validate_paired_metrics_schema(report.get("k5"), label="holdout.k5", require_slices=True))
+    if errors:
+        return errors
+    k16 = report["k16"]
+    k5 = report["k5"]
+    if int(k16["n"]) != int(k5["n"]):
+        return [f"holdout_gate: k16.n({k16['n']}) != k5.n({k5['n']})"]
+    recomp = evaluate_holdout_gate(k16_metrics=k16, k5_metrics=k5, require_strict_improvement=True)
+    if report.get("passed") is not True or recomp["passed"] is not True or bool(report.get("failures")):
+        errors.append(
+            f"holdout_gate: failed recomputed verification (stored={report.get('passed')!r}, "
+            f"recomputed={recomp['passed']!r}, reasons={recomp['failures']})"
+        )
+    return errors
+
+
+def validate_official_gate_report(report: Any) -> list[str]:
+    """Validate Stage 4b official_gate report schema across all 6 splits + pooled primary & recompute McNemar."""
+    if not isinstance(report, Mapping):
+        return ["official_gate: must be a dict"]
+    if report.get("status") != "PASSED" or report.get("passed") is not True or bool(report.get("failures")):
+        return [f"official_gate: status={report.get('status')!r}, passed={report.get('passed')!r}"]
+    splits = report.get("splits")
+    pooled = report.get("pooled_primary")
+    if not isinstance(splits, Mapping) or not isinstance(pooled, Mapping):
+        return ["official_gate: missing splits or pooled_primary dicts"]
+
+    errors: list[str] = []
+    req_splits = ("ajimee_v1", "ajimee_v2_all", "ajimee_v2_dev", "ajimee_v2_test", "anthy_bidir", "anthy_left")
+    for sname in req_splits:
+        sdict = splits.get(sname)
+        if not isinstance(sdict, Mapping):
+            errors.append(f"official_gate: missing split {sname}")
+            continue
+        for k_key in ("k16", "k5"):
+            errors.extend(
+                validate_paired_metrics_schema(sdict.get(k_key), label=f"official.{sname}.{k_key}", require_slices=False)
+            )
+    for k_key in ("k16", "k5"):
+        errors.extend(
+            validate_paired_metrics_schema(pooled.get(k_key), label=f"official.pooled.{k_key}", require_slices=False)
+        )
+    if errors:
+        return errors
+
+    # Verify pooled_primary equals exact disjoint sum of ajimee_v2_all + anthy_bidir
+    for k_key in ("k16", "k5"):
+        aj = splits["ajimee_v2_all"][k_key]
+        an = splits["anthy_bidir"][k_key]
+        pl = pooled[k_key]
+        for key in ("n", "fused_wins", "fused_losses", "pure_wins", "pure_losses"):
+            if int(pl[key]) != int(aj[key]) + int(an[key]):
+                errors.append(
+                    f"official_gate: pooled.{k_key}.{key}({pl[key]}) != ajimee_v2_all({aj[key]}) + anthy_bidir({an[key]})"
+                )
+    if errors:
+        return errors
+
+    recomp = evaluate_official_split_reports(
+        splits,
+        pooled_k16=pooled["k16"],
+        pooled_k5=pooled["k5"],
+        require_strict_improvement=True,
+    )
+    if recomp["passed"] is not True:
+        errors.append(f"official_gate: recomputed McNemar verification FAILED: {recomp['failures']}")
+    return errors
 
 
 def _clear_accelerator_cache(device: torch.device) -> None:
@@ -195,6 +679,29 @@ def evaluate_stage1_5_gate(
 ) -> dict[str, Any]:
     """Strict Stage 1.5 gate: blocks Stage 2 if Stage 1.5 regresses below Base V6 at K=16 or K=5."""
     failures: list[str] = []
+    for k_lbl, m in (("K=16", k16_metrics), ("K=5", k5_metrics)):
+        if not isinstance(m, Mapping) or not m:
+            failures.append(f"Stage 1.5 {k_lbl} metrics dict is missing or empty.")
+            continue
+        for req_k in ("base_fused_top1", "fused_top1", "fused_delta", "base_pure_top1", "pure_top1", "pure_delta"):
+            if not _is_nonbool_finite_float(m.get(req_k)):
+                failures.append(f"Stage 1.5 {k_lbl} missing or invalid numeric field {req_k}={m.get(req_k)!r}")
+        if "n" in m and (not _is_nonbool_int(m["n"]) or int(m["n"]) < 1):
+            failures.append(f"Stage 1.5 {k_lbl} invalid sample count n={m['n']!r}")
+
+    if failures:
+        return {
+            "passed": False,
+            "failures": failures,
+            "thresholds": {
+                "min_fused_delta": min_fused_delta,
+                "min_pure_delta": min_pure_delta,
+                "max_single_slice_drop_pt": max_single_slice_drop_pt,
+            },
+            "k16": dict(k16_metrics) if isinstance(k16_metrics, Mapping) else {},
+            "k5": dict(k5_metrics) if isinstance(k5_metrics, Mapping) else {},
+        }
+
     if float(k16_metrics["fused_delta"]) < float(min_fused_delta) - 1e-9:
         failures.append(
             f"Stage 1.5 K=16 fused regressed vs Base V6: "
@@ -998,25 +1505,15 @@ def evaluate_release_decision(
     staging_blockers: list[str] = []
     if stage1_5_gate is None:
         staging_blockers.append("stage1_5_gate_missing")
-    elif (
-        not isinstance(stage1_5_gate, Mapping)
-        or stage1_5_gate.get("passed") is not True
-        or bool(stage1_5_gate.get("failures"))
-    ):
-        staging_blockers.append("stage1_5_gate_failed")
+    else:
+        s15_errs = validate_stage1_5_gate_report(stage1_5_gate, allow_failed_for_smoke=False)
+        if s15_errs:
+            staging_blockers.append("stage1_5_gate_failed")
     if wise_ft_gate_passed is not True:
         staging_blockers.append("wise_ft_gate_failed")
-    if (
-        not isinstance(holdout_gate, Mapping)
-        or holdout_gate.get("passed") is not True
-        or bool(holdout_gate.get("failures"))
-    ):
+    if validate_holdout_gate_report(holdout_gate):
         staging_blockers.append("holdout_gate_failed")
-    if (
-        not isinstance(official_gate, Mapping)
-        or official_gate.get("passed") is not True
-        or bool(official_gate.get("failures"))
-    ):
+    if validate_official_gate_report(official_gate):
         off_status = official_gate.get("status", "FAILED") if isinstance(official_gate, Mapping) else "INVALID"
         staging_blockers.append(f"official_benchmark_gate:{off_status}")
     # For staging, require GGUF metadata parity if GGUF was exported (do not allow broken GGUFs to stage!)
@@ -1025,13 +1522,20 @@ def evaluate_release_decision(
         staging_blockers.append(f"gguf_gate:{gguf_status}")
 
     prod_blockers = list(staging_blockers)
-    if not isinstance(gguf_gate, Mapping) or gguf_gate.get("passed") is not True:
+    if (
+        not isinstance(gguf_gate, Mapping)
+        or gguf_gate.get("passed") is not True
+        or gguf_status != "PASSED"
+        or bool(gguf_gate.get("failures"))
+        or gguf_gate.get("accuracy_verified") is False
+    ):
         tag = f"gguf_gate:{gguf_status}"
         if tag not in prod_blockers:
             prod_blockers.append(tag)
     if (
         not isinstance(pixel_gate, Mapping)
         or pixel_gate.get("passed") is not True
+        or pixel_gate.get("status") != "PASSED"
         or bool(pixel_gate.get("failures"))
     ):
         pix_status = pixel_gate.get("status", "FAILED") if isinstance(pixel_gate, Mapping) else "INVALID"
@@ -1045,8 +1549,13 @@ def evaluate_release_decision(
     }
 
 
-def _load_validated_stage1_5_gate_json(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
-    """Fail-closed loader for Stage 1.5 stage1_5_gate.json (never crashes unhandled on corrupt JSON)."""
+def _load_validated_stage1_5_gate_json(
+    path: Path | None,
+    *,
+    expected_base_dir: Path | None = None,
+    expected_s15_dir: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fail-closed loader for Stage 1.5 stage1_5_gate.json (verifies metrics, manifest digest & on-disk SHA-256)."""
     if path is None:
         return None, "missing_arg"
     if not path.is_file():
@@ -1055,22 +1564,70 @@ def _load_validated_stage1_5_gate_json(path: Path | None) -> tuple[dict[str, Any
         loaded = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     except Exception as exc:
         return {"passed": False, "failures": [f"Corrupted stage1_5_gate.json ({path}): {exc}"]}, "corrupt_json"
-    if (
-        not isinstance(loaded, dict)
-        or not isinstance(loaded.get("k16"), dict)
-        or not isinstance(loaded.get("k5"), dict)
-        or not isinstance(loaded.get("evaluated_checkpoint"), str)
-        or not loaded["evaluated_checkpoint"].strip()
-    ):
+    if not isinstance(loaded, dict):
+        return {"passed": False, "failures": [f"Invalid stage1_5_gate.json root ({path})"]}, "invalid_root"
+
+    schema_errs = validate_stage1_5_gate_report(loaded, allow_failed_for_smoke=False)
+    if schema_errs:
+        return {"passed": False, "failures": schema_errs}, "invalid_metrics_or_failed"
+
+    eval_ckpt = loaded.get("evaluated_checkpoint")
+    eval_sha = loaded.get("evaluated_checkpoint_sha256")
+    eval_files = loaded.get("evaluated_checkpoint_files")
+    if not isinstance(eval_ckpt, str) or not eval_ckpt.strip():
         return {
             "passed": False,
-            "failures": [f"Incomplete stage1_5_gate.json ({path}): missing k16/k5/evaluated_checkpoint"],
-        }, "incomplete_schema"
+            "failures": [f"stage1_5_gate.json ({path}) missing evaluated_checkpoint path"],
+        }, "missing_evaluated_checkpoint"
+    ok_man, err_man = _validate_files_manifest_digest(eval_files, eval_sha)
+    if not ok_man:
+        return {
+            "passed": False,
+            "failures": [f"stage1_5_gate.json ({path}) invalid evaluated_checkpoint manifest: {err_man}"],
+        }, f"invalid_checkpoint_manifest:{err_man}"
+
+    # Verify on-disk checkpoint whenever expected_s15_dir is specified OR checkpoint dir exists locally
+    # (also supports relocated directories where stage1_5_gate.json sits alongside the synced checkpoint).
+    disk_dir: Path | None = expected_s15_dir
+    if disk_dir is None:
+        raw_p = Path(eval_ckpt.strip())
+        if raw_p.is_dir():
+            disk_dir = raw_p
+        elif raw_p.name and raw_p.name != path.parent.name and (path.parent / raw_p.name).is_dir():
+            disk_dir = path.parent / raw_p.name
+        elif raw_p.name == path.parent.name and (path.parent / "config.json").is_file():
+            disk_dir = path.parent
+
+    if disk_dir is not None:
+        ok_disk, err_disk = verify_checkpoint_fingerprint(
+            disk_dir, expected_sha256=eval_sha, expected_files=eval_files
+        )
+        if not ok_disk:
+            return {
+                "passed": False,
+                "failures": [f"stage1_5_gate.json checkpoint SHA-256 mismatch on {disk_dir}: {err_disk}"],
+            }, f"checkpoint_sha256_mismatch:{err_disk}"
+
+    if expected_base_dir is not None and expected_base_dir.is_dir():
+        base_sha_saved = loaded.get("base_model_sha256")
+        ok_base, base_err = verify_checkpoint_fingerprint(expected_base_dir, expected_sha256=base_sha_saved)
+        if not ok_base:
+            return {
+                "passed": False,
+                "failures": [f"stage1_5_gate.json base_model_sha256 mismatch: {base_err}"],
+            }, "base_model_sha256_mismatch"
+
     return loaded, None
 
 
-def _load_validated_wise_ft_report_json(path: Path | None) -> tuple[bool, str | None]:
-    """Fail-closed loader for Stage 3 wise_ft_sweep_report.json (checks eligible_count & selected.eligible)."""
+def _load_validated_wise_ft_report_json(
+    path: Path | None,
+    *,
+    expected_cand_dir: Path | None = None,
+    expected_base_dir: Path | None = None,
+    expected_s15_sha256: str | None = None,
+) -> tuple[bool, str | None]:
+    """Fail-closed loader for Stage 3 wise_ft_sweep_report.json (recomputes WiSE-FT eligibility & verifies SHA-256)."""
     if path is None:
         return False, "missing_arg"
     if not path.is_file():
@@ -1081,18 +1638,37 @@ def _load_validated_wise_ft_report_json(path: Path | None) -> tuple[bool, str | 
         return False, f"corrupt_json:{exc}"
     if not isinstance(loaded, dict):
         return False, "invalid_root"
-    elig_cnt = loaded.get("eligible_count")
-    sel = loaded.get("selected")
-    if (
-        loaded.get("gate_passed") is True
-        and isinstance(elig_cnt, int)
-        and not isinstance(elig_cnt, bool)
-        and elig_cnt >= 1
-        and isinstance(sel, dict)
-        and sel.get("eligible") is True
-    ):
-        return True, None
-    return False, "gate_not_passed_or_incomplete"
+
+    w_errs = validate_wise_ft_report(loaded, allow_failed_for_smoke=False)
+    if w_errs:
+        return False, f"invalid_or_failed_wise_ft:{'; '.join(w_errs)}"
+
+    merged_sha = loaded.get("merged_checkpoint_sha256")
+    merged_files = loaded.get("merged_checkpoint_files")
+    ok_man, err_man = _validate_files_manifest_digest(merged_files, merged_sha)
+    if not ok_man:
+        return False, f"invalid_merged_manifest:{err_man}"
+
+    if expected_cand_dir is not None:
+        ok_m, err_m = verify_checkpoint_fingerprint(
+            expected_cand_dir, expected_sha256=merged_sha, expected_files=merged_files
+        )
+        if not ok_m:
+            return False, f"cand_model_sha256_mismatch:{err_m}"
+
+    if expected_base_dir is not None and expected_base_dir.is_dir():
+        ok_b, err_b = verify_checkpoint_fingerprint(
+            expected_base_dir, expected_sha256=loaded.get("base_model_sha256")
+        )
+        if not ok_b:
+            return False, f"base_model_sha256_mismatch:{err_b}"
+
+    if expected_s15_sha256 is not None:
+        saved_s15_sha = loaded.get("stage1_5_anchor_sha256")
+        if not isinstance(saved_s15_sha, str) or saved_s15_sha != expected_s15_sha256:
+            return False, f"stage1_5_anchor_sha256_mismatch(got={saved_s15_sha!r} vs expected={expected_s15_sha256[:12]})"
+
+    return True, None
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1114,9 +1690,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--output-json", type=Path, required=True)
     args = ap.parse_args(argv)
 
-    # Validate upstream Stage 1.5 & Stage 3 JSON reports upfront (never crash unhandled after GPU evals!)
-    s15_gate_loaded, s15_load_err = _load_validated_stage1_5_gate_json(args.stage1_5_gate_json)
-    wise_passed, wise_load_err = _load_validated_wise_ft_report_json(args.wise_ft_report_json)
+    # Validate upstream Stage 1.5 & Stage 3 JSON reports + checkpoint SHA-256 bindings upfront!
+    s15_gate_loaded, s15_load_err = _load_validated_stage1_5_gate_json(
+        args.stage1_5_gate_json, expected_base_dir=args.base_model_dir
+    )
+    expected_s15_sha = (
+        s15_gate_loaded.get("evaluated_checkpoint_sha256")
+        if (s15_load_err is None and isinstance(s15_gate_loaded, Mapping))
+        else None
+    )
+    wise_passed, wise_load_err = _load_validated_wise_ft_report_json(
+        args.wise_ft_report_json,
+        expected_cand_dir=args.cand_model_dir,
+        expected_base_dir=args.base_model_dir,
+        expected_s15_sha256=expected_s15_sha,
+    )
     if s15_load_err is not None:
         print(f"[release-gate] Stage 1.5 report check: {s15_load_err}", flush=True)
     if wise_load_err is not None:

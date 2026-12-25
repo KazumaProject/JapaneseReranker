@@ -801,8 +801,42 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     assert not bad_s15_k5_pure["passed"]
 
     good_s15 = evaluate_stage1_5_gate(
-        k16_metrics={"base_fused_top1": 0.80, "fused_top1": 0.81, "fused_delta": 0.01, "base_pure_top1": 0.70, "pure_top1": 0.72, "pure_delta": 0.02, "slices": {"s1": {"n": 100, "net": 2}}},
-        k5_metrics={"base_fused_top1": 0.85, "fused_top1": 0.86, "fused_delta": 0.01, "base_pure_top1": 0.75, "pure_top1": 0.76, "pure_delta": 0.01},
+        k16_metrics={
+            "n": 100,
+            "base_fused_top1": 0.80,
+            "fused_top1": 0.81,
+            "fused_delta": 0.01,
+            "base_pure_top1": 0.70,
+            "pure_top1": 0.72,
+            "pure_delta": 0.02,
+            "fused_wins": 3,
+            "fused_losses": 2,
+            "fused_net": 1,
+            "fused_mcnemar_p": 0.5,
+            "pure_wins": 4,
+            "pure_losses": 2,
+            "pure_net": 2,
+            "pure_mcnemar_p": 0.34375,
+            "slices": {"s1": {"n": 100, "w": 3, "l": 2, "net": 1, "fused": 0.81, "pure": 0.72}},
+        },
+        k5_metrics={
+            "n": 100,
+            "base_fused_top1": 0.85,
+            "fused_top1": 0.86,
+            "fused_delta": 0.01,
+            "base_pure_top1": 0.75,
+            "pure_top1": 0.76,
+            "pure_delta": 0.01,
+            "fused_wins": 2,
+            "fused_losses": 1,
+            "fused_net": 1,
+            "fused_mcnemar_p": 0.5,
+            "pure_wins": 2,
+            "pure_losses": 1,
+            "pure_net": 1,
+            "pure_mcnemar_p": 0.5,
+            "slices": {"s1": {"n": 100, "w": 2, "l": 1, "net": 1, "fused": 0.86, "pure": 0.76}},
+        },
     )
     assert good_s15["passed"]
 
@@ -862,14 +896,64 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     )
     assert not check_pixel_device_gate(pix_bool, tier="xsmall", expected_gguf_path=gguf_file)["passed"]
 
-    # 4) Release decision requires GGUF + Official + Holdout + Pixel for production
-    gguf_meta_ok = {"passed": False, "status": "METADATA_OK_PENDING_CLI_ACCURACY"}
-    gguf_full_ok = {"passed": True, "status": "PASSED"}
+    # 4) Release decision requires valid schema + GGUF + Official + Holdout + Pixel for production
+    from python.eval.release_gate import (
+        evaluate_holdout_gate,
+        evaluate_official_split_reports,
+        exact_mcnemar_one_sided_p,
+    )
+
+    def _mk_paired(n: int, bf: float, fw: int, fl: int, bp: float, pw: int, pl: int) -> dict:
+        fn, pn = fw - fl, pw - pl
+        ft, pt = round(bf + fn / n, 5), round(bp + pn / n, 5)
+        return {
+            "n": n,
+            "base_fused_top1": bf,
+            "base_pure_top1": bp,
+            "fused_top1": ft,
+            "pure_top1": pt,
+            "fused_delta": round(ft - bf, 5),
+            "pure_delta": round(pt - bp, 5),
+            "fused_wins": fw,
+            "fused_losses": fl,
+            "fused_net": fn,
+            "fused_mcnemar_p": round(exact_mcnemar_one_sided_p(fw, fl), 6),
+            "pure_wins": pw,
+            "pure_losses": pl,
+            "pure_net": pn,
+            "pure_mcnemar_p": round(exact_mcnemar_one_sided_p(pw, pl), 6),
+            "all_slices_w_ge_l": fn >= 0,
+            "regressing_slices": [],
+            "slices": {"s1": {"n": n, "w": fw, "l": fl, "net": fn, "fused": ft, "pure": pt}},
+        }
+
+    valid_holdout = evaluate_holdout_gate(
+        k16_metrics=_mk_paired(1000, 0.80, 35, 10, 0.70, 40, 10),
+        k5_metrics=_mk_paired(1000, 0.85, 15, 3, 0.75, 12, 3),
+    )
+    assert valid_holdout["passed"]
+    valid_off_splits = {
+        "ajimee_v1": {"k16": _mk_paired(200, 0.80, 5, 2, 0.70, 5, 2), "k5": _mk_paired(200, 0.85, 4, 2, 0.75, 4, 2)},
+        "ajimee_v2_all": {"k16": _mk_paired(628, 0.80, 20, 4, 0.70, 20, 4), "k5": _mk_paired(628, 0.85, 10, 3, 0.75, 8, 3)},
+        "ajimee_v2_dev": {"k16": _mk_paired(298, 0.80, 8, 2, 0.70, 8, 2), "k5": _mk_paired(298, 0.85, 5, 2, 0.75, 4, 2)},
+        "ajimee_v2_test": {"k16": _mk_paired(130, 0.80, 5, 1, 0.70, 5, 1), "k5": _mk_paired(130, 0.85, 3, 1, 0.75, 3, 1)},
+        "anthy_bidir": {"k16": _mk_paired(1747, 0.80, 40, 10, 0.70, 40, 10), "k5": _mk_paired(1747, 0.85, 20, 5, 0.75, 15, 5)},
+        "anthy_left": {"k16": _mk_paired(1747, 0.78, 30, 10, 0.68, 30, 10), "k5": _mk_paired(1747, 0.83, 15, 5, 0.73, 12, 5)},
+    }
+    valid_official = evaluate_official_split_reports(
+        valid_off_splits,
+        pooled_k16=_mk_paired(2375, 0.80, 60, 14, 0.70, 60, 14),
+        pooled_k5=_mk_paired(2375, 0.85, 30, 8, 0.75, 23, 8),
+    )
+    assert valid_official["passed"]
+
+    gguf_meta_ok = {"passed": False, "accuracy_verified": False, "status": "METADATA_OK_PENDING_CLI_ACCURACY"}
+    gguf_full_ok = {"passed": True, "accuracy_verified": True, "status": "PASSED", "failures": []}
     dec_staging = evaluate_release_decision(
         stage1_5_gate=good_s15,
         wise_ft_gate_passed=True,
-        holdout_gate={"passed": True},
-        official_gate={"passed": True, "status": "PASSED"},
+        holdout_gate=valid_holdout,
+        official_gate=valid_official,
         gguf_gate=gguf_meta_ok,
         pixel_gate={"passed": False, "status": "PENDING_PIXEL_BENCHMARK"},
     )
@@ -879,12 +963,44 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     dec_prod = evaluate_release_decision(
         stage1_5_gate=good_s15,
         wise_ft_gate_passed=True,
-        holdout_gate={"passed": True},
-        official_gate={"passed": True, "status": "PASSED"},
+        holdout_gate=valid_holdout,
+        official_gate=valid_official,
         gguf_gate=gguf_full_ok,
-        pixel_gate={"passed": True, "status": "PASSED"},
+        pixel_gate={"passed": True, "status": "PASSED", "failures": []},
     )
     assert dec_prod["staging_upload_allowed"] and dec_prod["production_release_allowed"]
+
+    # Round #11 HIGH #3: Minimal stub holdout/official dicts or regressing holdout with forged passed=True MUST FAIL!
+    dec_stub_hold = evaluate_release_decision(
+        stage1_5_gate=good_s15,
+        wise_ft_gate_passed=True,
+        holdout_gate={"passed": True},
+        official_gate=valid_official,
+        gguf_gate=gguf_full_ok,
+        pixel_gate={"passed": True, "status": "PASSED", "failures": []},
+    )
+    assert not dec_stub_hold["staging_upload_allowed"] and "holdout_gate_failed" in dec_stub_hold["production_blockers"]
+
+    dec_stub_off = evaluate_release_decision(
+        stage1_5_gate=good_s15,
+        wise_ft_gate_passed=True,
+        holdout_gate=valid_holdout,
+        official_gate={"passed": True, "status": "PASSED"},
+        gguf_gate=gguf_full_ok,
+        pixel_gate={"passed": True, "status": "PASSED", "failures": []},
+    )
+    assert not dec_stub_off["staging_upload_allowed"] and any("official_benchmark_gate" in b for b in dec_stub_off["production_blockers"])
+
+    forged_bad_hold = dict(valid_holdout, k16=_mk_paired(1000, 0.80, 2, 10, 0.70, 2, 10), passed=True, failures=[])
+    dec_forged_hold = evaluate_release_decision(
+        stage1_5_gate=good_s15,
+        wise_ft_gate_passed=True,
+        holdout_gate=forged_bad_hold,
+        official_gate=valid_official,
+        gguf_gate=gguf_full_ok,
+        pixel_gate={"passed": True, "status": "PASSED", "failures": []},
+    )
+    assert not dec_forged_hold["staging_upload_allowed"] and "holdout_gate_failed" in dec_forged_hold["production_blockers"]
 
     # 5) TrainingCUBudgetTracker enforces in-stage projected remaining CU + global 2000 CU ceiling + corrupted ledger fail
     bad_ledger = tmp_path / "corrupt_ledger.json"
@@ -1489,17 +1605,81 @@ def test_v43_exact_mcnemar_and_statistical_official_holdout_gates() -> None:
 
 
 def test_v44_stage1_5_missing_gate_blocks_stage2_and_blocks_production_release(tmp_path: Path) -> None:
-    """Directly reproduces external reviewer's Stage 1.5 gate bypass findings on b785cd3:
-    1) STAGE1_5_DONE without stage1_5_gate.json MUST block Stage 2 resume.
-    2) evaluate_release_decision(stage1_5_gate=None, ...) MUST block BOTH staging & production release
-       even when every other gate passes.
-    """
-    from python.eval.release_gate import evaluate_release_decision
-    from python.train.run_semantic_k16_train import verify_stage1_5_resume_gate
+    """Directly reproduces external reviewer's Stage 1.5/3 gate bypass, empty-metrics, and
+    same-path checkpoint weight replacement attacks (b785cd3 & f83c597)."""
+    from python.eval.release_gate import (
+        _load_validated_stage1_5_gate_json,
+        _load_validated_wise_ft_report_json,
+        compute_checkpoint_fingerprint,
+        evaluate_release_decision,
+        evaluate_stage1_5_gate,
+        exact_mcnemar_one_sided_p,
+    )
+    from python.train.run_semantic_k16_train import verify_stage1_5_resume_gate, verify_stage3_resume_gate
+
+    def _valid_paired_block(n: int = 100, base_f: float = 0.80, fw: int = 4, fl: int = 2, base_p: float = 0.70, pw: int = 5, pl: int = 2) -> dict:
+        fn = fw - fl
+        pn = pw - pl
+        f_top = round(base_f + fn / n, 5)
+        p_top = round(base_p + pn / n, 5)
+        return {
+            "n": n,
+            "base_fused_top1": base_f,
+            "base_pure_top1": base_p,
+            "fused_top1": f_top,
+            "pure_top1": p_top,
+            "fused_delta": round(f_top - base_f, 5),
+            "pure_delta": round(p_top - base_p, 5),
+            "fused_wins": fw,
+            "fused_losses": fl,
+            "fused_net": fn,
+            "fused_mcnemar_p": round(exact_mcnemar_one_sided_p(fw, fl), 6),
+            "pure_wins": pw,
+            "pure_losses": pl,
+            "pure_net": pn,
+            "pure_mcnemar_p": round(exact_mcnemar_one_sided_p(pw, pl), 6),
+            "all_slices_w_ge_l": fn >= 0,
+            "regressing_slices": [],
+            "slices": {
+                "val_general_k16": {
+                    "n": n,
+                    "w": fw,
+                    "l": fl,
+                    "net": fn,
+                    "fused": f_top,
+                    "pure": p_top,
+                }
+            },
+        }
+
+    base_dir = tmp_path / "base_v6"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (base_dir / "model.safetensors").write_bytes(b"base-v6-weights")
+    base_fp = compute_checkpoint_fingerprint(base_dir)
 
     s15_out = tmp_path / "stage1_5_ckpt"
     s15_out.mkdir()
+    (s15_out / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (s15_out / "model.safetensors").write_bytes(b"original-evaluated-s15-weights")
     (s15_out / "STAGE1_5_DONE").write_text("ok\n", encoding="utf-8")
+    (s15_out / "SELECTED_CKPT").write_text(str(s15_out) + "\n", encoding="utf-8")
+    s15_fp = compute_checkpoint_fingerprint(s15_out)
+
+    def _make_s15_gate_payload(**overrides) -> dict:
+        k16 = overrides.pop("k16", _valid_paired_block())
+        k5 = overrides.pop("k5", _valid_paired_block(base_f=0.85, fw=3, fl=2, base_p=0.75, pw=3, pl=2))
+        rep = evaluate_stage1_5_gate(k16_metrics=k16, k5_metrics=k5)
+        rep.update(
+            {
+                "evaluated_checkpoint": str(s15_out),
+                "evaluated_checkpoint_sha256": s15_fp["checkpoint_sha256"],
+                "evaluated_checkpoint_files": s15_fp["files"],
+                "base_model_sha256": base_fp["checkpoint_sha256"],
+            }
+        )
+        rep.update(overrides)
+        return rep
 
     # 1a) STAGE1_5_DONE present WITHOUT stage1_5_gate.json -> MUST FAIL BEFORE STAGE 2!
     with pytest.raises(RuntimeError, match="MISSING"):
@@ -1510,126 +1690,296 @@ def test_v44_stage1_5_missing_gate_blocks_stage2_and_blocks_production_release(t
     with pytest.raises(RuntimeError, match="corrupted"):
         verify_stage1_5_resume_gate(s15_out)
 
-    # 1c) Missing k16/k5 payload -> MUST FAIL!
-    (s15_out / "stage1_5_gate.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="missing required k16/k5"):
+    # 1c) REPRO f83c597 ATTACK #2: Empty k16={} / k5={} with passed=True and real SHA -> MUST FAIL!
+    empty_metrics_gate = _make_s15_gate_payload()
+    empty_metrics_gate["k16"] = {}
+    empty_metrics_gate["k5"] = {}
+    empty_metrics_gate["passed"] = True
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(empty_metrics_gate), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing or empty metrics dict"):
+        verify_stage1_5_resume_gate(s15_out)
+    assert not evaluate_stage1_5_gate(k16_metrics={}, k5_metrics={})["passed"]
+
+    # 1d) Forged passed=True on regressing k16 metrics OR tampered threshold (-0.1) -> MUST FAIL!
+    forged_reg = _make_s15_gate_payload(k16=_valid_paired_block(fw=1, fl=5))
+    forged_reg["passed"] = True
+    forged_reg["failures"] = []
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(forged_reg), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="contradicts recomputed"):
         verify_stage1_5_resume_gate(s15_out)
 
-    # 1d) Valid structure but passed=False (or non-bool truthy "true") -> MUST FAIL!
-    (s15_out / "stage1_5_gate.json").write_text(
-        json.dumps({"passed": "true", "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="has passed="):
+    tampered_thresh = _make_s15_gate_payload()
+    tampered_thresh["thresholds"]["min_fused_delta"] = -0.10
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(tampered_thresh), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="invalid min_fused_delta"):
         verify_stage1_5_resume_gate(s15_out)
 
-    # 1e) Valid passed=True but SELECTED_CKPT missing -> MUST FAIL!
-    (s15_out / "stage1_5_gate.json").write_text(
-        json.dumps({"passed": True, "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="SELECTED_CKPT"):
-        verify_stage1_5_resume_gate(s15_out)
+    # 1e) Valid full report + matching SHA-256 -> PASSES!
+    valid_s15_payload = _make_s15_gate_payload()
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(valid_s15_payload), encoding="utf-8")
+    rep_ok, init_dir = verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+    assert rep_ok["passed"] is True and init_dir == s15_out
 
-    # 1f) SELECTED_CKPT mismatches evaluated_checkpoint -> MUST FAIL!
-    other_ckpt = s15_out / "best"
-    other_ckpt.mkdir()
-    (other_ckpt / "config.json").write_text("{}", encoding="utf-8")
-    (other_ckpt / "model.safetensors").write_bytes(b"weights")
-    (s15_out / "SELECTED_CKPT").write_text(str(other_ckpt) + "\n", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="evaluated_checkpoint"):
-        verify_stage1_5_resume_gate(s15_out)
+    # 1f) REPRO f83c597 ATTACK #1: Replace Stage 1.5 weights at the EXACT SAME path -> MUST FAIL!
+    (s15_out / "model.safetensors").write_bytes(b"REPLACED-UNAUTHORIZED-MODEL-WEIGHTS")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
 
-    # 1g) Missing evaluated_checkpoint or blank SELECTED_CKPT or path outside s15_out -> MUST FAIL!
-    (s15_out / "stage1_5_gate.json").write_text(
-        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="evaluated_checkpoint"):
-        verify_stage1_5_resume_gate(s15_out)
+    # Restore weights, then inject an extra weight shard at the same path -> MUST FAIL!
+    (s15_out / "model.safetensors").write_bytes(b"original-evaluated-s15-weights")
+    extra_shard = s15_out / "model-00002-of-00002.safetensors"
+    extra_shard.write_bytes(b"injected-extra-shard")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+    extra_shard.unlink()
 
+    # Replace Base V6 weights after Stage 1.5 gate -> MUST FAIL!
+    (base_dir / "model.safetensors").write_bytes(b"different-base-weights")
+    with pytest.raises(RuntimeError, match="base_model_sha256"):
+        verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+    (base_dir / "model.safetensors").write_bytes(b"base-v6-weights")
+
+    # Path outside s15_out -> MUST FAIL!
     outside_dir = tmp_path / "outside_ckpt"
     outside_dir.mkdir()
     (outside_dir / "config.json").write_text("{}", encoding="utf-8")
     (outside_dir / "model.safetensors").write_bytes(b"weights")
+    out_fp = compute_checkpoint_fingerprint(outside_dir)
     (s15_out / "stage1_5_gate.json").write_text(
-        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}, "evaluated_checkpoint": str(outside_dir)}),
+        json.dumps(
+            _make_s15_gate_payload(
+                evaluated_checkpoint=str(outside_dir),
+                evaluated_checkpoint_sha256=out_fp["checkpoint_sha256"],
+                evaluated_checkpoint_files=out_fp["files"],
+            )
+        ),
         encoding="utf-8",
     )
     (s15_out / "SELECTED_CKPT").write_text(str(outside_dir) + "\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="points outside"):
         verify_stage1_5_resume_gate(s15_out)
 
-    # 1h) Matching SELECTED_CKPT + config.json + model.safetensors + passed=True + empty failures -> PASSES!
-    (s15_out / "stage1_5_gate.json").write_text(
-        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
-        encoding="utf-8",
-    )
-    (s15_out / "config.json").write_text("{}", encoding="utf-8")
-    (s15_out / "model.safetensors").write_bytes(b"weights")
+    # Restore valid stage1_5_gate.json & SELECTED_CKPT for subsequent Round #11 checks
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(valid_s15_payload), encoding="utf-8")
     (s15_out / "SELECTED_CKPT").write_text(str(s15_out) + "\n", encoding="utf-8")
-    rep, init_dir = verify_stage1_5_resume_gate(s15_out)
-    assert rep["passed"] is True and init_dir == s15_out
 
-    # 1i) Stage 3 resume fail-closed verification (missing weights / tampered report / valid report)
-    from python.train.run_semantic_k16_train import verify_stage3_resume_gate
+    # 1f-bis) Round #11 HIGH #1: Modifying tokenizer/vocab/adapter/custom-code files MUST break SHA-256 fingerprint!
+    for aux_name, aux_orig, aux_tampered in (
+        ("vocab.json", b'{"a":0}', b'{"a":1}'),
+        ("merges.txt", b"a b\n", b"c d\n"),
+        ("spiece.model", b"sp-orig", b"sp-tampered"),
+        ("chat_template.jinja", b"{{ text }}", b"{{ tampered }}"),
+        ("adapter_model.safetensors", b"adapter-v1", b"adapter-v2"),
+        ("modeling_custom.py", b"x = 1\n", b"x = 2\n"),
+    ):
+        aux_p = s15_out / aux_name
+        aux_p.write_bytes(aux_orig)
+        aux_fp = compute_checkpoint_fingerprint(s15_out)
+        assert aux_name in aux_fp["files"], f"{aux_name} missing from checkpoint fingerprint!"
+        (s15_out / "stage1_5_gate.json").write_text(
+            json.dumps(
+                _make_s15_gate_payload(
+                    evaluated_checkpoint_sha256=aux_fp["checkpoint_sha256"],
+                    evaluated_checkpoint_files=aux_fp["files"],
+                )
+            ),
+            encoding="utf-8",
+        )
+        verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+        aux_p.write_bytes(aux_tampered)
+        with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+            verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+        aux_p.unlink()
+    # Restore pristine s15_out fingerprint
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(valid_s15_payload), encoding="utf-8")
+
+    # 1f-ter) Round #11 MEDIUM #4: Hiding slice losses (sum(slice.w/l) != pooled fused_wins/losses) MUST FAIL!
+    hidden_loss_k16 = _valid_paired_block(n=100, fw=10, fl=5)
+    hidden_loss_k16["slices"] = {
+        "slice_a": {"n": 50, "w": 6, "l": 1, "net": 5, "fused": 0.85, "pure": 0.75},
+        "slice_b": {"n": 50, "w": 4, "l": 1, "net": 3, "fused": 0.85, "pure": 0.75},  # sum(l)=2 != fl=5!
+    }
+    bad_slice_gate = _make_s15_gate_payload(k16=hidden_loss_k16)
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(bad_slice_gate), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="sum\\(slice\\.l\\)"):
+        verify_stage1_5_resume_gate(s15_out, expected_base_model_dir=base_dir)
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps(valid_s15_payload), encoding="utf-8")
+
+    # 1g) Stage 3 resume SHA-256 weight binding, metric recomputation & same-path replacement attack!
+    ft_dir = tmp_path / "stage2_best"
+    ft_dir.mkdir()
+    (ft_dir / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (ft_dir / "model.safetensors").write_bytes(b"stage2-ft-weights")
+    ft_fp = compute_checkpoint_fingerprint(ft_dir)
 
     s3_dir = tmp_path / "wise_ft_merged"
     s3_dir.mkdir()
     (s3_dir / "STAGE3_DONE").write_text("ok\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="MISSING"):
         verify_stage3_resume_gate(s3_dir)
-    (s3_dir / "wise_ft_sweep_report.json").write_text(json.dumps({"gate_passed": True}), encoding="utf-8")
-    (s3_dir / "config.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="incomplete"):
-        verify_stage3_resume_gate(s3_dir)
-    (s3_dir / "model.safetensors").write_bytes(b"weights")
-    with pytest.raises(RuntimeError, match="strict integrity check"):
-        verify_stage3_resume_gate(s3_dir)
-    (s3_dir / "wise_ft_sweep_report.json").write_text(
-        json.dumps({"gate_passed": True, "eligible_count": 2, "selected": {"eligible": True}}),
-        encoding="utf-8",
+
+    (s3_dir / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (s3_dir / "model.safetensors").write_bytes(b"original-merged-weights")
+    s3_fp = compute_checkpoint_fingerprint(s3_dir)
+
+    s3_k16 = _valid_paired_block(n=1000, base_f=0.80, fw=35, fl=10, base_p=0.70, pw=40, pl=10)
+    s3_k5 = _valid_paired_block(n=1000, base_f=0.85, fw=15, fl=3, base_p=0.75, pw=12, pl=3)
+    valid_s3_report = {
+        "gate_passed": True,
+        "eligible_count": 2,
+        "base_fused_top1": s3_k16["base_fused_top1"],
+        "base_pure_top1": s3_k16["base_pure_top1"],
+        "base_k5_fused_top1": s3_k5["base_fused_top1"],
+        "base_k5_pure_top1": s3_k5["base_pure_top1"],
+        "selected": {
+            "eligible": True,
+            "all_slices_w_ge_l": True,
+            "k5_all_slices_w_ge_l": True,
+            "fused_top1": s3_k16["fused_top1"],
+            "pure_top1": s3_k16["pure_top1"],
+            "k5_fused_top1": s3_k5["fused_top1"],
+            "k5_pure_top1": s3_k5["pure_top1"],
+            "fused_net": s3_k16["fused_net"],
+            "pure_net": s3_k16["pure_net"],
+            "k5_fused_net": s3_k5["fused_net"],
+            "k5_pure_net": s3_k5["pure_net"],
+            "k16": s3_k16,
+            "k5": s3_k5,
+        },
+        "merged_checkpoint_sha256": s3_fp["checkpoint_sha256"],
+        "merged_checkpoint_files": s3_fp["files"],
+        "ft_source_checkpoint_sha256": ft_fp["checkpoint_sha256"],
+        "base_model_sha256": base_fp["checkpoint_sha256"],
+        "stage1_5_anchor_sha256": s15_fp["checkpoint_sha256"],
+    }
+    (s3_dir / "wise_ft_sweep_report.json").write_text(json.dumps(valid_s3_report), encoding="utf-8")
+    w_rep, w_ok = verify_stage3_resume_gate(
+        s3_dir,
+        expected_ft_model_dir=ft_dir,
+        expected_base_model_dir=base_dir,
+        expected_stage1_5_model_dir=s15_out,
     )
-    w_rep, w_ok = verify_stage3_resume_gate(s3_dir)
     assert w_ok is True and w_rep["eligible_count"] == 2
-
-    # 2) evaluate_release_decision with stage1_5_gate=None MUST BLOCK BOTH staging & production
-    #    even when wise_ft, holdout, official, gguf, and pixel ALL pass!
-    dec_missing_s15 = evaluate_release_decision(
-        stage1_5_gate=None,
-        wise_ft_gate_passed=True,
-        holdout_gate={"passed": True},
-        official_gate={"passed": True, "status": "PASSED"},
-        gguf_gate={"passed": True, "status": "PASSED"},
-        pixel_gate={"passed": True, "status": "PASSED"},
+    w_loader_pass, w_loader_none = _load_validated_wise_ft_report_json(
+        s3_dir / "wise_ft_sweep_report.json",
+        expected_cand_dir=s3_dir,
+        expected_base_dir=base_dir,
+        expected_s15_sha256=s15_fp["checkpoint_sha256"],
     )
-    assert not dec_missing_s15["staging_upload_allowed"]
-    assert not dec_missing_s15["production_release_allowed"]
-    assert "stage1_5_gate_missing" in dec_missing_s15["staging_blockers"]
-    assert "stage1_5_gate_missing" in dec_missing_s15["production_blockers"]
+    assert w_loader_pass is True and w_loader_none is None
 
-    # 2b) Non-bool truthy passed="yes" OR contradictory passed=True with non-empty failures must fail closed
-    for bad_s15 in ({"passed": "yes"}, {"passed": True, "failures": ["some_failure"]}):
+    # Cross-run Stage 1.5 SHA mismatch in standalone release_gate loader -> MUST FAIL!
+    w_xrun_ok, w_xrun_err = _load_validated_wise_ft_report_json(
+        s3_dir / "wise_ft_sweep_report.json",
+        expected_cand_dir=s3_dir,
+        expected_base_dir=base_dir,
+        expected_s15_sha256="f" * 64,
+    )
+    assert not w_xrun_ok and w_xrun_err is not None and "stage1_5_anchor_sha256_mismatch" in w_xrun_err
+
+    # Round #11 HIGH #2: Forged insignificant WiSE-FT (+1 net, fails McNemar/delta) with gate_passed=True -> MUST FAIL!
+    weak_k16 = _valid_paired_block(n=1000, base_f=0.80, fw=2, fl=1, base_p=0.70, pw=2, pl=1)
+    forged_s3 = json.loads(json.dumps(valid_s3_report))
+    forged_s3["selected"]["k16"] = weak_k16
+    forged_s3["selected"]["fused_top1"] = weak_k16["fused_top1"]
+    forged_s3["selected"]["pure_top1"] = weak_k16["pure_top1"]
+    forged_s3["selected"]["fused_net"] = 1
+    forged_s3["selected"]["pure_net"] = 1
+    (s3_dir / "wise_ft_sweep_report.json").write_text(json.dumps(forged_s3), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="contradicts recomputed"):
+        verify_stage3_resume_gate(s3_dir, expected_ft_model_dir=ft_dir, expected_base_model_dir=base_dir)
+    w_forged_ok, w_forged_err = _load_validated_wise_ft_report_json(
+        s3_dir / "wise_ft_sweep_report.json", expected_cand_dir=s3_dir, expected_base_dir=base_dir
+    )
+    assert not w_forged_ok and w_forged_err is not None and "invalid_or_failed_wise_ft" in w_forged_err
+    (s3_dir / "wise_ft_sweep_report.json").write_text(json.dumps(valid_s3_report), encoding="utf-8")
+
+    # Replace merged weights at EXACT SAME path -> Stage 3 resume & standalone release_gate loader MUST FAIL!
+    (s3_dir / "model.safetensors").write_bytes(b"SWAPPED-MERGED-WEIGHTS")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_stage3_resume_gate(s3_dir, expected_ft_model_dir=ft_dir, expected_base_model_dir=base_dir)
+    w_loader_ok, w_loader_err = _load_validated_wise_ft_report_json(
+        s3_dir / "wise_ft_sweep_report.json", expected_cand_dir=s3_dir, expected_base_dir=base_dir
+    )
+    assert not w_loader_ok and w_loader_err is not None and "cand_model_sha256_mismatch" in w_loader_err
+
+    # Restore merged weights, replace Stage 1.5 anchor weights -> Stage 3 resume MUST FAIL!
+    (s3_dir / "model.safetensors").write_bytes(b"original-merged-weights")
+    (s15_out / "model.safetensors").write_bytes(b"SWAPPED-S15-ANCHOR-WEIGHTS")
+    with pytest.raises(RuntimeError, match="stage1_5_anchor_sha256"):
+        verify_stage3_resume_gate(
+            s3_dir,
+            expected_ft_model_dir=ft_dir,
+            expected_base_model_dir=base_dir,
+            expected_stage1_5_model_dir=s15_out,
+        )
+    # Round #11 MEDIUM #5: Standalone _load_validated_stage1_5_gate_json catches on-disk weight swap AND forged manifest!
+    s15_disk_res, s15_disk_err = _load_validated_stage1_5_gate_json(s15_out / "stage1_5_gate.json")
+    assert s15_disk_err is not None and "checkpoint_sha256_mismatch" in s15_disk_err and s15_disk_res["passed"] is False
+    (s15_out / "model.safetensors").write_bytes(b"original-evaluated-s15-weights")
+
+    forged_manifest_fp = tmp_path / "forged_manifest_s15.json"
+    forged_manifest_payload = _make_s15_gate_payload(
+        evaluated_checkpoint_sha256="0" * 64,
+        evaluated_checkpoint_files={"fake": 1},
+    )
+    forged_manifest_fp.write_text(json.dumps(forged_manifest_payload), encoding="utf-8")
+    s15_fm, err_fm = _load_validated_stage1_5_gate_json(forged_manifest_fp)
+    assert err_fm is not None and "invalid_checkpoint_manifest" in err_fm and s15_fm["passed"] is False
+
+    # Replace Stage 2 source weights -> MUST FAIL!
+    (ft_dir / "model.safetensors").write_bytes(b"SWAPPED-STAGE2-WEIGHTS")
+    with pytest.raises(RuntimeError, match="ft_source_checkpoint_sha256"):
+        verify_stage3_resume_gate(s3_dir, expected_ft_model_dir=ft_dir, expected_base_model_dir=base_dir)
+
+    # 2) evaluate_release_decision MUST BLOCK when stage1_5_gate is None, empty k16/k5, or contradictory!
+    from python.eval.release_gate import evaluate_holdout_gate, evaluate_official_split_reports
+
+    v_hold = evaluate_holdout_gate(k16_metrics=s3_k16, k5_metrics=s3_k5)
+    v_off_splits = {
+        "ajimee_v1": {"k16": _valid_paired_block(200, 0.80, 5, 2, 0.70, 5, 2), "k5": _valid_paired_block(200, 0.85, 4, 2, 0.75, 4, 2)},
+        "ajimee_v2_all": {"k16": _valid_paired_block(628, 0.80, 20, 4, 0.70, 20, 4), "k5": _valid_paired_block(628, 0.85, 10, 3, 0.75, 8, 3)},
+        "ajimee_v2_dev": {"k16": _valid_paired_block(298, 0.80, 8, 2, 0.70, 8, 2), "k5": _valid_paired_block(298, 0.85, 5, 2, 0.75, 4, 2)},
+        "ajimee_v2_test": {"k16": _valid_paired_block(130, 0.80, 5, 1, 0.70, 5, 1), "k5": _valid_paired_block(130, 0.85, 3, 1, 0.75, 3, 1)},
+        "anthy_bidir": {"k16": _valid_paired_block(1747, 0.80, 40, 10, 0.70, 40, 10), "k5": _valid_paired_block(1747, 0.85, 20, 5, 0.75, 15, 5)},
+        "anthy_left": {"k16": _valid_paired_block(1747, 0.78, 30, 10, 0.68, 30, 10), "k5": _valid_paired_block(1747, 0.83, 15, 5, 0.73, 12, 5)},
+    }
+    v_off = evaluate_official_split_reports(
+        v_off_splits,
+        pooled_k16=_valid_paired_block(2375, 0.80, 60, 14, 0.70, 60, 14),
+        pooled_k5=_valid_paired_block(2375, 0.85, 30, 8, 0.75, 23, 8),
+    )
+    for bad_s15, exp_blocker in (
+        (None, "stage1_5_gate_missing"),
+        ({"passed": True}, "stage1_5_gate_failed"),
+        ({"passed": True, "failures": [], "k16": {}, "k5": {}}, "stage1_5_gate_failed"),
+        ({"passed": "yes"}, "stage1_5_gate_failed"),
+        (dict(valid_s15_payload, failures=["some_failure"]), "stage1_5_gate_failed"),
+    ):
         dec_bad = evaluate_release_decision(
             stage1_5_gate=bad_s15,
             wise_ft_gate_passed=True,
-            holdout_gate={"passed": True},
-            official_gate={"passed": True, "status": "PASSED"},
-            gguf_gate={"passed": True, "status": "PASSED"},
-            pixel_gate={"passed": True, "status": "PASSED"},
+            holdout_gate=v_hold,
+            official_gate=v_off,
+            gguf_gate={"passed": True, "accuracy_verified": True, "status": "PASSED", "failures": []},
+            pixel_gate={"passed": True, "status": "PASSED", "failures": []},
         )
+        assert not dec_bad["staging_upload_allowed"]
         assert not dec_bad["production_release_allowed"]
-        assert "stage1_5_gate_failed" in dec_bad["production_blockers"]
+        assert exp_blocker in dec_bad["production_blockers"]
 
-    # 2c) Standalone release_gate JSON loaders handle corrupt JSON cleanly without crashing
-    from python.eval.release_gate import _load_validated_stage1_5_gate_json, _load_validated_wise_ft_report_json
-
+    # 2b) Standalone release_gate JSON loaders handle corrupt JSON & empty k16/k5 cleanly without crashing
     corrupt_fp = tmp_path / "corrupt_gate.json"
     corrupt_fp.write_text("{bad json", encoding="utf-8")
     s15_c, err_s15_c = _load_validated_stage1_5_gate_json(corrupt_fp)
     assert err_s15_c == "corrupt_json" and s15_c is not None and s15_c["passed"] is False
     w_c, err_w_c = _load_validated_wise_ft_report_json(corrupt_fp)
     assert w_c is False and err_w_c is not None and "corrupt_json" in err_w_c
+
+    empty_fp = tmp_path / "empty_s15_gate.json"
+    empty_fp.write_text(json.dumps(empty_metrics_gate), encoding="utf-8")
+    s15_e, err_s15_e = _load_validated_stage1_5_gate_json(empty_fp)
+    assert err_s15_e == "invalid_metrics_or_failed" and s15_e is not None and s15_e["passed"] is False
 
 
 def test_v44_wall_clock_cu_watchdog_interrupts_blocking_load_stage3_and_subprocess(
