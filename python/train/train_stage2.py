@@ -203,23 +203,45 @@ class Stage2Config:
 
 
 def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any]]:
-    """Load Stage 2 N-best JSONL records (``{left, right, reading, candidates, label}``)."""
+    """Load Stage 2 N-best JSONL or Parquet records (files or directories of shards)."""
     records: list[dict[str, Any]] = []
+    expanded: list[Path] = []
     for raw_path in input_paths:
         path = Path(raw_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Stage 2 JSONL file not found: {path}")
+        if path.is_dir():
+            shards = sorted(
+                p for p in path.iterdir() if p.is_file() and p.suffix.lower() in (".jsonl", ".parquet")
+            )
+            if not shards:
+                raise FileNotFoundError(f"No Stage 2 .jsonl/.parquet files found in: {path}")
+            expanded.extend(shards)
+        else:
+            if not path.is_file():
+                raise FileNotFoundError(f"Stage 2 file not found: {path}")
+            expanded.append(path)
+
+    for path in expanded:
         check_split(path, allow_train=True)
-        with path.open("r", encoding="utf-8") as f:
-            for line_no, raw_line in enumerate(f, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
+        if path.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path)
+            for rec in table.to_pylist():
                 if not isinstance(rec, dict):
-                    raise TypeError(f"Expected JSON object at {path}:{line_no}")
+                    raise TypeError(f"Expected dict row in parquet {path}")
                 check_split(path, rec, allow_train=True)
                 records.append(rec)
+        else:
+            with path.open("r", encoding="utf-8") as f:
+                for line_no, raw_line in enumerate(f, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if not isinstance(rec, dict):
+                        raise TypeError(f"Expected JSON object at {path}:{line_no}")
+                    check_split(path, rec, allow_train=True)
+                    records.append(rec)
     return records
 
 
@@ -943,8 +965,10 @@ def validation_hits(model, tokenizer, rows: list[Row], config, fusion_config, de
             max_right_chars=config.max_right_chars,
             alpha=0.0 if fusion_config else config.length_penalty_alpha,
         )
+        t_val = time.perf_counter()
+        n_rows = len(rows)
         with autocast_context(device, dtype):
-            for row in rows:
+            for idx, row in enumerate(rows, 1):
                 if row.gold_idx < 0:
                     hits.append(False)
                     continue
@@ -972,6 +996,13 @@ def validation_hits(model, tokenizer, rows: list[Row], config, fusion_config, de
                     )
                     scores = (matrix + prior)[0].tolist()
                 hits.append(top1(scores) == row.gold_idx)
+                if idx % 2000 == 0 or idx == n_rows:
+                    elapsed = max(time.perf_counter() - t_val, 1e-6)
+                    print(
+                        f"[val] {idx:,}/{n_rows:,} ({idx / n_rows * 100:.1f}%) | "
+                        f"{idx / elapsed:.1f} rows/s | acc={sum(hits) / idx * 100:.2f}%",
+                        flush=True,
+                    )
     finally:
         model.train(was_training)
     return hits
@@ -1002,7 +1033,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     val_rows = [row for path in config.val_input_paths for row in load_rows(path)]
     set_seed(config.seed)
     device = select_device(config.device)
-    dtype = torch.float16 if device.type == "mps" else get_default_dtype(device)
+    dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
     records = load_stage2_records(config.input_paths)
@@ -1027,9 +1058,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    # HF may restore BF16 checkpoint parameters even when CPU autocast is disabled.
-    # Keep the CPU optimizer updates in the requested FP32 precision.
-    model.to(device=device, dtype=torch.float32 if device.type == "cpu" else None)
+    # Keep trainable master weights in FP32 so small AdamW updates (~1.5e-5)
+    # do not underflow when resuming from BF16 checkpoints; forward/backward use autocast.
+    model.to(device=device, dtype=torch.float32)
     model.train()
     num_params = count_parameters(model)
 

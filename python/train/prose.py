@@ -122,14 +122,21 @@ def build_prose_candidate_ids(
     has_left: bool,
     max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
 ) -> list[int]:
-    """Encode ``candidate + clipped_right`` as continuation (if ``has_left``) or sentence start."""
+    """Encode ``candidate`` and ``clipped_right`` separately to match Android ``reranker.cpp``.
+
+    Tokenizing ``candidate`` and ``clipped_right`` independently prevents characters across the
+    cursor boundary from merging into unrelated tokens (e.g. ``この先`` + ``生き残るには``
+    merging ``先`` + ``生`` into ``先生``), matching ``reranker.cpp`` lines 1386-1403 identically.
+    """
     clipped_right = clip_prose_right(right, max_right_chars)
-    text = f"{candidate}{clipped_right}"
-    ids = encode_prose_segment(tokenizer, text, with_dummy_prefix=not has_left)
-    if not ids:
+    cand_ids = encode_prose_segment(tokenizer, candidate, with_dummy_prefix=not has_left)
+    if not cand_ids:
         unk_id = tokenizer.unk_token_id if tokenizer.unk_token_id is not None else 0
-        return [int(unk_id)]
-    return ids
+        cand_ids = [int(unk_id)]
+    if not clipped_right:
+        return cand_ids
+    right_ids = encode_prose_segment(tokenizer, clipped_right, with_dummy_prefix=False)
+    return [*cand_ids, *right_ids]
 
 
 def truncate_prose_prefix_for_candidate(

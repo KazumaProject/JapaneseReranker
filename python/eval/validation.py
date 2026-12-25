@@ -46,14 +46,34 @@ def check_split(path: Path, record: dict | None = None, *, allow_train: bool = F
         raise ValueError(f"Locked test data cannot be used for fitting: {path}")
 
 
+def _expand_data_paths(path: Path) -> list[Path]:
+    if path.is_dir():
+        files = sorted(
+            p for p in path.iterdir() if p.is_file() and p.suffix.lower() in (".jsonl", ".parquet")
+        )
+        if not files:
+            raise FileNotFoundError(f"No .jsonl or .parquet files found in directory: {path}")
+        return files
+    return [path]
+
+
 def records(path: Path, *, allow_train: bool = False) -> Iterator[dict]:
-    check_split(path, allow_train=allow_train)
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                row = json.loads(line)
-                check_split(path, row, allow_train=allow_train)
+    for target in _expand_data_paths(path):
+        check_split(target, allow_train=allow_train)
+        if target.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(target)
+            for row in table.to_pylist():
+                check_split(target, row, allow_train=allow_train)
                 yield row
+        else:
+            with target.open(encoding="utf-8") as stream:
+                for line in stream:
+                    if line.strip():
+                        row = json.loads(line)
+                        check_split(target, row, allow_train=allow_train)
+                        yield row
 
 
 @dataclass(frozen=True)

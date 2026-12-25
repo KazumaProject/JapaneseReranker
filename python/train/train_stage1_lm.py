@@ -33,11 +33,38 @@ from python.utils.device import get_default_dtype, select_device
 
 def _iter_raw_texts(input_paths: Sequence[str | Path]) -> list[str]:
     texts: list[str] = []
+    expanded: list[Path] = []
     for raw_path in input_paths:
         path = Path(raw_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Training corpus file not found: {path}")
-        if path.suffix.lower() == ".jsonl":
+        if path.is_dir():
+            shards = sorted(
+                p
+                for p in path.iterdir()
+                if p.is_file() and p.suffix.lower() in (".txt", ".jsonl", ".parquet")
+            )
+            if not shards:
+                raise FileNotFoundError(f"No .txt/.jsonl/.parquet files found in directory: {path}")
+            expanded.extend(shards)
+        else:
+            if not path.is_file():
+                raise FileNotFoundError(f"Training corpus file not found: {path}")
+            expanded.append(path)
+
+    for path in expanded:
+        suffix = path.suffix.lower()
+        if suffix == ".parquet":
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path)
+            col_name = "text" if "text" in table.column_names else (
+                "sentence" if "sentence" in table.column_names else None
+            )
+            if col_name is None:
+                raise ValueError(f"Parquet corpus {path} missing 'text'/'sentence' column: {table.column_names}")
+            for val in table.column(col_name).to_pylist():
+                if isinstance(val, str) and val.strip():
+                    texts.append(val.strip())
+        elif suffix == ".jsonl":
             with path.open("r", encoding="utf-8") as f:
                 for line in f:
                     stripped = line.strip()
@@ -143,6 +170,7 @@ class Stage1LMConfig:
     teacher_model_path: Path | None = None
     kd_alpha: float = 0.5
     kd_temp: float = 1.5
+    embed_lr_scale: float = 1.0
 
 
 def compute_stage1_kd_loss(
@@ -184,7 +212,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
 
     set_seed(config.seed)
     device = select_device(config.device)
-    dtype = get_default_dtype(device)
+    dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
     texts = _iter_raw_texts(config.input_paths)
@@ -200,7 +228,9 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         tokenizer=tokenizer,
         overrides=config.model_overrides if config.resume_from_checkpoint is None else None,
     )
-    model.to(device)
+    # Keep trainable master weights in FP32 so small AdamW updates (~1e-5)
+    # do not underflow when resuming from BF16 checkpoints; forward/backward run in autocast.
+    model.to(device=device, dtype=torch.float32)
     model.train()
     num_params = count_parameters(model)
 
@@ -239,6 +269,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         model,
         lr=config.max_lr,
         weight_decay=config.weight_decay,
+        embed_lr_scale=config.embed_lr_scale,
     )
     scheduler = build_cosine_scheduler(
         optimizer,
@@ -444,6 +475,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--kd-alpha", type=float, default=0.5)
     parser.add_argument("--kd-temp", type=float, default=1.5)
+    parser.add_argument("--embed-lr-scale", type=float, default=1.0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
@@ -472,6 +504,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         teacher_model_path=Path(args.teacher_model) if args.teacher_model else None,
         kd_alpha=args.kd_alpha,
         kd_temp=args.kd_temp,
+        embed_lr_scale=args.embed_lr_scale,
         device=args.device,
         seed=args.seed,
     )
