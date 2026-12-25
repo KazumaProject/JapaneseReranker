@@ -2170,4 +2170,526 @@ def test_v44_wall_clock_cu_watchdog_interrupts_blocking_load_stage3_and_subproce
     assert ticks_after_breach >= 3, f"Watchdog exited after first breach instead of continuing ticks ({ticks_after_breach})"
 
 
+def test_v46_stage2_lineage_blocks_stale_checkpoints_after_stage1_5_retrain(tmp_path: Path) -> None:
+    """Reproduces the b864f0f external-review bug and proves ALL stale-resume & lineage holes are closed:
+    1. Old Stage 2 checkpoint-* (including one already at final step) left after Stage 1.5 re-train
+       can NEVER be selected as resume_from_checkpoint (both proactive purge AND fail-closed lineage block).
+    2. Mock checkpoint-* files without checkpoint_lineage.json / training_state.pt are rejected by BOTH
+       verify_and_resolve_stage_resume AND _find_latest_checkpoint.
+    3. Spoofed stage2_lineage.json + checkpoint_lineage.json without matching training_state.pt extra_state.lineage
+       OR with swapped checkpoint weights at the same path MUST FAIL.
+    4. Stale STAGE2_DONE (from old Stage 1.5) OR tampered stage2_ckpt/best weights MUST FAIL verify_stage2_done_gate.
+    5. Direct train_stage2(..., resume_from_checkpoint=old_ckpt, lineage_metadata=new_lineage) MUST FAIL before loading.
+    6. Legitimate SAME-lineage resume (e.g. step 1 -> 2, including cross-GPU A100->L4 same effective_batch_size) SUCCEEDS.
+    """
+    from python.train.run_semantic_k16_train import (
+        _find_latest_checkpoint,
+        _invalidate_stage_output_dir,
+        build_stage1_5_lineage,
+        build_stage2_lineage,
+        verify_and_resolve_stage_resume,
+        verify_stage2_done_gate,
+    )
+    from python.train.train_stage1_lm import Stage1LMConfig, train_stage1_lm
+    from python.train.train_stage2 import Stage2Config, train_stage2
+    from python.utils.checkpoint_integrity import (
+        CHECKPOINT_LINEAGE_FILENAME,
+        atomic_write_json,
+        compute_checkpoint_fingerprint,
+    )
+
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    tiny_overrides = {
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+    }
+    s15_data_dir = tmp_path / "s15_data"
+    s15_data_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist([{"text": "ライブ変換をする。ライブ変換をする。"} for _ in range(12)]),
+        s15_data_dir / "shard_000.parquet",
+    )
+    s2_data_dir = tmp_path / "s2_data"
+    s2_data_dir.mkdir()
+    s2_row = {
+        "style": "",
+        "left": "この",
+        "right": "をする。",
+        "reading": "らいぶへんかん",
+        "candidates": ["ライブ変換", "ライブ返還"],
+        "label": 0,
+        "viterbi_costs": [1000.0, 1500.0],
+        "teacher_scores": [-0.5, -1.5],
+        "teacher_tier_weight": 1.0,
+        "is_noisy": False,
+        "style_alt_indices": [],
+    }
+    pq.write_table(pa.Table.from_pylist([s2_row] * 8), s2_data_dir / "shard_000.parquet")
+    s2_val_path = tmp_path / "val_general.parquet"
+    pq.write_table(pa.Table.from_pylist([s2_row] * 4), s2_val_path)
+
+    # Create Base V6 + two distinct Stage 1.5 models (Run 1 vs re-trained Run 2)
+    base_dir = tmp_path / "base_v6"
+    s15_run1 = tmp_path / "stage1_5_run1"
+    s15_run2 = tmp_path / "stage1_5_run2"
+    train_stage1_lm(
+        Stage1LMConfig(
+            input_paths=(s15_data_dir,),
+            tokenizer_dir=tok_dir,
+            output_dir=base_dir,
+            seq_len=32,
+            batch_size=2,
+            max_steps=1,
+            model_overrides=tiny_overrides,
+            device="cpu",
+            seed=1,
+        )
+    )
+    s15_lin_1 = build_stage1_5_lineage(
+        tier="xsmall",
+        base_model_dir=base_dir,
+        s15_dir=s15_data_dir,
+        seq_len=32,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-4,
+        kd_alpha=0.25,
+        embed_lr_scale=0.2,
+        seed=11,
+    )
+    assert verify_and_resolve_stage_resume(s15_run1, stage="stage1_5", expected_lineage=s15_lin_1, total_steps=2) is None
+    train_stage1_lm(
+        Stage1LMConfig(
+            input_paths=(s15_data_dir,),
+            tokenizer_dir=tok_dir,
+            output_dir=s15_run1,
+            model_config_path=base_dir,
+            seq_len=32,
+            batch_size=2,
+            max_steps=1,
+            save_every_steps=1,
+            device="cpu",
+            seed=11,
+            lineage_metadata=s15_lin_1,
+        )
+    )
+    # Run 2: different seed -> genuinely distinct Stage 1.5 weights!
+    s15_lin_2 = build_stage1_5_lineage(
+        tier="xsmall",
+        base_model_dir=base_dir,
+        s15_dir=s15_data_dir,
+        seq_len=32,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-4,
+        kd_alpha=0.25,
+        embed_lr_scale=0.2,
+        seed=22,
+    )
+    assert verify_and_resolve_stage_resume(s15_run2, stage="stage1_5", expected_lineage=s15_lin_2, total_steps=2) is None
+    train_stage1_lm(
+        Stage1LMConfig(
+            input_paths=(s15_data_dir,),
+            tokenizer_dir=tok_dir,
+            output_dir=s15_run2,
+            model_config_path=base_dir,
+            seq_len=32,
+            batch_size=2,
+            max_steps=2,
+            save_every_steps=1,
+            device="cpu",
+            seed=22,
+            lineage_metadata=s15_lin_2,
+        )
+    )
+    assert (
+        compute_checkpoint_fingerprint(s15_run1)["checkpoint_sha256"]
+        != compute_checkpoint_fingerprint(s15_run2)["checkpoint_sha256"]
+    )
+    gate1 = s15_run1 / "stage1_5_gate.json"
+    gate2 = s15_run2 / "stage1_5_gate.json"
+    gate1.write_text('{"run": 1}\n', encoding="utf-8")
+    gate2.write_text('{"run": 2}\n', encoding="utf-8")
+
+    # Stage 2 Run 1 (from s15_run1) reaches final step=2 and writes checkpoint-2 + stage2_done_manifest.json
+    s2_out = tmp_path / "stage2_ckpt"
+    s2_lin_run1 = build_stage2_lineage(
+        tier="xsmall",
+        stage2_init=s15_run1,
+        base_model_dir=base_dir,
+        stage1_5_gate_path=gate1,
+        s2_dir=s2_data_dir,
+        mode="prose",
+        seq_len=64,
+        max_candidates=4,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-5,
+        teacher_kd_lambda=0.5,
+        ref_kl_lambda=0.04,
+        seed=42,
+    )
+    assert verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run1, total_steps=2) is None
+    s2_res1 = train_stage2(
+        Stage2Config(
+            input_paths=(s2_data_dir,),
+            val_input_paths=(s2_val_path,),
+            eval_every_steps=1,
+            tokenizer_dir=tok_dir,
+            output_dir=s2_out,
+            model_path_or_config=s15_run1,
+            ref_model_path=s15_run1,
+            mode="prose",
+            seq_len=64,
+            max_candidates=4,
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_lr=1e-5,
+            max_steps=2,
+            save_every_steps=1,
+            teacher_kd_lambda=0.5,
+            ref_kl_lambda=0.04,
+            device="cpu",
+            seed=42,
+            lineage_metadata=s2_lin_run1,
+        )
+    )
+    assert s2_res1.global_step == 2
+    assert (s2_out / "checkpoint-2" / CHECKPOINT_LINEAGE_FILENAME).is_file()
+    assert (s2_out / "best" / CHECKPOINT_LINEAGE_FILENAME).is_file()
+
+    # 1) Legitimate SAME-lineage resume (including A100->L4 same effective_batch_size 1*2 == 2*1) SUCCEEDS!
+    s2_lin_run1_same_eff_bs = build_stage2_lineage(
+        tier="xsmall",
+        stage2_init=s15_run1,
+        base_model_dir=base_dir,
+        stage1_5_gate_path=gate1,
+        s2_dir=s2_data_dir,
+        mode="prose",
+        seq_len=64,
+        max_candidates=4,
+        batch_size=1,
+        grad_accum=2,
+        max_lr=1e-5,
+        teacher_kd_lambda=0.5,
+        ref_kl_lambda=0.04,
+        seed=42,
+    )
+    resumed_ok = verify_and_resolve_stage_resume(
+        s2_out, stage="stage2", expected_lineage=s2_lin_run1_same_eff_bs, total_steps=3
+    )
+    assert resumed_ok == s2_out / "checkpoint-2"
+
+    # Rejects resuming when checkpoint global_step (2) > new total_steps (1)!
+    with pytest.raises(RuntimeError, match="exceeds planned total_steps"):
+        verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run1, total_steps=1)
+
+    # 2) REPRO b864f0f EXTERNAL REVIEW BUG: Stage 1.5 is re-trained (s15_run2), while OLD s2_out/checkpoint-2
+    #    (already at final step=2!) remains on disk -> MUST FAIL CLOSED, NEVER select old checkpoint-2!
+    s2_lin_run2 = build_stage2_lineage(
+        tier="xsmall",
+        stage2_init=s15_run2,
+        base_model_dir=base_dir,
+        stage1_5_gate_path=gate2,
+        s2_dir=s2_data_dir,
+        mode="prose",
+        seq_len=64,
+        max_candidates=4,
+        batch_size=2,
+        grad_accum=1,
+        max_lr=1e-5,
+        teacher_kd_lambda=0.5,
+        ref_kl_lambda=0.04,
+        seed=42,
+    )
+    with pytest.raises(RuntimeError, match="init_model_sha256"):
+        verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run2, total_steps=2)
+
+    # Direct train_stage2 with mismatched lineage_metadata MUST ALSO FAIL before loading weights!
+    with pytest.raises(RuntimeError, match="init_model_sha256"):
+        train_stage2(
+            Stage2Config(
+                input_paths=(s2_data_dir,),
+                tokenizer_dir=tok_dir,
+                output_dir=s2_out,
+                model_path_or_config=s15_run2,
+                ref_model_path=s15_run2,
+                resume_from_checkpoint=s2_out / "checkpoint-2",
+                mode="prose",
+                seq_len=64,
+                max_candidates=4,
+                batch_size=2,
+                gradient_accumulation_steps=1,
+                max_lr=1e-5,
+                max_steps=2,
+                save_every_steps=1,
+                teacher_kd_lambda=0.5,
+                ref_kl_lambda=0.04,
+                device="cpu",
+                seed=42,
+                lineage_metadata=s2_lin_run2,
+            )
+        )
+
+    # 3) Even if someone spoofs stage2_lineage.json + checkpoint-2/checkpoint_lineage.json to Run 2's SHA,
+    #    training_state.pt extra_state.lineage STILL catches the mismatch!
+    orig_s2_lin_text = (s2_out / "stage2_lineage.json").read_text(encoding="utf-8")
+    orig_ckpt2_lin_text = (s2_out / "checkpoint-2" / CHECKPOINT_LINEAGE_FILENAME).read_text(encoding="utf-8")
+    orig_ckpt1_lin_text = (s2_out / "checkpoint-1" / CHECKPOINT_LINEAGE_FILENAME).read_text(encoding="utf-8")
+    orig_root_lin_text = (s2_out / CHECKPOINT_LINEAGE_FILENAME).read_text(encoding="utf-8")
+    orig_best_lin_text = (s2_out / "best" / CHECKPOINT_LINEAGE_FILENAME).read_text(encoding="utf-8")
+    orig_best_bm_text = (s2_out / "best" / "best_metric.json").read_text(encoding="utf-8")
+    try:
+        atomic_write_json(s2_out / "stage2_lineage.json", s2_lin_run2)
+        for lp in (
+            s2_out / CHECKPOINT_LINEAGE_FILENAME,
+            s2_out / "best" / CHECKPOINT_LINEAGE_FILENAME,
+            s2_out / "best" / "best_metric.json",
+            s2_out / "checkpoint-1" / CHECKPOINT_LINEAGE_FILENAME,
+            s2_out / "checkpoint-2" / CHECKPOINT_LINEAGE_FILENAME,
+        ):
+            d = json.loads(lp.read_text(encoding="utf-8"))
+            d["lineage"] = s2_lin_run2
+            atomic_write_json(lp, d)
+        with pytest.raises(RuntimeError, match="training_state.pt extra_state.lineage mismatch"):
+            verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run2, total_steps=3)
+    finally:
+        (s2_out / "stage2_lineage.json").write_text(orig_s2_lin_text, encoding="utf-8")
+        (s2_out / "checkpoint-2" / CHECKPOINT_LINEAGE_FILENAME).write_text(orig_ckpt2_lin_text, encoding="utf-8")
+        (s2_out / "checkpoint-1" / CHECKPOINT_LINEAGE_FILENAME).write_text(orig_ckpt1_lin_text, encoding="utf-8")
+        (s2_out / CHECKPOINT_LINEAGE_FILENAME).write_text(orig_root_lin_text, encoding="utf-8")
+        (s2_out / "best" / CHECKPOINT_LINEAGE_FILENAME).write_text(orig_best_lin_text, encoding="utf-8")
+        (s2_out / "best" / "best_metric.json").write_text(orig_best_bm_text, encoding="utf-8")
+
+    # 4) Same-path weight swap inside checkpoint-2 OR best/ -> MUST FAIL SHA-256 check!
+    ckpt2_weights = s2_out / "checkpoint-2" / "model.safetensors"
+    orig_w = ckpt2_weights.read_bytes()
+    ckpt2_weights.write_bytes(b"TAMPERED-CKPT2-WEIGHTS")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run1, total_steps=3)
+    ckpt2_weights.write_bytes(orig_w)
+
+    best_weights = s2_out / "best" / "model.safetensors"
+    orig_bw = best_weights.read_bytes()
+    best_weights.write_bytes(b"TAMPERED-BEST-WEIGHTS")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run1, total_steps=3)
+    best_weights.write_bytes(orig_bw)
+
+    # 5) Mock/simulated checkpoint-9999 directory (without checkpoint_lineage.json) MUST BE REJECTED!
+    mock_s2 = tmp_path / "mock_stage2"
+    mock_ckpt = mock_s2 / "checkpoint-9999"
+    mock_ckpt.mkdir(parents=True)
+    (mock_ckpt / "config.json").write_text('{"hidden_size": 32}', encoding="utf-8")
+    (mock_ckpt / "model.safetensors").write_bytes(b"fake-final-step-model")
+    assert _find_latest_checkpoint(mock_s2) is None
+    with pytest.raises(RuntimeError, match="WITHOUT stage2_lineage.json"):
+        verify_and_resolve_stage_resume(mock_s2, stage="stage2", expected_lineage=s2_lin_run2, total_steps=100)
+
+    # 6) verify_stage2_done_gate blocks missing manifest, stale Stage 1.5 lineage, and tampered best/ weights!
+    (s2_out / "STAGE2_DONE").write_text("ok\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="MISSING"):
+        verify_stage2_done_gate(s2_out, expected_lineage=s2_lin_run1)
+
+    best_fp = compute_checkpoint_fingerprint(s2_out / "best")
+    s2_fp = compute_checkpoint_fingerprint(s2_out)
+    atomic_write_json(
+        s2_out / "stage2_done_manifest.json",
+        {
+            "schema_version": "v4_6",
+            "lineage": s2_lin_run1,
+            "global_step": 2,
+            "best_checkpoint": str(s2_out / "best"),
+            "best_checkpoint_sha256": best_fp["checkpoint_sha256"],
+            "best_checkpoint_files": best_fp["files"],
+            "final_checkpoint_sha256": s2_fp["checkpoint_sha256"],
+            "final_checkpoint_files": s2_fp["files"],
+        },
+    )
+    assert verify_stage2_done_gate(s2_out, expected_lineage=s2_lin_run1) == s2_out / "best"
+    with pytest.raises(RuntimeError, match="init_model_sha256"):
+        verify_stage2_done_gate(s2_out, expected_lineage=s2_lin_run2)
+    best_weights.write_bytes(b"TAMPERED-BEST-AFTER-DONE")
+    with pytest.raises(RuntimeError, match="checkpoint_sha256_mismatch"):
+        verify_stage2_done_gate(s2_out, expected_lineage=s2_lin_run1)
+    best_weights.write_bytes(orig_bw)
+
+    # 7) Proactive downstream invalidation purges ALL old checkpoint-*, STAGE2_DONE, and lets Run 2 train fresh!
+    _invalidate_stage_output_dir(s2_out, reason="Stage 1.5 re-trained")
+    assert not s2_out.exists()
+    assert verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run2, total_steps=2) is None
+    s2_res2 = train_stage2(
+        Stage2Config(
+            input_paths=(s2_data_dir,),
+            tokenizer_dir=tok_dir,
+            output_dir=s2_out,
+            model_path_or_config=s15_run2,
+            ref_model_path=s15_run2,
+            mode="prose",
+            seq_len=64,
+            max_candidates=4,
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_lr=1e-5,
+            max_steps=2,
+            save_every_steps=1,
+            teacher_kd_lambda=0.5,
+            ref_kl_lambda=0.04,
+            device="cpu",
+            seed=42,
+            lineage_metadata=s2_lin_run2,
+        )
+    )
+    assert s2_res2.global_step == 2
+    assert len(s2_res2.loss_history) == 2  # Genuinely trained 2 fresh steps from s15_run2!
+
+    # 8) Round #13 regression tests (H1, H2, H3, M4, M5):
+    from python.utils.checkpoint_integrity import (
+        atomic_publish_final_files,
+        atomic_replace_dir,
+        parse_canonical_checkpoint_step,
+        recover_and_cleanup_atomic_temp_dirs,
+        verify_checkpoint_lineage,
+    )
+
+    # H1: Leftover `.final.tmp` from interrupted final save is cleaned without harming resume!
+    interrupted_final = s2_out / ".final.tmp"
+    interrupted_final.mkdir()
+    (interrupted_final / "model.safetensors").write_bytes(b"half-written-fuse-blob")
+    assert verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run2, total_steps=3) == s2_out / "checkpoint-2"
+    assert not interrupted_final.exists()
+
+    # H2a: Mid-swap crash (`.best.old` exists while `best/` is absent) rolls back cleanly instead of deleting `best/`!
+    swap_root = tmp_path / "swap_recovery"
+    swap_root.mkdir()
+    old_best = swap_root / ".best.old"
+    old_best.mkdir()
+    (old_best / "sentinel.txt").write_text("preserved-best\n", encoding="utf-8")
+    partial_tmp = swap_root / ".best.tmp"
+    partial_tmp.mkdir()
+    (partial_tmp / "partial.txt").write_text("incomplete\n", encoding="utf-8")
+    recover_and_cleanup_atomic_temp_dirs(swap_root)
+    assert (swap_root / "best" / "sentinel.txt").read_text(encoding="utf-8") == "preserved-best\n"
+    assert not old_best.exists() and not partial_tmp.exists()
+
+    # H2b: Broken symlink at target_dir or backup does NOT crash atomic_replace_dir!
+    broken_target = swap_root / "broken_target"
+    broken_target.symlink_to(swap_root / "does_not_exist_target")
+    new_tmp = swap_root / ".broken_target.tmp"
+    new_tmp.mkdir()
+    (new_tmp / "ok.txt").write_text("replaced\n", encoding="utf-8")
+    atomic_replace_dir(new_tmp, broken_target)
+    assert broken_target.is_dir() and not broken_target.is_symlink()
+    assert (broken_target / "ok.txt").read_text(encoding="utf-8") == "replaced\n"
+
+    # H3: Non-canonical checkpoint names (`checkpoint-01`, `checkpoint-010`, Unicode `checkpoint-٢`, `checkpoint-0`) MUST FAIL!
+    assert parse_canonical_checkpoint_step("checkpoint-10") == 10
+    for bad_name in ("checkpoint-0", "checkpoint-01", "checkpoint-010", "checkpoint-٢", "checkpoint-abc"):
+        assert parse_canonical_checkpoint_step(bad_name) is None
+    bad_zero_pad = s2_out / "checkpoint-02"
+    bad_zero_pad.mkdir()
+    with pytest.raises(RuntimeError, match="non-canonical checkpoint directory name"):
+        verify_and_resolve_stage_resume(s2_out, stage="stage2", expected_lineage=s2_lin_run2, total_steps=3)
+    bad_zero_pad.rmdir()
+
+    # M4: Stage 2 best/best_metric.json reconciles superior on-disk score so resume never overwrites better best/
+    #     AND non-numeric best_metric.json is rejected cleanly by verify_and_resolve_stage_resume!
+    s2_bm_test = tmp_path / "stage2_bm_reconcile"
+    assert verify_and_resolve_stage_resume(s2_bm_test, stage="stage2", expected_lineage=s2_lin_run2, total_steps=3) is None
+    train_stage2(
+        Stage2Config(
+            input_paths=(s2_data_dir,),
+            val_input_paths=(s2_val_path,),
+            eval_every_steps=1,
+            tokenizer_dir=tok_dir,
+            output_dir=s2_bm_test,
+            model_path_or_config=s15_run2,
+            ref_model_path=s15_run2,
+            mode="prose",
+            seq_len=64,
+            max_candidates=4,
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_lr=1e-5,
+            max_steps=1,
+            save_every_steps=1,
+            teacher_kd_lambda=0.5,
+            ref_kl_lambda=0.04,
+            device="cpu",
+            seed=42,
+            lineage_metadata=s2_lin_run2,
+        )
+    )
+    bm_path = s2_bm_test / "best" / "best_metric.json"
+    assert bm_path.is_file()
+    bm_orig = json.loads(bm_path.read_text(encoding="utf-8"))
+    assert 0.0 <= float(bm_orig["val_fused_top1"]) <= 1.0
+    # Simulate superior on-disk best/ (score=1.0) vs lower training_state best_score -> resume MUST NOT overwrite best/!
+    best_sentinel = s2_bm_test / "best" / "superior_best_sentinel.txt"
+    best_sentinel.write_text("keep-me\n", encoding="utf-8")
+    atomic_write_json(bm_path, {"step": 1, "val_fused_top1": 1.0, "lineage": s2_lin_run2})
+    train_stage2(
+        Stage2Config(
+            input_paths=(s2_data_dir,),
+            val_input_paths=(s2_val_path,),
+            eval_every_steps=1,
+            tokenizer_dir=tok_dir,
+            output_dir=s2_bm_test,
+            model_path_or_config=s15_run2,
+            ref_model_path=s15_run2,
+            resume_from_checkpoint=s2_bm_test / "checkpoint-1",
+            mode="prose",
+            seq_len=64,
+            max_candidates=4,
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_lr=1e-5,
+            max_steps=2,
+            save_every_steps=1,
+            teacher_kd_lambda=0.5,
+            ref_kl_lambda=0.04,
+            device="cpu",
+            seed=42,
+            lineage_metadata=s2_lin_run2,
+        )
+    )
+    assert best_sentinel.is_file(), "Resume overwrote superior on-disk best/ checkpoint!"
+    # Non-numeric best_metric.json MUST be rejected cleanly
+    atomic_write_json(bm_path, {"step": 1, "val_fused_top1": "not-a-number", "lineage": s2_lin_run2})
+    with pytest.raises(RuntimeError, match="invalid .* val_fused_top1"):
+        verify_and_resolve_stage_resume(s2_bm_test, stage="stage2", expected_lineage=s2_lin_run2, total_steps=3)
+
+    # M5: Failed verify_checkpoint_lineage AFTER loading training_state.pt MUST NOT retain optimizer tensors in traceback!
+    lin2_path = s2_out / "checkpoint-2" / CHECKPOINT_LINEAGE_FILENAME
+    orig_lin2 = lin2_path.read_text(encoding="utf-8")
+    try:
+        spoofed = json.loads(orig_lin2)
+        spoofed["lineage"] = s2_lin_run1  # passes JSON lineage check, forces torch.load(training_state.pt) -> fails there!
+        atomic_write_json(lin2_path, spoofed)
+        try:
+            verify_checkpoint_lineage(
+                s2_out / "checkpoint-2",
+                expected_lineage=s2_lin_run1,
+                expected_step=2,
+                require_training_state=True,
+            )
+            raise AssertionError("Expected training_state.pt lineage mismatch RuntimeError")
+        except RuntimeError as exc:
+            assert "training_state.pt extra_state.lineage mismatch" in str(exc)
+            tb = exc.__traceback__
+            while tb is not None:
+                for lname, lval in tb.tb_frame.f_locals.items():
+                    assert not isinstance(lval, torch.Tensor), f"Leaked tensor in traceback local {lname}"
+                    if isinstance(lval, dict) and "optimizer_state_dict" in lval:
+                        raise AssertionError(f"Leaked full training_state dict in traceback local {lname}")
+                tb = tb.tb_next
+    finally:
+        lin2_path.write_text(orig_lin2, encoding="utf-8")
+
+
+
+
 

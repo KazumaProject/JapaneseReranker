@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import shutil
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -44,6 +45,18 @@ from python.train.prose import (
     truncate_prose_prefix_for_candidate,
 )
 from python.train.style import normalize_style_prefix
+from python.utils.checkpoint_integrity import (
+    _is_nonbool_finite_float,
+    _is_nonbool_int,
+    _reject_json_constant,
+    atomic_publish_final_files,
+    atomic_replace_dir,
+    atomic_write_json,
+    diff_lineage,
+    parse_canonical_checkpoint_step,
+    verify_checkpoint_lineage,
+    write_checkpoint_lineage,
+)
 from python.utils.device import get_default_dtype, select_device
 
 DEFAULT_STAGE2_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "train_stage2.yaml"
@@ -121,6 +134,7 @@ class Stage2Config:
     eval_baseline_model_path: Path | None = None
     arrow_ipc_cache_dir: Path | None = None
     step_budget_cb: Any = None
+    lineage_metadata: Mapping[str, Any] | None = None
 
     @classmethod
     def from_yaml(
@@ -1545,6 +1559,33 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         del records
     collator = Stage2ListwiseCollator(tokenizer=tokenizer, seq_len=config.seq_len)
 
+    steps_per_epoch = max(
+        1,
+        (len(dataset) + config.batch_size - 1)
+        // config.batch_size
+        // config.gradient_accumulation_steps,
+    )
+    total_steps = (
+        config.max_steps if config.max_steps is not None else max(1, steps_per_epoch * config.epochs)
+    )
+    warmup_steps = min(config.warmup_steps, max(0, total_steps // 2))
+
+    if config.resume_from_checkpoint is not None and config.lineage_metadata is not None:
+        exp_step: int | None = None
+        if config.resume_from_checkpoint.name.startswith("checkpoint-"):
+            exp_step = parse_canonical_checkpoint_step(config.resume_from_checkpoint.name)
+            if exp_step is None:
+                raise RuntimeError(
+                    f"Refusing to resume Stage 2 from non-canonical checkpoint dir: {config.resume_from_checkpoint}"
+                )
+        verify_checkpoint_lineage(
+            config.resume_from_checkpoint,
+            expected_lineage=config.lineage_metadata,
+            expected_step=exp_step,
+            max_allowed_step=total_steps,
+            require_training_state=True,
+        )
+
     init_source = (
         config.resume_from_checkpoint
         if config.resume_from_checkpoint is not None
@@ -1608,17 +1649,6 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         if config.ref_kl_lambda <= 0:
             ref_model = None
 
-    steps_per_epoch = max(
-        1,
-        (len(dataset) + config.batch_size - 1)
-        // config.batch_size
-        // config.gradient_accumulation_steps,
-    )
-    total_steps = (
-        config.max_steps if config.max_steps is not None else max(1, steps_per_epoch * config.epochs)
-    )
-    warmup_steps = min(config.warmup_steps, max(0, total_steps // 2))
-
     optimizer = create_optimizer(
         model,
         lr=config.max_lr,
@@ -1656,6 +1686,29 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         best_score = float(extra.get("best_score", -1.0))
         best_step = extra.get("best_step", None)
         stale = int(extra.get("stale", 0))
+
+    # Reconcile best_score / best_step against on-disk best/best_metric.json so resuming after
+    # eval_every_steps < save_every_steps (or a crash between best/ and checkpoint-N) never
+    # overwrites a superior on-disk best/ checkpoint with a worse score!
+    disk_bm_path = config.output_dir / "best" / "best_metric.json"
+    if disk_bm_path.is_file():
+        try:
+            disk_bm = json.loads(disk_bm_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+        except Exception as exc:
+            raise RuntimeError(f"Corrupted Stage 2 best_metric.json ({disk_bm_path}): {exc}") from exc
+        if isinstance(disk_bm, Mapping):
+            lineage_ok = (
+                config.lineage_metadata is None
+                or not diff_lineage(disk_bm.get("lineage"), config.lineage_metadata)
+            )
+            disk_score_raw = disk_bm.get("val_fused_top1")
+            disk_step_raw = disk_bm.get("step")
+            if lineage_ok and _is_nonbool_finite_float(disk_score_raw):
+                disk_score = float(disk_score_raw)
+                if disk_score > best_score:
+                    best_score = disk_score
+                    if _is_nonbool_int(disk_step_raw) and int(disk_step_raw) >= 1:
+                        best_step = int(disk_step_raw)
 
     use_grad_scaler = device.type == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
@@ -1900,35 +1953,68 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                             best_score = metrics["val_fused_top1"]
                             stale = 0
                             best_step = global_step
+                            best_tmp = config.output_dir / ".best.tmp"
+                            shutil.rmtree(best_tmp, ignore_errors=True)
                             save_hf_checkpoint(
                                 model,
                                 tokenizer,
-                                config.output_dir / "best",
+                                best_tmp,
                                 source_tokenizer_dir=config.tokenizer_dir,
                             )
+                            if config.lineage_metadata is not None:
+                                write_checkpoint_lineage(
+                                    best_tmp,
+                                    lineage=config.lineage_metadata,
+                                    global_step=global_step,
+                                    checkpoint_kind="best",
+                                )
+                            best_metric_payload: dict[str, Any] = {
+                                "step": int(global_step),
+                                "val_fused_top1": float(best_score),
+                            }
+                            if config.lineage_metadata is not None:
+                                best_metric_payload["lineage"] = dict(config.lineage_metadata)
+                            atomic_write_json(best_tmp / "best_metric.json", best_metric_payload)
+                            atomic_replace_dir(best_tmp, config.output_dir / "best")
                         else:
                             stale += 1
                             stopped = stale >= config.early_stop_patience
 
-                    saved_now = False
-                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
-                        ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                    def _save_stage2_step_ckpt(step_idx: int) -> None:
+                        ckpt_dir = config.output_dir / f"checkpoint-{step_idx}"
+                        tmp_dir = config.output_dir / f".checkpoint-{step_idx}.tmp"
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        extra_st: dict[str, Any] = {
+                            "consumed_samples": consumed_samples,
+                            "best_score": best_score,
+                            "best_step": best_step,
+                            "stale": stale,
+                        }
+                        if config.lineage_metadata is not None:
+                            extra_st["lineage"] = dict(config.lineage_metadata)
                         save_hf_checkpoint(
                             model=model,
                             tokenizer=tokenizer,
-                            output_dir=ckpt_dir,
+                            output_dir=tmp_dir,
                             source_tokenizer_dir=config.tokenizer_dir,
                             optimizer=optimizer,
                             scheduler=scheduler,
-                            global_step=global_step,
+                            global_step=step_idx,
                             loss_history=loss_history,
-                            extra_state={
-                                "consumed_samples": consumed_samples,
-                                "best_score": best_score,
-                                "best_step": best_step,
-                                "stale": stale,
-                            },
+                            extra_state=extra_st,
                         )
+                        if config.lineage_metadata is not None:
+                            write_checkpoint_lineage(
+                                tmp_dir,
+                                lineage=config.lineage_metadata,
+                                global_step=step_idx,
+                                checkpoint_kind="checkpoint",
+                            )
+                        atomic_replace_dir(tmp_dir, ckpt_dir)
+
+                    saved_now = False
+                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
+                        _save_stage2_step_ckpt(global_step)
                         saved_now = True
 
                     budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
@@ -1949,23 +2035,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                             )
                         except Exception:
                             if not saved_now and global_step > start_step:
-                                ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
-                                save_hf_checkpoint(
-                                    model=model,
-                                    tokenizer=tokenizer,
-                                    output_dir=ckpt_dir,
-                                    source_tokenizer_dir=config.tokenizer_dir,
-                                    optimizer=optimizer,
-                                    scheduler=scheduler,
-                                    global_step=global_step,
-                                    loss_history=loss_history,
-                                    extra_state={
-                                        "consumed_samples": consumed_samples,
-                                        "best_score": best_score,
-                                        "best_step": best_step,
-                                        "stale": stale,
-                                    },
-                                )
+                                _save_stage2_step_ckpt(global_step)
                             raise
 
                     if stopped or global_step >= total_steps:
@@ -1980,22 +2050,35 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                 except Exception:
                     pass
 
+    final_extra: dict[str, Any] = {
+        "consumed_samples": consumed_samples,
+        "best_score": best_score,
+        "best_step": best_step,
+        "stale": stale,
+    }
+    if config.lineage_metadata is not None:
+        final_extra["lineage"] = dict(config.lineage_metadata)
+    final_tmp = config.output_dir / ".final.tmp"
+    shutil.rmtree(final_tmp, ignore_errors=True)
     save_hf_checkpoint(
         model=model,
         tokenizer=tokenizer,
-        output_dir=config.output_dir,
+        output_dir=final_tmp,
         source_tokenizer_dir=config.tokenizer_dir,
         optimizer=optimizer,
         scheduler=scheduler,
         global_step=global_step,
         loss_history=loss_history,
-        extra_state={
-            "consumed_samples": consumed_samples,
-            "best_score": best_score,
-            "best_step": best_step,
-            "stale": stale,
-        },
+        extra_state=final_extra,
     )
+    if config.lineage_metadata is not None:
+        write_checkpoint_lineage(
+            final_tmp,
+            lineage=config.lineage_metadata,
+            global_step=global_step if global_step >= 1 else None,
+            checkpoint_kind="final",
+        )
+    atomic_publish_final_files(final_tmp, config.output_dir)
 
     return Stage2TrainResult(
         global_step=global_step,

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import hashlib
 import json
 import math
 import os
@@ -78,6 +79,19 @@ from python.train.train_stage2 import (
     Stage2Config,
     train_stage2,
     validation_hits_batched,
+)
+from python.utils.checkpoint_integrity import (
+    CHECKPOINT_LINEAGE_FILENAME,
+    TRAINING_STATE_FILENAME,
+    _is_nonbool_finite_float,
+    _is_nonbool_int,
+    atomic_replace_dir,
+    atomic_write_json,
+    diff_lineage,
+    parse_canonical_checkpoint_step,
+    recover_and_cleanup_atomic_temp_dirs,
+    verify_checkpoint_lineage,
+    write_checkpoint_lineage,
 )
 from python.utils.colab_cu import (
     CUBudgetExceededError,
@@ -386,18 +400,399 @@ def _read_external_project_cu(
     return ext_cu
 
 
-def _find_latest_checkpoint(parent: Path) -> Path | None:
+def _compute_stage1_5_dataset_fingerprint(s15_dir: Path) -> str:
+    """Deterministic SHA-256 fingerprint of the Stage 1.5 corpus directory (file names + sizes)."""
+    if s15_dir.is_file():
+        items = [[s15_dir.name, int(s15_dir.stat().st_size)]]
+    elif s15_dir.is_dir():
+        files = sorted(
+            p for p in s15_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".parquet", ".jsonl", ".txt")
+        )
+        items = [[p.name, int(p.stat().st_size)] for p in files]
+    else:
+        raise FileNotFoundError(f"Stage 1.5 dataset path does not exist: {s15_dir}")
+    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _compute_stage2_dataset_fingerprint(s2_dir: Path) -> str:
+    """Cryptographic SHA-256 fingerprint of Stage 2 training data (uses DISTILL_MANIFEST SHAs when present)."""
+    manifest_path = s2_dir / "DISTILL_MANIFEST.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+        shards = manifest.get("shards") or {}
+        payload = {
+            "scorer_version": manifest.get("scorer_version"),
+            "distill_recipe_sha256": manifest.get("distill_recipe_sha256"),
+            "shards": [
+                [
+                    str(k),
+                    str(v.get("distilled_shard_sha256", "")),
+                    str(v.get("raw_shard_sha256", "")),
+                ]
+                for k, v in sorted(shards.items())
+                if isinstance(v, Mapping)
+            ],
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    if s2_dir.is_file():
+        items = [[s2_dir.name, int(s2_dir.stat().st_size)]]
+    elif s2_dir.is_dir():
+        files = sorted(
+            p for p in s2_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".parquet", ".jsonl")
+        )
+        items = [[p.name, int(p.stat().st_size)] for p in files]
+    else:
+        raise FileNotFoundError(f"Stage 2 dataset path does not exist: {s2_dir}")
+    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def build_stage1_5_lineage(
+    *,
+    tier: str,
+    base_model_dir: Path,
+    s15_dir: Path,
+    seq_len: int,
+    batch_size: int,
+    grad_accum: int,
+    max_lr: float,
+    kd_alpha: float,
+    embed_lr_scale: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Build cryptographic lineage metadata binding Stage 1.5 checkpoints to Base V6 + corpus + recipe."""
+    return {
+        "schema_version": "v4_6",
+        "stage": "stage1_5",
+        "tier": str(tier),
+        "base_model_sha256": compute_checkpoint_fingerprint(base_model_dir)["checkpoint_sha256"],
+        "dataset_fingerprint": _compute_stage1_5_dataset_fingerprint(s15_dir),
+        "seq_len": int(seq_len),
+        "effective_batch_size": int(batch_size) * int(grad_accum),
+        "max_lr": float(max_lr),
+        "kd_alpha": float(kd_alpha),
+        "embed_lr_scale": float(embed_lr_scale),
+        "seed": int(seed),
+    }
+
+
+def build_stage2_lineage(
+    *,
+    tier: str,
+    stage2_init: Path,
+    base_model_dir: Path,
+    stage1_5_gate_path: Path | None,
+    s2_dir: Path,
+    mode: str,
+    seq_len: int,
+    max_candidates: int,
+    batch_size: int,
+    grad_accum: int,
+    max_lr: float,
+    teacher_kd_lambda: float,
+    ref_kl_lambda: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Build cryptographic lineage metadata binding Stage 2 checkpoints to exact Stage 1.5 init + Base V6 + data."""
+    gate_sha = (
+        file_sha256(stage1_5_gate_path)
+        if (stage1_5_gate_path is not None and stage1_5_gate_path.is_file())
+        else None
+    )
+    return {
+        "schema_version": "v4_6",
+        "stage": "stage2",
+        "tier": str(tier),
+        "init_model_sha256": compute_checkpoint_fingerprint(stage2_init)["checkpoint_sha256"],
+        "base_model_sha256": compute_checkpoint_fingerprint(base_model_dir)["checkpoint_sha256"],
+        "stage1_5_gate_sha256": gate_sha,
+        "dataset_fingerprint": _compute_stage2_dataset_fingerprint(s2_dir),
+        "mode": str(mode),
+        "seq_len": int(seq_len),
+        "max_candidates": int(max_candidates),
+        "effective_batch_size": int(batch_size) * int(grad_accum),
+        "max_lr": float(max_lr),
+        "teacher_kd_lambda": float(teacher_kd_lambda),
+        "ref_kl_lambda": float(ref_kl_lambda),
+        "seed": int(seed),
+    }
+
+
+def _invalidate_stage_output_dir(stage_dir: Path, *, reason: str) -> None:
+    """Completely purge a stale downstream stage directory (all checkpoint-*, best/, weights, markers)."""
+    if stage_dir.is_symlink() or stage_dir.is_file():
+        print(f"[pipeline] Removing stale downstream path {stage_dir} ({reason})", flush=True)
+        stage_dir.unlink()
+    elif stage_dir.is_dir():
+        print(f"[pipeline] Purging stale downstream directory {stage_dir} ({reason})", flush=True)
+        shutil.rmtree(stage_dir)
+
+
+def _cleanup_stray_atomic_temp_dirs(stage_dir: Path) -> None:
+    recover_and_cleanup_atomic_temp_dirs(stage_dir)
+
+
+def verify_and_resolve_stage_resume(
+    stage_dir: Path,
+    *,
+    stage: str,
+    expected_lineage: Mapping[str, Any],
+    total_steps: int | None = None,
+) -> Path | None:
+    """Strictly separate NEW runs from verified RESUME runs (blocks stale/mock/mismatched checkpoints).
+
+    - If ``stage_dir`` has no existing run artifacts: records ``{stage}_lineage.json`` and returns ``None``.
+    - If ``stage_dir`` contains ANY pre-existing lineage file, ``checkpoint-*``, ``best/``, or model files:
+      refuses fail-closed (``RuntimeError``) unless EVERY artifact matches ``expected_lineage``,
+      the latest ``checkpoint-*`` passes cryptographic SHA-256 + ``training_state.pt`` lineage verification,
+      and its ``global_step <= total_steps``.
+    """
+    _cleanup_stray_atomic_temp_dirs(stage_dir)
+    lineage_file = stage_dir / f"{stage}_lineage.json"
+    ckpt_dirs: list[Path] = []
+    best_dir = stage_dir / "best"
+    has_root_artifact = False
+    if stage_dir.is_dir():
+        for p in stage_dir.iterdir():
+            if p.is_dir() and p.name.startswith("checkpoint-"):
+                ckpt_dirs.append(p)
+            elif p.is_file() and (
+                p.name in ("config.json", TRAINING_STATE_FILENAME, CHECKPOINT_LINEAGE_FILENAME)
+                or p.name.endswith(".safetensors")
+                or (p.name.endswith(".bin") and p.name not in ("training_args.bin", "optimizer.bin", "scheduler.bin"))
+            ):
+                has_root_artifact = True
+
+    if not lineage_file.is_file() and not ckpt_dirs and not best_dir.exists() and not has_root_artifact:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(lineage_file, expected_lineage)
+        return None
+
+    # Existing state detected: MUST have a valid matching {stage}_lineage.json!
+    if not lineage_file.is_file():
+        raise RuntimeError(
+            f"Refusing to resume {stage} in {stage_dir}: pre-existing checkpoint/model artifacts found "
+            f"WITHOUT {lineage_file.name}. Remove stale {stage_dir} to start a clean run."
+        )
+    try:
+        saved_run_lineage = json.loads(
+            lineage_file.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refusing to resume {stage} in {stage_dir}: corrupted {lineage_file}: {exc}"
+        ) from exc
+    run_diffs = diff_lineage(saved_run_lineage, expected_lineage)
+    if run_diffs:
+        raise RuntimeError(
+            f"Refusing to resume {stage} in {stage_dir}: {lineage_file.name} does not match current "
+            f"training source ({'; '.join(run_diffs)}). Purge stale {stage_dir} to start fresh."
+        )
+
+    # Verify best/ subdirectory if present (blocks stale or weight-swapped best/)
+    if best_dir.exists():
+        if not best_dir.is_dir():
+            raise RuntimeError(f"Refusing to resume {stage}: {best_dir} is not a directory.")
+        verify_checkpoint_lineage(
+            best_dir,
+            expected_lineage=expected_lineage,
+            require_training_state=False,
+            verify_disk_sha=True,
+        )
+        bm_path = best_dir / "best_metric.json"
+        if bm_path.is_file():
+            try:
+                bm = json.loads(bm_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            except Exception as exc:
+                raise RuntimeError(f"Refusing to resume {stage}: corrupted {bm_path}: {exc}") from exc
+            if not isinstance(bm, Mapping):
+                raise RuntimeError(f"Refusing to resume {stage}: invalid {bm_path} root.")
+            bm_diffs = diff_lineage(bm.get("lineage"), expected_lineage)
+            if bm_diffs:
+                raise RuntimeError(
+                    f"Refusing to resume {stage}: {bm_path} lineage mismatch ({'; '.join(bm_diffs)})."
+                )
+            bm_step = bm.get("step")
+            if not _is_nonbool_int(bm_step) or int(bm_step) < 1:
+                raise RuntimeError(f"Refusing to resume {stage}: invalid {bm_path} step={bm_step!r}.")
+            if stage == "stage1_5":
+                for mk in ("fused_top1", "pure_top1"):
+                    mv = bm.get(mk)
+                    if not _is_nonbool_finite_float(mv) or not (0.0 <= float(mv) <= 1.0):
+                        raise RuntimeError(f"Refusing to resume {stage}: invalid {bm_path} {mk}={mv!r}.")
+            elif stage == "stage2":
+                mv = bm.get("val_fused_top1")
+                if not _is_nonbool_finite_float(mv) or not (0.0 <= float(mv) <= 1.0):
+                    raise RuntimeError(f"Refusing to resume {stage}: invalid {bm_path} val_fused_top1={mv!r}.")
+
+    # Verify root checkpoint files if present
+    if has_root_artifact:
+        verify_checkpoint_lineage(
+            stage_dir,
+            expected_lineage=expected_lineage,
+            require_training_state=False,
+            verify_disk_sha=True,
+        )
+
+    if not ckpt_dirs:
+        return None
+
+    parsed_ckpts: list[tuple[int, Path]] = []
+    for p in ckpt_dirs:
+        step = parse_canonical_checkpoint_step(p.name)
+        if step is None:
+            raise RuntimeError(
+                f"Refusing to resume {stage} in {stage_dir}: non-canonical checkpoint directory name {p.name!r} "
+                f"(expected canonical ASCII checkpoint-<positive-int> without leading zeros)."
+            )
+        parsed_ckpts.append((step, p))
+    parsed_ckpts.sort(key=lambda item: item[0])
+
+    # Every checkpoint-* in the directory must belong to expected_lineage; latest must ALSO pass full disk SHA + training_state check!
+    for idx, (step, p) in enumerate(parsed_ckpts):
+        is_latest = idx == len(parsed_ckpts) - 1
+        verify_checkpoint_lineage(
+            p,
+            expected_lineage=expected_lineage,
+            expected_step=step,
+            max_allowed_step=total_steps,
+            require_training_state=is_latest,
+            verify_disk_sha=is_latest,
+        )
+
+    return parsed_ckpts[-1][1]
+
+
+def verify_stage2_done_gate(
+    s2_out: Path,
+    *,
+    expected_lineage: Mapping[str, Any],
+) -> Path:
+    """Fail-closed verification when ``STAGE2_DONE`` exists (blocks stale Stage 2 reuse after Stage 1.5 change)."""
+    manifest_path = s2_out / "stage2_done_manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: {s2_out / 'STAGE2_DONE'} exists but {manifest_path} is MISSING. "
+            f"Purge stale {s2_out} and re-run Stage 2."
+        )
+    lineage_path = s2_out / "stage2_lineage.json"
+    if not lineage_path.is_file():
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: {s2_out / 'STAGE2_DONE'} exists but {lineage_path} is MISSING."
+        )
+    try:
+        saved_run_lineage = json.loads(
+            lineage_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Refusing to reuse Stage 2: corrupted Stage 2 manifest/lineage in {s2_out}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"Refusing to reuse Stage 2: {manifest_path} root must be a JSON object.")
+
+    run_diffs = diff_lineage(saved_run_lineage, expected_lineage)
+    if run_diffs:
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: stage2_lineage.json does not match current Stage 1.5/Base source "
+            f"({'; '.join(run_diffs)})."
+        )
+    man_diffs = diff_lineage(manifest.get("lineage"), expected_lineage)
+    if man_diffs:
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: stage2_done_manifest.json lineage mismatch "
+            f"({'; '.join(man_diffs)})."
+        )
+
+    step = manifest.get("global_step")
+    if not _is_nonbool_int(step) or int(step) < 1:
+        raise RuntimeError(f"Refusing to reuse Stage 2: invalid manifest global_step={step!r}.")
+
+    best_ckpt_raw = manifest.get("best_checkpoint")
+    if not isinstance(best_ckpt_raw, str) or not best_ckpt_raw.strip():
+        raise RuntimeError(f"Refusing to reuse Stage 2: {manifest_path} missing best_checkpoint.")
+    best_ckpt = Path(best_ckpt_raw.strip())
+    if not best_ckpt.is_dir():
+        raise RuntimeError(f"Refusing to reuse Stage 2: best_checkpoint directory does not exist: {best_ckpt}")
+    best_res = best_ckpt.resolve()
+    allowed_best = {s2_out.resolve(), (s2_out / "best").resolve()}
+    if best_res not in allowed_best:
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: best_checkpoint ({best_ckpt}) points outside {s2_out}."
+        )
+    if best_res == s2_out.resolve() and (s2_out / "best" / "config.json").is_file():
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: unexpected best/ directory present when manifest selected {s2_out}."
+        )
+
+    ok_best, err_best = verify_checkpoint_fingerprint(
+        best_ckpt,
+        expected_sha256=manifest.get("best_checkpoint_sha256"),
+        expected_files=manifest.get("best_checkpoint_files"),
+    )
+    if not ok_best:
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: best checkpoint {best_ckpt} failed SHA-256 verification: {err_best}"
+        )
+    ok_final, err_final = verify_checkpoint_fingerprint(
+        s2_out,
+        expected_sha256=manifest.get("final_checkpoint_sha256"),
+        expected_files=manifest.get("final_checkpoint_files"),
+    )
+    if not ok_final:
+        raise RuntimeError(
+            f"Refusing to reuse Stage 2: final checkpoint {s2_out} failed SHA-256 verification: {err_final}"
+        )
+    return best_ckpt
+
+
+def _find_latest_checkpoint(
+    parent: Path,
+    *,
+    expected_lineage: Mapping[str, Any] | None = None,
+    stage: str | None = None,
+    total_steps: int | None = None,
+) -> Path | None:
+    """Return latest verified ``checkpoint-*`` under ``parent`` (enforces lineage & SHA-256 integrity)."""
+    if expected_lineage is not None:
+        resolved_stage = stage or str(expected_lineage.get("stage", "stage2"))
+        return verify_and_resolve_stage_resume(
+            parent,
+            stage=resolved_stage,
+            expected_lineage=expected_lineage,
+            total_steps=total_steps,
+        )
     if not parent.is_dir():
         return None
     ckpts: list[tuple[int, Path]] = []
     for p in parent.iterdir():
         if p.is_dir() and p.name.startswith("checkpoint-"):
-            try:
-                step = int(p.name.split("-", 1)[1])
-                if (p / "training_state.pt").is_file() or (p / "model.safetensors").is_file():
-                    ckpts.append((step, p))
-            except ValueError:
+            step = parse_canonical_checkpoint_step(p.name)
+            if step is None:
                 continue
+            lineage_p = p / CHECKPOINT_LINEAGE_FILENAME
+            ts_p = p / TRAINING_STATE_FILENAME
+            if not (lineage_p.is_file() and ts_p.is_file() and (p / "config.json").is_file()):
+                continue
+            try:
+                ldata = json.loads(lineage_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+                if not isinstance(ldata, Mapping) or not isinstance(ldata.get("lineage"), Mapping):
+                    continue
+                verify_checkpoint_lineage(
+                    p,
+                    expected_lineage=ldata["lineage"],
+                    expected_step=step,
+                    max_allowed_step=total_steps,
+                    require_training_state=True,
+                    verify_disk_sha=True,
+                )
+            except Exception:
+                continue
+            ckpts.append((step, p))
     if not ckpts:
         return None
     ckpts.sort(key=lambda item: item[0])
@@ -1240,11 +1635,36 @@ def _run_pipeline_monitored(
     s15_done_marker = s15_out / "STAGE1_5_DONE"
     s15_gate_report: dict[str, Any] | None = None
     if not args.skip_stage1_5 and not s15_done_marker.is_file():
-        resume_s15 = _find_latest_checkpoint(s15_out)
-        resume_s15_step = int(resume_s15.name.split("-", 1)[1]) if resume_s15 is not None else 0
         max_steps_15 = args.stage1_5_max_steps or spec["stage1_5_max_steps"]
         s15_bs = args.stage1_5_batch_size or (spec["stage1_5_batch_size"] // 2 if low_vram_cuda else spec["stage1_5_batch_size"])
         s15_ga = args.stage1_5_grad_accum or (spec["stage1_5_grad_accum"] * 2 if low_vram_cuda else spec["stage1_5_grad_accum"])
+        s15_lr = args.stage1_5_lr or spec["stage1_5_lr"]
+        s15_lineage = build_stage1_5_lineage(
+            tier=tier,
+            base_model_dir=base_model_dir,
+            s15_dir=s15_dir,
+            seq_len=args.stage1_5_seq_len,
+            batch_size=s15_bs,
+            grad_accum=s15_ga,
+            max_lr=s15_lr,
+            kd_alpha=args.stage1_5_kd_alpha,
+            embed_lr_scale=spec["stage1_5_embed_lr_scale"],
+            seed=args.seed,
+        )
+        resume_s15 = verify_and_resolve_stage_resume(
+            s15_out,
+            stage="stage1_5",
+            expected_lineage=s15_lineage,
+            total_steps=max_steps_15,
+        )
+        resume_s15_step = parse_canonical_checkpoint_step(resume_s15.name) if resume_s15 is not None else 0
+        assert resume_s15_step is not None
+        # Remove any stale Stage 1.5 gate/selection files and purge stale downstream Stage 2 / Stage 3 outputs
+        # BEFORE Stage 1.5 runs so old Stage 2 checkpoints/best/markers can NEVER survive a Stage 1.5 re-run!
+        (s15_out / "stage1_5_gate.json").unlink(missing_ok=True)
+        (s15_out / "SELECTED_CKPT").unlink(missing_ok=True)
+        _invalidate_stage_output_dir(output_root / "stage2_ckpt", reason="Stage 1.5 training/re-training")
+        _invalidate_stage_output_dir(output_root / "wise_ft_merged", reason="Stage 1.5 training/re-training")
 
         val_tok = load_tokenizer(base_model_dir)
         val_dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
@@ -1253,12 +1673,9 @@ def _run_pipeline_monitored(
 
         best_s15_score = [-1.0, -1.0]
         if s15_best_metric_file.is_file():
-            try:
-                prev_bm = json.loads(s15_best_metric_file.read_text(encoding="utf-8"))
-                best_s15_score[0] = float(prev_bm.get("fused_top1", -1.0))
-                best_s15_score[1] = float(prev_bm.get("pure_top1", -1.0))
-            except Exception:
-                pass
+            prev_bm = json.loads(s15_best_metric_file.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            best_s15_score[0] = float(prev_bm.get("fused_top1", -1.0))
+            best_s15_score[1] = float(prev_bm.get("pure_top1", -1.0))
 
         def _s15_eval_cb(live_model: torch.nn.Module, step: int) -> None:
             f_h, p_h = validation_hits_batched(
@@ -1272,11 +1689,20 @@ def _run_pipeline_monitored(
             )
             if (f_acc, p_acc) > (best_s15_score[0], best_s15_score[1]):
                 best_s15_score[0], best_s15_score[1] = f_acc, p_acc
-                save_hf_checkpoint(live_model, val_tok, s15_best_dir, source_tokenizer_dir=base_model_dir)
-                s15_best_metric_file.write_text(
-                    json.dumps({"step": step, "fused_top1": f_acc, "pure_top1": p_acc}, indent=2) + "\n",
-                    encoding="utf-8",
+                s15_best_tmp = s15_out / ".best.tmp"
+                shutil.rmtree(s15_best_tmp, ignore_errors=True)
+                save_hf_checkpoint(live_model, val_tok, s15_best_tmp, source_tokenizer_dir=base_model_dir)
+                write_checkpoint_lineage(
+                    s15_best_tmp,
+                    lineage=s15_lineage,
+                    global_step=step,
+                    checkpoint_kind="best",
                 )
+                atomic_write_json(
+                    s15_best_tmp / "best_metric.json",
+                    {"step": step, "fused_top1": f_acc, "pure_top1": p_acc, "lineage": s15_lineage},
+                )
+                atomic_replace_dir(s15_best_tmp, s15_best_dir)
             _clear_accelerator_cache(device)
 
         s15_cfg = Stage1LMConfig(
@@ -1287,7 +1713,7 @@ def _run_pipeline_monitored(
             seq_len=args.stage1_5_seq_len,
             batch_size=s15_bs,
             gradient_accumulation_steps=s15_ga,
-            max_lr=args.stage1_5_lr or spec["stage1_5_lr"],
+            max_lr=s15_lr,
             min_lr_ratio=0.1,
             weight_decay=spec["stage1_5_weight_decay"],
             warmup_steps=min(1000, max(1, max_steps_15 // 10)),
@@ -1308,6 +1734,7 @@ def _run_pipeline_monitored(
             kd_chunk_tokens=4096,
             embed_lr_scale=spec["stage1_5_embed_lr_scale"],
             single_doc_mode=True,
+            lineage_metadata=s15_lineage,
         )
         print(
             f"[pipeline] === Stage 1.5 v4.3 ({tier}, bs={s15_bs}x{s15_ga}, kd_alpha={args.stage1_5_kd_alpha}, "
@@ -1378,9 +1805,10 @@ def _run_pipeline_monitored(
 
         (s15_out / "SELECTED_CKPT").write_text(str(chosen_s15_dir) + "\n", encoding="utf-8")
         s15_done_marker.write_text("ok\n", encoding="utf-8")
-        # Invalidate any stale downstream Stage 2 / Stage 3 markers since Stage 1.5 produced fresh weights
-        (output_root / "stage2_ckpt" / "STAGE2_DONE").unlink(missing_ok=True)
-        (output_root / "wise_ft_merged" / "STAGE3_DONE").unlink(missing_ok=True)
+        # Completely purge stale downstream Stage 2 / Stage 3 directories (including old checkpoint-* / best/)
+        # since Stage 1.5 produced fresh weights!
+        _invalidate_stage_output_dir(output_root / "stage2_ckpt", reason="fresh Stage 1.5 weights completed")
+        _invalidate_stage_output_dir(output_root / "wise_ft_merged", reason="fresh Stage 1.5 weights completed")
         stage2_init = chosen_s15_dir
     elif not args.skip_stage1_5:
         print(f"[pipeline] Stage 1.5 already marked done; verifying saved Stage 1.5 gate report & SHA-256: {s15_out}", flush=True)
@@ -1394,20 +1822,53 @@ def _run_pipeline_monitored(
         stage2_init = base_model_dir
 
     # ------------------------------------------------------------------
-    # Stage 2: 3.44M Unique K=16 Listwise + Arrow IPC mmap + In-Stage CU Guard
+    # Stage 2: 3.44M Unique K=16 Listwise + Arrow IPC mmap + Lineage-Bound Resume + In-Stage CU Guard
     # ------------------------------------------------------------------
     s2_out = output_root / "stage2_ckpt"
     s2_done_marker = s2_out / "STAGE2_DONE"
+    base_s2 = Stage2Config.from_yaml(
+        cfg_path,
+        input_paths=(s2_dir,),
+        tokenizer_dir=base_model_dir,
+        output_dir=s2_out,
+        model_path_or_config=stage2_init,
+    )
+    eff_s2_bs = args.stage2_batch_size if args.stage2_batch_size is not None else (
+        base_s2.batch_size // 2 if (low_vram_cuda and args.stage2_grad_accum is None and base_s2.batch_size >= 2) else base_s2.batch_size
+    )
+    eff_s2_ga = args.stage2_grad_accum if args.stage2_grad_accum is not None else (
+        base_s2.gradient_accumulation_steps * 2 if (low_vram_cuda and args.stage2_batch_size is None and base_s2.batch_size >= 2) else base_s2.gradient_accumulation_steps
+    )
+    planned_s2_max_steps = args.stage2_max_steps if args.stage2_max_steps is not None else base_s2.max_steps
+    s2_lineage = build_stage2_lineage(
+        tier=tier,
+        stage2_init=stage2_init,
+        base_model_dir=base_model_dir,
+        stage1_5_gate_path=(s15_out / "stage1_5_gate.json") if not args.skip_stage1_5 else None,
+        s2_dir=s2_dir,
+        mode=base_s2.mode,
+        seq_len=base_s2.seq_len,
+        max_candidates=base_s2.max_candidates,
+        batch_size=eff_s2_bs,
+        grad_accum=eff_s2_ga,
+        max_lr=base_s2.max_lr,
+        teacher_kd_lambda=base_s2.teacher_kd_lambda,
+        ref_kl_lambda=base_s2.ref_kl_lambda,
+        seed=base_s2.seed,
+    )
+
     if not s2_done_marker.is_file():
-        base_s2 = Stage2Config.from_yaml(
-            cfg_path,
-            input_paths=(s2_dir,),
-            tokenizer_dir=base_model_dir,
-            output_dir=s2_out,
-            model_path_or_config=stage2_init,
+        resume_s2 = verify_and_resolve_stage_resume(
+            s2_out,
+            stage="stage2",
+            expected_lineage=s2_lineage,
+            total_steps=planned_s2_max_steps,
         )
-        resume_s2 = _find_latest_checkpoint(s2_out)
-        resume_s2_step = int(resume_s2.name.split("-", 1)[1]) if resume_s2 is not None else 0
+        resume_s2_step = parse_canonical_checkpoint_step(resume_s2.name) if resume_s2 is not None else 0
+        assert resume_s2_step is not None
+        # Remove any stale Stage 2 done manifest & purge stale downstream Stage 3 whenever Stage 2 runs/resumes
+        (s2_out / "stage2_done_manifest.json").unlink(missing_ok=True)
+        _invalidate_stage_output_dir(output_root / "wise_ft_merged", reason="Stage 2 training/resuming")
         s2_kwargs: dict[str, Any] = {
             "val_input_paths": tuple(val_files),
             "resume_from_checkpoint": resume_s2,
@@ -1416,35 +1877,51 @@ def _run_pipeline_monitored(
             "arrow_ipc_cache_dir": work_dir / f"s2_arrow_ipc_{tier}",
             "step_budget_cb": cu_tracker.make_step_cb("stage2", start_step=resume_s2_step, watchdog=watchdog),
             "device": args.device,
+            "batch_size": eff_s2_bs,
+            "gradient_accumulation_steps": eff_s2_ga,
+            "lineage_metadata": s2_lineage,
         }
-        if low_vram_cuda and args.stage2_batch_size is None and args.stage2_grad_accum is None:
-            s2_kwargs["batch_size"] = max(1, base_s2.batch_size // 2)
-            s2_kwargs["gradient_accumulation_steps"] = base_s2.gradient_accumulation_steps * 2
         if args.stage2_max_steps is not None:
             s2_kwargs["max_steps"] = args.stage2_max_steps
         if args.stage2_eval_every is not None:
             s2_kwargs["eval_every_steps"] = args.stage2_eval_every
         if args.stage2_save_every is not None:
             s2_kwargs["save_every_steps"] = args.stage2_save_every
-        if args.stage2_batch_size is not None:
-            s2_kwargs["batch_size"] = args.stage2_batch_size
-        if args.stage2_grad_accum is not None:
-            s2_kwargs["gradient_accumulation_steps"] = args.stage2_grad_accum
 
         s2_cfg: Stage2Config = replace(base_s2, **s2_kwargs)
         print(
-            f"[pipeline] === Stage 2 v4.3 ({tier}, K=16, Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
+            f"[pipeline] === Stage 2 v4.6 ({tier}, K=16, mode={'RESUME' if resume_s2 else 'NEW'}, "
+            f"Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
             flush=True,
         )
         with watchdog.phase("stage2"):
-            train_stage2(s2_cfg)
+            s2_result = train_stage2(s2_cfg)
+        if s2_result.global_step < 1:
+            raise RuntimeError(
+                f"Stage 2 completed with global_step={s2_result.global_step} (< 1); refusing to mark STAGE2_DONE."
+            )
+        best_s2 = s2_out / "best" if (s2_out / "best" / "config.json").is_file() else s2_out
+        best_s2_fp = compute_checkpoint_fingerprint(best_s2)
+        final_s2_fp = compute_checkpoint_fingerprint(s2_out)
+        atomic_write_json(
+            s2_out / "stage2_done_manifest.json",
+            {
+                "schema_version": "v4_6",
+                "lineage": s2_lineage,
+                "global_step": int(s2_result.global_step),
+                "best_checkpoint": str(best_s2),
+                "best_checkpoint_sha256": best_s2_fp["checkpoint_sha256"],
+                "best_checkpoint_files": best_s2_fp["files"],
+                "final_checkpoint_sha256": final_s2_fp["checkpoint_sha256"],
+                "final_checkpoint_files": final_s2_fp["files"],
+            },
+        )
         s2_done_marker.write_text("ok\n", encoding="utf-8")
-        # Invalidate any stale Stage 3 marker since Stage 2 produced fresh weights
-        (output_root / "wise_ft_merged" / "STAGE3_DONE").unlink(missing_ok=True)
+        # Completely purge stale Stage 3 directory since Stage 2 produced fresh weights
+        _invalidate_stage_output_dir(output_root / "wise_ft_merged", reason="fresh Stage 2 weights completed")
     else:
-        print(f"[pipeline] Stage 2 already done: {s2_out}", flush=True)
-
-    best_s2 = s2_out / "best" if (s2_out / "best" / "config.json").is_file() else s2_out
+        print(f"[pipeline] Stage 2 already marked done; verifying lineage & SHA-256: {s2_out}", flush=True)
+        best_s2 = verify_stage2_done_gate(s2_out, expected_lineage=s2_lineage)
 
     # ------------------------------------------------------------------
     # Stage 3: Dual-Anchor 2D WiSE-FT GPU Sweep (Resumable via STAGE3_DONE, ZERO Fallback)

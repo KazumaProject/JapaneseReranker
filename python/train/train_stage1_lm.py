@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +28,13 @@ from python.train.modeling import (
     load_training_state,
     save_hf_checkpoint,
     set_seed,
+)
+from python.utils.checkpoint_integrity import (
+    atomic_publish_final_files,
+    atomic_replace_dir,
+    parse_canonical_checkpoint_step,
+    verify_checkpoint_lineage,
+    write_checkpoint_lineage,
 )
 from python.utils.device import get_default_dtype, select_device
 
@@ -364,6 +372,7 @@ class Stage1LMConfig:
     kd_chunk_tokens: int = 4096
     embed_lr_scale: float = 1.0
     single_doc_mode: bool = False
+    lineage_metadata: Mapping[str, Any] | None = None
 
 
 def compute_stage1_kd_loss(
@@ -442,6 +451,32 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
             dataset = PackedCausalLMDataset(texts=texts, tokenizer=tokenizer, seq_len=config.seq_len)
         del texts
 
+    steps_per_epoch = max(
+        1,
+        (len(dataset) + config.batch_size - 1) // config.batch_size
+        // config.gradient_accumulation_steps,
+    )
+    total_steps = (
+        config.max_steps if config.max_steps is not None else max(1, steps_per_epoch * config.epochs)
+    )
+    warmup_steps = min(config.warmup_steps, max(0, total_steps // 2))
+
+    if config.resume_from_checkpoint is not None and config.lineage_metadata is not None:
+        exp_step: int | None = None
+        if config.resume_from_checkpoint.name.startswith("checkpoint-"):
+            exp_step = parse_canonical_checkpoint_step(config.resume_from_checkpoint.name)
+            if exp_step is None:
+                raise RuntimeError(
+                    f"Refusing to resume Stage 1.5 from non-canonical checkpoint dir: {config.resume_from_checkpoint}"
+                )
+        verify_checkpoint_lineage(
+            config.resume_from_checkpoint,
+            expected_lineage=config.lineage_metadata,
+            expected_step=exp_step,
+            max_allowed_step=total_steps,
+            require_training_state=True,
+        )
+
     init_source: Path = (
         config.resume_from_checkpoint
         if config.resume_from_checkpoint is not None
@@ -478,16 +513,6 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
             f"({count_parameters(teacher_model):,} params) | alpha={config.kd_alpha} | T={config.kd_temp}",
             flush=True,
         )
-
-    steps_per_epoch = max(
-        1,
-        (len(dataset) + config.batch_size - 1) // config.batch_size
-        // config.gradient_accumulation_steps,
-    )
-    total_steps = (
-        config.max_steps if config.max_steps is not None else max(1, steps_per_epoch * config.epochs)
-    )
-    warmup_steps = min(config.warmup_steps, max(0, total_steps // 2))
 
     optimizer = create_optimizer(
         model,
@@ -661,20 +686,36 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                         config.eval_fn(model, global_step)
                         model.train()
 
-                    saved_now = False
-                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
-                        ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
+                    def _save_stage1_step_ckpt(step_idx: int) -> None:
+                        ckpt_dir = config.output_dir / f"checkpoint-{step_idx}"
+                        tmp_dir = config.output_dir / f".checkpoint-{step_idx}.tmp"
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        extra_st: dict[str, Any] = {"consumed_samples": consumed_samples}
+                        if config.lineage_metadata is not None:
+                            extra_st["lineage"] = dict(config.lineage_metadata)
                         save_hf_checkpoint(
                             model=model,
                             tokenizer=tokenizer,
-                            output_dir=ckpt_dir,
+                            output_dir=tmp_dir,
                             source_tokenizer_dir=config.tokenizer_dir,
                             optimizer=optimizer,
                             scheduler=scheduler,
-                            global_step=global_step,
+                            global_step=step_idx,
                             loss_history=loss_history,
-                            extra_state={"consumed_samples": consumed_samples},
+                            extra_state=extra_st,
                         )
+                        if config.lineage_metadata is not None:
+                            write_checkpoint_lineage(
+                                tmp_dir,
+                                lineage=config.lineage_metadata,
+                                global_step=step_idx,
+                                checkpoint_kind="checkpoint",
+                            )
+                        atomic_replace_dir(tmp_dir, ckpt_dir)
+
+                    saved_now = False
+                    if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
+                        _save_stage1_step_ckpt(global_step)
                         saved_now = True
 
                     budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
@@ -695,18 +736,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                             )
                         except Exception:
                             if not saved_now and global_step > start_step:
-                                ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
-                                save_hf_checkpoint(
-                                    model=model,
-                                    tokenizer=tokenizer,
-                                    output_dir=ckpt_dir,
-                                    source_tokenizer_dir=config.tokenizer_dir,
-                                    optimizer=optimizer,
-                                    scheduler=scheduler,
-                                    global_step=global_step,
-                                    loss_history=loss_history,
-                                    extra_state={"consumed_samples": consumed_samples},
-                                )
+                                _save_stage1_step_ckpt(global_step)
                             raise
 
                     if global_step >= total_steps:
@@ -720,17 +750,30 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                 except Exception:
                     pass
 
+    final_extra: dict[str, Any] = {"consumed_samples": consumed_samples}
+    if config.lineage_metadata is not None:
+        final_extra["lineage"] = dict(config.lineage_metadata)
+    final_tmp = config.output_dir / ".final.tmp"
+    shutil.rmtree(final_tmp, ignore_errors=True)
     save_hf_checkpoint(
         model=model,
         tokenizer=tokenizer,
-        output_dir=config.output_dir,
+        output_dir=final_tmp,
         source_tokenizer_dir=config.tokenizer_dir,
         optimizer=optimizer,
         scheduler=scheduler,
         global_step=global_step,
         loss_history=loss_history,
-        extra_state={"consumed_samples": consumed_samples},
+        extra_state=final_extra,
     )
+    if config.lineage_metadata is not None:
+        write_checkpoint_lineage(
+            final_tmp,
+            lineage=config.lineage_metadata,
+            global_step=global_step if global_step >= 1 else None,
+            checkpoint_kind="final",
+        )
+    atomic_publish_final_files(final_tmp, config.output_dir)
 
     return Stage1TrainResult(
         global_step=global_step,

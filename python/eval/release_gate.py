@@ -38,6 +38,20 @@ from python.eval.validation import Row, gguf_scorer, load_rows, paired_metrics, 
 from python.tokenizer.train_tokenizer import load_tokenizer
 from python.train.modeling import load_or_init_model
 from python.train.train_stage2 import Stage2Config, validation_hits_batched
+from python.utils.checkpoint_integrity import (
+    _CHECKPOINT_EXACT_FILES,
+    _EXCLUDED_NON_MODEL_BIN_NAMES,
+    _HEX64_RE,
+    _is_checkpoint_tracked_aux_file,
+    _is_checkpoint_weight_file,
+    _is_nonbool_finite_float,
+    _is_nonbool_int,
+    _reject_json_constant,
+    _sha256_file,
+    _validate_files_manifest_digest,
+    compute_checkpoint_fingerprint,
+    verify_checkpoint_fingerprint,
+)
 from python.utils.device import get_default_dtype, select_device
 
 EXPECTED_OFFICIAL_COUNTS: dict[str, int] = {
@@ -61,162 +75,6 @@ PIXEL_BUDGETS_BY_TIER: dict[str, dict[str, float]] = {
         "max_peak_rss_mb": 220.0,
     },
 }
-
-
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-
-_CHECKPOINT_EXACT_FILES: frozenset[str] = frozenset(
-    {
-        "config.json",
-        "generation_config.json",
-        "adapter_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "tokenizer.model",
-        "spiece.model",
-        "added_tokens.json",
-        "merges.txt",
-        "model.safetensors.index.json",
-        "pytorch_model.bin.index.json",
-    }
-)
-_EXCLUDED_NON_MODEL_BIN_NAMES: frozenset[str] = frozenset(
-    {
-        "training_args.bin",
-        "optimizer.bin",
-        "scheduler.bin",
-    }
-)
-
-
-def _is_nonbool_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _is_nonbool_finite_float(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
-
-
-def _is_checkpoint_weight_file(name: str) -> bool:
-    if name.endswith(".safetensors"):
-        return True
-    if name.endswith(".bin") and name not in _EXCLUDED_NON_MODEL_BIN_NAMES:
-        return True
-    return False
-
-
-def _is_checkpoint_tracked_aux_file(name: str) -> bool:
-    if name in _CHECKPOINT_EXACT_FILES:
-        return True
-    if name.endswith(".index.json") or name.endswith(".py"):
-        return True
-    if name.startswith("tokenizer.") or name.startswith("vocab."):
-        return True
-    if name.startswith("sentencepiece") and name.endswith(".model"):
-        return True
-    if name.startswith("chat_template") and name.endswith(".jinja"):
-        return True
-    return False
-
-
-def _validate_files_manifest_digest(files_manifest: Any, expected_sha256: Any) -> tuple[bool, str | None]:
-    """Verify files_manifest schema (size>=0, 64-hex sha256) and canonical digest parity with expected_sha256."""
-    if not isinstance(expected_sha256, str) or not _HEX64_RE.match(expected_sha256):
-        return False, f"invalid_or_missing_checkpoint_sha256:{expected_sha256!r}"
-    if not isinstance(files_manifest, Mapping) or not files_manifest:
-        return False, "invalid_or_empty_checkpoint_files_manifest"
-    normalized: dict[str, dict[str, Any]] = {}
-    has_cfg = False
-    has_weight = False
-    for fname, entry in files_manifest.items():
-        if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname:
-            return False, f"invalid_manifest_filename:{fname!r}"
-        if not isinstance(entry, Mapping):
-            return False, f"invalid_manifest_entry:{fname}"
-        sz = entry.get("size")
-        fsha = entry.get("sha256")
-        if not _is_nonbool_int(sz) or int(sz) < 0:
-            return False, f"invalid_manifest_size:{fname}={sz!r}"
-        if not isinstance(fsha, str) or not _HEX64_RE.match(fsha):
-            return False, f"invalid_manifest_sha256:{fname}={fsha!r}"
-        if fname == "config.json" and int(sz) > 0:
-            has_cfg = True
-        if _is_checkpoint_weight_file(fname) and int(sz) > 0:
-            has_weight = True
-        normalized[fname] = {"size": int(sz), "sha256": fsha}
-    if not has_cfg or not has_weight:
-        return False, "manifest_missing_config_or_weights"
-    digest = hashlib.sha256(
-        json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    if digest != expected_sha256:
-        return False, f"manifest_digest_mismatch(computed={digest[:12]} vs expected={expected_sha256[:12]})"
-    return True, None
-
-
-def compute_checkpoint_fingerprint(ckpt_dir: Path) -> dict[str, Any]:
-    """Compute a deterministic SHA-256 manifest over ALL config, weight, adapter, code, and tokenizer files."""
-    if not ckpt_dir.is_dir():
-        raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
-    cfg_path = ckpt_dir / "config.json"
-    if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
-        raise FileNotFoundError(f"Checkpoint missing non-empty config.json: {ckpt_dir}")
-
-    weight_files = sorted(
-        p for p in ckpt_dir.iterdir() if p.is_file() and _is_checkpoint_weight_file(p.name)
-    )
-    if not weight_files:
-        raise FileNotFoundError(f"Checkpoint missing model weight files (*.safetensors / *.bin): {ckpt_dir}")
-
-    selected_paths: dict[str, Path] = {p.name: p for p in weight_files}
-    for p in sorted(ckpt_dir.iterdir()):
-        if p.is_file() and _is_checkpoint_tracked_aux_file(p.name):
-            selected_paths[p.name] = p
-
-    files_manifest: dict[str, dict[str, Any]] = {}
-    for fname in sorted(selected_paths.keys()):
-        fp = selected_paths[fname]
-        files_manifest[fname] = {
-            "size": int(fp.stat().st_size),
-            "sha256": _sha256_file(fp),
-        }
-
-    digest = hashlib.sha256(
-        json.dumps(files_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return {
-        "checkpoint_sha256": digest,
-        "files": files_manifest,
-    }
-
-
-def verify_checkpoint_fingerprint(
-    ckpt_dir: Path,
-    *,
-    expected_sha256: Any,
-    expected_files: Any = None,
-) -> tuple[bool, str | None]:
-    """Verify that ``ckpt_dir`` on disk cryptographically matches its evaluated SHA-256 fingerprint."""
-    if not isinstance(expected_sha256, str) or not _HEX64_RE.match(expected_sha256):
-        return False, f"invalid_or_missing_checkpoint_sha256:{expected_sha256!r}"
-    if expected_files is not None:
-        ok_m, err_m = _validate_files_manifest_digest(expected_files, expected_sha256)
-        if not ok_m:
-            return False, err_m
-    try:
-        actual = compute_checkpoint_fingerprint(ckpt_dir)
-    except Exception as exc:
-        return False, f"checkpoint_fingerprint_compute_failed:{exc}"
-
-    if actual["checkpoint_sha256"] != expected_sha256:
-        return (
-            False,
-            f"checkpoint_sha256_mismatch(actual={actual['checkpoint_sha256'][:12]} vs expected={expected_sha256[:12]})",
-        )
-    if expected_files is not None and actual["files"] != dict(expected_files):
-        return False, "checkpoint_files_manifest_mismatch"
-    return True, None
 
 
 def validate_paired_metrics_schema(
@@ -1404,18 +1262,6 @@ def evaluate_gguf_gate(
         "failures": failures,
         "artifacts": artifacts,
     }
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"Invalid non-finite JSON constant: {token}")
 
 
 def check_pixel_device_gate(
