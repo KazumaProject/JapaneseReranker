@@ -1022,6 +1022,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         )
         train_stage2(s2_cfg)
         s2_done_marker.write_text("ok\n", encoding="utf-8")
+        # Invalidate any stale Stage 3 marker since Stage 2 produced fresh weights
+        (output_root / "wise_ft_merged" / "STAGE3_DONE").unlink(missing_ok=True)
     else:
         print(f"[pipeline] Stage 2 already done: {s2_out}", flush=True)
 
