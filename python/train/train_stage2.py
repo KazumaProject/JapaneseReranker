@@ -236,6 +236,8 @@ def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any
             for rec in table.to_pylist():
                 if not isinstance(rec, dict):
                     raise TypeError(f"Expected dict row in parquet {path}")
+                if rec.get("exclude_from_train"):
+                    continue
                 check_split(path, rec, allow_train=True)
                 records.append(rec)
         else:
@@ -247,6 +249,8 @@ def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any
                     rec = json.loads(line)
                     if not isinstance(rec, dict):
                         raise TypeError(f"Expected JSON object at {path}:{line_no}")
+                    if rec.get("exclude_from_train"):
+                        continue
                     check_split(path, rec, allow_train=True)
                     records.append(rec)
     return records
@@ -320,6 +324,7 @@ class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
         "style_alt_indices",
         "is_noisy",
         "teacher_tier_weight",
+        "exclude_from_train",
     )
 
     def __init__(
@@ -369,7 +374,9 @@ class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
         self._ipc_path = ipc_cache_dir / "stage2_records.arrow"
         self._idx_path = ipc_cache_dir / "valid_row_indices.int32.npy"
         sig_path = ipc_cache_dir / "ARROW_IPC_READY"
-        expected_sig = "|".join(f"{p.name}:{p.stat().st_size}" for p in parquet_files)
+        expected_sig = f"v4_3_excl:max_k={max_candidates}|" + "|".join(
+            f"{p.name}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in parquet_files
+        )
 
         if not (
             sig_path.is_file()
@@ -396,10 +403,17 @@ class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
                     tbl = tbl.select(cols)
                     if writer is None:
                         writer = pa_ipc.new_file(str(tmp_ipc), tbl.schema)
-                    # Pre-validate gold index & candidate count cheaply
+                    # Pre-validate gold index, candidate count, and 1-to-1 B3 exclude_from_train flag
                     cands_col = tbl.column("candidates").to_pylist()
                     labels_col = tbl.column("label").to_pylist()
+                    excl_col = (
+                        tbl.column("exclude_from_train").to_pylist()
+                        if "exclude_from_train" in tbl.column_names
+                        else None
+                    )
                     for local_i, (rc, rl) in enumerate(zip(cands_col, labels_col, strict=True)):
+                        if excl_col is not None and bool(excl_col[local_i]):
+                            continue
                         if not rc or rl is None:
                             continue
                         kept = [k for k, c in enumerate(rc) if c]
@@ -414,7 +428,7 @@ class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
                         valid_rows.append(row_base + local_i)
                     writer.write_table(tbl)
                     row_base += tbl.num_rows
-                    del tbl, cands_col, labels_col
+                    del tbl, cands_col, labels_col, excl_col
             finally:
                 if writer is not None:
                     writer.close()
@@ -1481,6 +1495,7 @@ def validation_metrics(rows, hits, reference):
 
 def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     """Run Stage 2 Listwise fine-tuning and save the final HF checkpoint."""
+    t_fn_start = time.perf_counter()
     if config.gradient_accumulation_steps < 1:
         raise ValueError("gradient_accumulation_steps must be >= 1.")
     if config.batch_size < 1:
@@ -1684,12 +1699,22 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         flush=True,
     )
 
+    if config.step_budget_cb is not None:
+        setup_s = max(0.0, time.perf_counter() - t_fn_start)
+        if setup_s > 0.0:
+            config.step_budget_cb(global_step, total_steps, setup_s, is_overhead=True)
+
     validation_history = []
     stopped = False
     last_budget_ts = time.perf_counter()
     try:
         while global_step < total_steps and not stopped:
+            t_dl = time.perf_counter()
             dataloader = _make_stage2_loader(epoch_idx, offset_in_epoch)
+            dl_s = max(0.0, time.perf_counter() - t_dl)
+            if config.step_budget_cb is not None and dl_s > 0.0:
+                config.step_budget_cb(global_step, total_steps, dl_s, is_overhead=True)
+            last_budget_ts = time.perf_counter()
             epoch_idx += 1
             offset_in_epoch = 0
             for batch in dataloader:
@@ -1907,14 +1932,21 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                         saved_now = True
 
                     budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
+                    now_ts = time.perf_counter()
+                    is_first_step = global_step == start_step + 1
+                    heartbeat_due = (now_ts - last_budget_ts) >= 60.0
                     if config.step_budget_cb is not None and (
-                        global_step % budget_cadence == 0 or global_step == total_steps or stopped
+                        is_first_step or heartbeat_due or global_step % budget_cadence == 0 or global_step == total_steps or stopped
                     ):
-                        now_ts = time.perf_counter()
                         delta_s = now_ts - last_budget_ts
                         last_budget_ts = now_ts
                         try:
-                            config.step_budget_cb(global_step, total_steps, delta_s)
+                            config.step_budget_cb(
+                                global_step,
+                                global_step if stopped else total_steps,
+                                delta_s,
+                                is_overhead=is_first_step,
+                            )
                         except Exception:
                             if not saved_now and global_step > start_step:
                                 ckpt_dir = config.output_dir / f"checkpoint-{global_step}"

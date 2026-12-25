@@ -1,21 +1,25 @@
-"""End-to-end Colab training runner for Nazuna Semantic-K16 v4.2 (2,000 CU Production Scale).
+"""End-to-end Colab training runner for Nazuna Semantic-K16 v4.3 (2,000 CU Production Scale).
 
-Stages (hardened across Rounds #1-#4 adversarial reviews):
+Stages (hardened across Rounds #1-#7 adversarial reviews):
   0. Pre-flight Gate: Verify 100% direct-child shard match between ``stage2_k16_raw/`` and
-     ``stage2_k16_distill/``, ``DISTILL_MANIFEST.json`` (``complete=true``, ``scorer_version``),
-     per-shard ``raw_shard_sha256`` + ``distill_recipe_sha256`` + ``distilled_shard_sha256``,
-     and global cross-phase CU ceiling (``distill + xsmall + small <= 2,000 CU``).
-  1. In-Stage & Crash-Safe CU Budget Guard (``train_cu_ledger.json`` updated every save_every_steps
-     and in ``finally:``; raises on corrupted ledger; enforces actual + projected remaining CU).
-  2. Stage 1.5: Pre-tokenized uint16 memmap + 4096-token chunked FP32 Base V6 Online KD +
-     persistent best-ckpt tracking + **Hard Stage 1.5 Quality Gate** vs Base V6 (K=16 & K=5).
-  3. Stage 2: 3.44M unique K=16 rows x 1.0 epoch (fork-safe Arrow IPC mmap, decoupled
-     ``ref_model_path=stage1_5_ckpt`` vs ``eval_baseline_model_path=base_v6``).
+     ``stage2_k16_distill/``, ``DISTILL_MANIFEST.json`` (``complete=true``, ``scorer_version=lcp_v4_3``,
+     pinned 40-char HF ``teacher_revisions``), v4.3 1-to-1 bijection columns (``raw_row_idx``,
+     ``row_record_fp``, ``exclude_from_train``), per-shard ``raw_shard_sha256`` +
+     ``distill_recipe_sha256`` + ``distilled_shard_sha256``, and global cross-phase CU ceiling
+     (``distill(<=900) + xsmall(<=380) + small(<=570) <= 1,850 CU`` with 150 CU reserve < 2,000 CU).
+  1. Dynamic GPU-SKU CU/h & 60s Heartbeat Budget Guard (``resolve_cu_per_hour`` never under-bills
+     H100/A100; ``train_cu_ledger.json`` updated every <=60s & save_every_steps & ``finally:``;
+     merges Google Drive distillation backup ledger; enforces actual + projected remaining CU).
+  2. Stage 1.5: Pre-tokenized uint16 memmap (0 dup chunks) + 4096-token chunked FP32 Base V6
+     Online KD + persistent best-ckpt tracking + **Hard Stage 1.5 Quality Gate** vs Base V6 (K=16 & K=5).
+  3. Stage 2: 3.44M unique K=16 rows x 1.0 epoch (fork-safe Arrow IPC mmap skipping ``exclude_from_train``,
+     decoupled ``ref_model_path=stage1_5_ckpt`` vs ``eval_baseline_model_path=base_v6``).
   4. Stage 3: Dual-Anchor 2D WiSE-FT GPU sweep (FP32 anchor preserved, leak-free, resumable
-     via ``STAGE3_DONE``) at **BOTH K=16 AND K=5** with **Hard Gate** (ZERO fallback).
-  5. Stage 4: Independent Holdout (K=16 & K=5) + Official AJIMEE v1/v2 & Anthy Bidir/Left
-     (K=16 & K=5, requiring ``reading_to_nbest_k16.jsonl``) + Lazy GGUF export & post-quant
-     GGUF verification gate (Q8_0 & Q4_K_M) + Pixel hardware latency/RSS gate.
+     via ``STAGE3_DONE``) at **BOTH K=16 AND K=5** with **Hard Statistical Gate** (ZERO fallback).
+  5. Stage 4: Independent Holdout (K=16 & K=5, exact McNemar significance) + Official AJIMEE v1/v2
+     & Anthy Bidir/Left (K=16 & K=5, exact McNemar significance + min margin, requiring
+     ``reading_to_nbest_k16.jsonl``) + Lazy GGUF export & post-quant GGUF verification gate
+     (Q8_0 & Q4_K_M) + Pixel hardware latency/RSS gate.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ from python.train.distill_hf_shards import (
     CU_LEDGER_REL,
     DISTILL_MANIFEST_REL,
     SCORER_VERSION,
+    _HEX40_RE,
     _decode_parquet_metadata,
     _is_direct_parquet_child,
     file_sha256,
@@ -68,6 +73,7 @@ from python.train.train_stage2 import (
     train_stage2,
     validation_hits_batched,
 )
+from python.utils.colab_cu import resolve_cu_per_hour
 from python.utils.device import get_default_dtype, select_device
 
 PROJECT_TOTAL_CU_CEILING = 2000.0
@@ -83,7 +89,7 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.20,
         "stage1_5_weight_decay": 0.05,
-        "default_cu_budget": 400.0,
+        "default_cu_budget": 380.0,
         "export_tier": "xsmall",
     },
     "small": {
@@ -96,7 +102,7 @@ TIER_SPECS: dict[str, dict[str, Any]] = {
         "stage1_5_grad_accum": 4,
         "stage1_5_embed_lr_scale": 0.15,
         "stage1_5_weight_decay": 0.05,
-        "default_cu_budget": 600.0,
+        "default_cu_budget": 570.0,
         "export_tier": "small",
     },
 }
@@ -157,17 +163,35 @@ class TrainingCUBudgetTracker:
             self.check(context=stage_name, projected_remaining_cu=proj_cu)
         return self.total_spent_cu()
 
-    def make_step_cb(self, stage_name: str, *, start_step: int = 0) -> Any:
-        """Return a callback invoked every save_every_steps & on finally inside Stage 1.5 / Stage 2."""
-        state = {"stage_elapsed_s": 0.0}
+    def make_step_cb(self, stage_name: str, *, start_step: int = 0, min_proj_steps: int = 50) -> Any:
+        """Return a callback invoked on <=60s heartbeats, overhead setup, save_every_steps, and finally.
 
-        def _cb(step: int, total_steps: int, delta_sec: float, *, record_only: bool = False) -> None:
-            state["stage_elapsed_s"] += max(delta_sec, 0.0)
-            done_steps = max(step - start_step, 0)
-            rem_steps = max(total_steps - step, 0)
+        Startup/loader/first-step overhead (``is_overhead=True``) is ALWAYS billed to actual spent CU
+        and checked against the hard ceiling, but excluded from steady-state per-step rate projection
+        so one-time initialization jitter cannot cause false-positive early aborts.
+        """
+        state = {"steady_elapsed_s": 0.0, "steady_steps": 0, "prev_step": int(start_step)}
+
+        def _cb(
+            step: int,
+            total_steps: int,
+            delta_sec: float,
+            *,
+            record_only: bool = False,
+            is_overhead: bool = False,
+        ) -> None:
+            step_delta = max(int(step) - state["prev_step"], 0)
+            state["prev_step"] = max(state["prev_step"], int(step))
+            if not record_only and not is_overhead and step_delta > 0:
+                state["steady_elapsed_s"] += max(delta_sec, 0.0)
+                state["steady_steps"] += step_delta
+
+            eff_min_proj = min(int(min_proj_steps), max(1, int(total_steps) // 10))
+            rem_steps = max(int(total_steps) - int(step), 0)
             proj_rem_s = 0.0
-            if done_steps > 0 and rem_steps > 0:
-                proj_rem_s = (state["stage_elapsed_s"] / done_steps) * rem_steps
+            if not record_only and not is_overhead and state["steady_steps"] >= eff_min_proj and rem_steps > 0:
+                proj_rem_s = (state["steady_elapsed_s"] / state["steady_steps"]) * rem_steps
+
             self.add_elapsed(
                 stage_name,
                 delta_sec,
@@ -231,8 +255,9 @@ def _read_external_project_cu(
     hf_dataset_repo: str | None,
     local_dataset_dir: Path | None,
     work_dir: Path,
+    distill_cu_ledger_backup: Path | None = None,
 ) -> float:
-    """Sum distillation CU (HF/local cu_ledger.json) + sibling tier CU (Drive) for global 2,000 CU enforcement."""
+    """Sum distillation CU (max of HF/local + Drive 60s backup) + sibling tier CU for global 2,000 CU enforcement."""
     ext_cu = 0.0
     other_tier = "small" if tier == "xsmall" else "xsmall"
     sibling_ledger = output_dir / f"semantic_k16_{other_tier}" / "train_cu_ledger.json"
@@ -245,6 +270,7 @@ def _read_external_project_cu(
             raise ValueError(f"Corrupted sibling tier CU ledger {sibling_ledger}: root must be object.")
         ext_cu += _validate_nonneg_cu(data.get("total_spent_cu", 0.0), str(sibling_ledger))
 
+    distill_cu_candidates: list[float] = []
     if local_dataset_dir is not None and (local_dataset_dir / CU_LEDGER_REL).is_file():
         local_cu_fp = local_dataset_dir / CU_LEDGER_REL
         try:
@@ -253,7 +279,7 @@ def _read_external_project_cu(
             raise ValueError(f"Corrupted local distillation CU ledger {local_cu_fp}: {exc}") from exc
         if not isinstance(d_data, dict):
             raise ValueError(f"Corrupted local distillation CU ledger {local_cu_fp}: root must be object.")
-        ext_cu += _validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), str(local_cu_fp))
+        distill_cu_candidates.append(_validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), str(local_cu_fp)))
     elif hf_dataset_repo:
         api = HfApi()
         repo_files = set(api.list_repo_files(repo_id=hf_dataset_repo, repo_type="dataset"))
@@ -272,7 +298,23 @@ def _read_external_project_cu(
                 raise ValueError(f"Corrupted HF distillation CU ledger {CU_LEDGER_REL}: {exc}") from exc
             if not isinstance(d_data, dict):
                 raise ValueError(f"Corrupted HF distillation CU ledger {CU_LEDGER_REL}: root must be object.")
-            ext_cu += _validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), f"{hf_dataset_repo}/{CU_LEDGER_REL}")
+            distill_cu_candidates.append(
+                _validate_nonneg_cu(d_data.get("spent_cu_total", 0.0), f"{hf_dataset_repo}/{CU_LEDGER_REL}")
+            )
+
+    if distill_cu_ledger_backup is not None and distill_cu_ledger_backup.is_file():
+        try:
+            b_data = json.loads(distill_cu_ledger_backup.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupted Drive backup distillation CU ledger {distill_cu_ledger_backup}: {exc}") from exc
+        if not isinstance(b_data, dict):
+            raise ValueError(f"Corrupted Drive backup distillation CU ledger {distill_cu_ledger_backup}: root must be object.")
+        distill_cu_candidates.append(
+            _validate_nonneg_cu(b_data.get("spent_cu_total", 0.0), str(distill_cu_ledger_backup))
+        )
+
+    if distill_cu_candidates:
+        ext_cu += max(distill_cu_candidates)
     return ext_cu
 
 
@@ -364,13 +406,43 @@ def verify_distilled_dataset_completeness(
     if not expected_recipe_sha:
         raise RuntimeError("DISTILL_MANIFEST.json missing distill_recipe_sha256.")
 
+    # Verify pinned teacher revisions in DISTILL_MANIFEST.json
+    t1_revs = manifest.get("teacher_revisions")
+    if not isinstance(t1_revs, dict) or not t1_revs:
+        raise RuntimeError("DISTILL_MANIFEST.json missing pinned teacher_revisions map.")
+    for rev_map_name in ("teacher_revisions", "tier2_teacher_revisions"):
+        rev_map = manifest.get(rev_map_name)
+        if rev_map is None:
+            continue
+        if not isinstance(rev_map, dict):
+            raise RuntimeError(f"DISTILL_MANIFEST.json {rev_map_name} must be a dict.")
+        for m_name, rev in rev_map.items():
+            rs = str(rev or "")
+            if rs != "local" and not _HEX40_RE.match(rs):
+                raise RuntimeError(
+                    f"DISTILL_MANIFEST.json has unpinned {rev_map_name}[{m_name!r}]={rs!r}; expected 40-char hex SHA."
+                )
+
     manifest_shards: dict[str, dict[str, Any]] = manifest.get("shards") or {}
     if set(manifest_shards.keys()) != expected_raw_shard_names:
         raise RuntimeError("DISTILL_MANIFEST.json shard key set does not match stage2_k16_raw/ shard names.")
 
-    # Verify EVERY distilled shard's Parquet metadata (raw_sha + recipe_sha + scorer_version) AND full file SHA-256!
+    required_v43_cols = {
+        "raw_row_idx",
+        "row_fp",
+        "row_record_fp",
+        "exclude_from_train",
+        "teacher_scores",
+        "teacher_scores_per_model",
+    }
+
+    # Verify EVERY distilled shard's v4.3 schema, bijection counts, metadata SHAs, AND full file SHA-256!
     for fp in distill_files:
         pf = pq.ParquetFile(fp)
+        col_names = set(pf.schema_arrow.names)
+        missing_cols = sorted(required_v43_cols - col_names)
+        if missing_cols:
+            raise RuntimeError(f"Distilled shard {fp.name} missing v4.3 bijection columns: {missing_cols}.")
         meta = _decode_parquet_metadata(pf.schema_arrow.metadata)
         shard_raw_sha = meta.get("raw_shard_sha256", "")
         shard_recipe_sha = meta.get("distill_recipe_sha256", "")
@@ -395,6 +467,20 @@ def verify_distilled_dataset_completeness(
                 f"Distilled shard {fp.name} was distilled from stale raw data "
                 f"(distilled_from={shard_raw_sha[:12]} vs current_raw={expected_raw_shas[fp.name][:12]})."
             )
+        actual_rows = int(pf.metadata.num_rows)
+        exp_raw_rows = int(meta.get("expected_raw_rows", "-1"))
+        kept_rows = int(meta.get("kept_rows", "-1"))
+        excl_rows = int(meta.get("b3_excluded_rows", "-1"))
+        if actual_rows != exp_raw_rows or kept_rows < 0 or excl_rows < 0 or (kept_rows + excl_rows) != actual_rows:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} 1-to-1 bijection metadata mismatch: "
+                f"num_rows={actual_rows}, expected_raw_rows={exp_raw_rows}, "
+                f"kept_rows={kept_rows}, b3_excluded_rows={excl_rows}."
+            )
+        if "raw_rows" in man_entry and int(man_entry["raw_rows"]) != actual_rows:
+            raise RuntimeError(
+                f"Distilled shard {fp.name} row count {actual_rows} != manifest raw_rows={man_entry['raw_rows']}."
+            )
         actual_dist_sha = file_sha256(fp)
         if not man_dist_sha or actual_dist_sha != man_dist_sha:
             raise RuntimeError(
@@ -403,8 +489,8 @@ def verify_distilled_dataset_completeness(
             )
 
     print(
-        f"[preflight] Verified 100% distilled shard integrity: {len(distill_files)}/{len(expected_raw_shard_names)} shards "
-        f"match raw_shard_sha256, distill_recipe_sha256, and distilled_shard_sha256.",
+        f"[preflight] Verified 100% v4.3 distilled shard integrity: {len(distill_files)}/{len(expected_raw_shard_names)} shards "
+        f"match 1:1 bijection schema, pinned teacher revisions, raw_shard_sha256, distill_recipe_sha256, and distilled_shard_sha256.",
         flush=True,
     )
     return manifest
@@ -565,15 +651,18 @@ def _evaluate_checkpoint_k16_and_k5(
     device = select_device(device_name)
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
     tok = load_tokenizer(tokenizer_dir)
-    model = load_or_init_model(ckpt_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
-    f16, p16 = validation_hits_batched(
-        model, tok, list(rows_k16), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
-    )
-    f5, p5 = validation_hits_batched(
-        model, tok, list(rows_k5), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
-    )
-    del model
-    _clear_accelerator_cache(device)
+    model: torch.nn.Module | None = None
+    try:
+        model = load_or_init_model(ckpt_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+        f16, p16 = validation_hits_batched(
+            model, tok, list(rows_k16), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+        )
+        f5, p5 = validation_hits_batched(
+            model, tok, list(rows_k5), s2_cfg, None, device, dtype, eval_batch_size=eval_batch_size
+        )
+    finally:
+        model = None
+        _clear_accelerator_cache(device)
     return f16, p16, f5, p5
 
 
@@ -774,31 +863,41 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     output_root = args.output_dir / f"semantic_k16_{tier}"
     output_root.mkdir(parents=True, exist_ok=True)
 
+    device = select_device(args.device)
+    effective_cu_per_hour, sku_label = resolve_cu_per_hour(device, args.cu_per_hour)
+    print(f"[train-cu-rate] GPU={sku_label} -> billing rate={effective_cu_per_hour:.1f} CU/h", flush=True)
+
     ext_cu = _read_external_project_cu(
         tier=tier,
         output_dir=args.output_dir,
         hf_dataset_repo=args.hf_dataset_repo,
         local_dataset_dir=args.local_dataset_dir,
         work_dir=work_dir,
+        distill_cu_ledger_backup=args.distill_cu_ledger_backup,
     )
     cu_limit = spec["default_cu_budget"] if args.cu_budget_guard is None else float(args.cu_budget_guard)
     cu_tracker = TrainingCUBudgetTracker(
         output_root / "train_cu_ledger.json",
         budget_cu=cu_limit,
-        cu_per_hour=args.cu_per_hour,
+        cu_per_hour=effective_cu_per_hour,
         external_project_spent_cu=ext_cu,
         project_total_ceiling_cu=args.project_cu_ceiling,
     )
     cu_tracker.check(context="preflight")
 
-    base_model_dir = _ensure_base_model(tier, args.base_model_dir, work_dir)
-    s15_dir, s15_text_dir, s2_dir, val_files, holdout_files = _ensure_dataset(
-        tier,
-        args.hf_dataset_repo,
-        args.local_dataset_dir,
-        work_dir,
-        use_raw_stage2_if_no_distill=args.allow_raw_stage2,
-    )
+    t_setup = time.monotonic()
+    try:
+        base_model_dir = _ensure_base_model(tier, args.base_model_dir, work_dir)
+        s15_dir, s15_text_dir, s2_dir, val_files, holdout_files = _ensure_dataset(
+            tier,
+            args.hf_dataset_repo,
+            args.local_dataset_dir,
+            work_dir,
+            use_raw_stage2_if_no_distill=args.allow_raw_stage2,
+        )
+    finally:
+        cu_tracker.add_elapsed("setup_preflight", time.monotonic() - t_setup, record_only=True)
+    cu_tracker.check(context="setup_preflight")
 
     cfg_path = repo_root / spec["stage2_config"]
     s2_eval_cfg = Stage2Config.from_yaml(
@@ -809,7 +908,6 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         model_path_or_config=base_model_dir,
     )
 
-    device = select_device(args.device)
     low_vram_cuda = False
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
@@ -895,7 +993,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             single_doc_mode=True,
         )
         print(
-            f"[pipeline] === Stage 1.5 v4.2 ({tier}, bs={s15_bs}x{s15_ga}, kd_alpha={args.stage1_5_kd_alpha}, "
+            f"[pipeline] === Stage 1.5 v4.3 ({tier}, bs={s15_bs}x{s15_ga}, kd_alpha={args.stage1_5_kd_alpha}, "
             f"input={s15_dir.name}) === -> {s15_out}",
             flush=True,
         )
@@ -1017,7 +1115,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
         s2_cfg: Stage2Config = replace(base_s2, **s2_kwargs)
         print(
-            f"[pipeline] === Stage 2 v4.2 ({tier}, K=16, Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
+            f"[pipeline] === Stage 2 v4.3 ({tier}, K=16, Ref-KL={stage2_init.name}, Eval-Base=Base V6) === -> {s2_out}",
             flush=True,
         )
         train_stage2(s2_cfg)
@@ -1236,7 +1334,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 path_in_repo=f"{tier}/hf",
                 repo_id=args.push_model_repo,
                 repo_type="model",
-                commit_message=f"Release semantic-k16 v4.2 {tier} HF (ALL 6 gates + Pixel verified)",
+                commit_message=f"Release semantic-k16 v4.3 {tier} HF (ALL 6 gates + McNemar + Pixel verified)",
             )
             if gguf_out_dir.is_dir():
                 api.upload_folder(
@@ -1244,7 +1342,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                     path_in_repo=f"{tier}/gguf",
                     repo_id=args.push_model_repo,
                     repo_type="model",
-                    commit_message=f"Release semantic-k16 v4.2 {tier} GGUF (ALL 6 gates + Pixel verified)",
+                    commit_message=f"Release semantic-k16 v4.3 {tier} GGUF (ALL 6 gates + McNemar + Pixel verified)",
                 )
             api.upload_file(
                 path_or_fileobj=str(release_report_path),
@@ -1263,7 +1361,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 path_in_repo=f"staging/{run_tag}/{tier}/hf",
                 repo_id=args.push_model_repo,
                 repo_type="model",
-                commit_message=f"Staging semantic-k16 v4.2 {tier} HF (Holdout+AJIMEE+Anthy+GGUF-meta PASSED; PENDING CLI/Pixel)",
+                commit_message=f"Staging semantic-k16 v4.3 {tier} HF (Holdout+AJIMEE+Anthy McNemar+GGUF-meta PASSED; PENDING CLI/Pixel)",
             )
             if gguf_out_dir.is_dir():
                 api.upload_folder(
@@ -1271,7 +1369,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                     path_in_repo=f"staging/{run_tag}/{tier}/gguf",
                     repo_id=args.push_model_repo,
                     repo_type="model",
-                    commit_message=f"Staging semantic-k16 v4.2 {tier} GGUF (Holdout+AJIMEE+Anthy+GGUF-meta PASSED; PENDING CLI/Pixel)",
+                    commit_message=f"Staging semantic-k16 v4.3 {tier} GGUF (Holdout+AJIMEE+Anthy McNemar+GGUF-meta PASSED; PENDING CLI/Pixel)",
                 )
             api.upload_file(
                 path_or_fileobj=str(release_report_path),
@@ -1325,7 +1423,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Nazuna Semantic-K16 v4.2 full training pipeline (2,000 CU scale).")
+    ap = argparse.ArgumentParser(description="Nazuna Semantic-K16 v4.3 full training pipeline (2,000 CU scale).")
     ap.add_argument("--tier", choices=("xsmall", "small"), required=True)
     ap.add_argument("--hf-dataset-repo", type=str, default=None)
     ap.add_argument("--local-dataset-dir", type=Path, default=None)
@@ -1338,9 +1436,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cpp-cli", type=Path, default=None, help="Path to ime_reranker_cli for post-quantization GGUF accuracy check.")
     ap.add_argument("--pixel-bench-report", type=Path, default=None, help="Verified Pixel hardware K=5/K=16 latency & RSS JSON report.")
     ap.add_argument("--pixel-target-quant", choices=("q4_k_m", "q8_0"), default="q4_k_m")
-    ap.add_argument("--cu-budget-guard", type=float, default=None, help="Cumulative CU ceiling for this tier run (default: xsmall=400, small=600).")
+    ap.add_argument("--cu-budget-guard", type=float, default=None, help="Cumulative CU ceiling for this tier run (default: xsmall=380, small=570).")
     ap.add_argument("--project-cu-ceiling", type=float, default=PROJECT_TOTAL_CU_CEILING)
-    ap.add_argument("--cu-per-hour", type=float, default=15.0)
+    ap.add_argument("--cu-per-hour", type=float, default=None, help="Optional explicit CU/h (default auto-detects conservative GPU SKU rate; never under-bills faster GPUs).")
+    ap.add_argument("--distill-cu-ledger-backup", type=Path, default=None, help="Optional Google Drive backup path for distillation 60s heartbeat CU ledger.")
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--seed", type=int, default=606)
     ap.add_argument("--allow-raw-stage2", action="store_true")

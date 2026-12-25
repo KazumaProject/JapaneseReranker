@@ -1,12 +1,15 @@
-"""Strict Quality & Release Gates for Nazuna Semantic-K16 (Design v4.2).
+"""Strict Quality & Release Gates for Nazuna Semantic-K16 (Design v4.3).
 
-Enforces non-negotiable pass/fail gates across EVERY stage (hardened Round #4):
+Enforces non-negotiable pass/fail gates across EVERY stage (hardened Rounds #4-#7):
   1. Stage 1.5 Dev Val Gate (K=16 & K=5 Fused + Pure vs Base V6; halts BEFORE Stage 2).
-  2. Stage 3 WiSE-FT Selection Gate (ZERO fallback; K=16 & K=5 Fused + Pure + ALL slices).
-  3. Stage 4a Independent Holdout Gate (K=16 & K=5 Fused + Pure + ALL slices vs Base V6).
+  2. Stage 3 WiSE-FT Selection Gate (ZERO fallback; K=16 & K=5 Fused + Pure + ALL slices
+     + exact one-sided McNemar statistical significance).
+  3. Stage 4a Independent Holdout Gate (K=16 & K=5 Fused + Pure + ALL slices vs Base V6
+     + exact one-sided McNemar statistical significance & minimum practical margin).
   4. Stage 4b Official Benchmark Gate (AJIMEE v1, AJIMEE v2 ALL/dev/test, Anthy Bidirectional
      & Left-Only at BOTH K=16 AND K=5 — requires real ``reading_to_nbest_k16.jsonl``, parses
-     nested ``hypothesis.viterbi_cost`` / ``dict_cost`` accurately, checks BOTH fused & pure).
+     nested ``hypothesis.viterbi_cost`` / ``dict_cost`` accurately, checks BOTH fused & pure,
+     and enforces exact one-sided McNemar significance + minimum margin so random +1 flips fail).
   5. Stage 4c GGUF Post-Quantization Verification Gate (verifies BOTH Q8_0 and Q4_K_M artifacts,
      tokenizer parity via ``verify_gguf``, and C++ ``ime_reranker_cli`` accuracy parity vs HF
      when CLI binary is present; marks unverified GGUF accuracy as blocking production release).
@@ -61,10 +64,41 @@ PIXEL_BUDGETS_BY_TIER: dict[str, dict[str, float]] = {
 
 def _clear_accelerator_cache(device: torch.device) -> None:
     gc.collect()
-    if device.type == "cuda":
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
     elif device.type == "mps":
         torch.mps.empty_cache()
+
+
+def exact_mcnemar_one_sided_p(wins: int, losses: int) -> float:
+    """Exact one-sided McNemar binomial p-value for H1: P(win) > 0.5 (zero external deps).
+
+    Computes ``P(X >= wins | X ~ Binomial(wins + losses, 0.5))`` exactly for ``n <= 1000``
+    and via log-gamma log-sum-exp for ``n > 1000``. Returns ``1.0`` when ``wins + losses == 0``
+    or ``wins == 0``.
+    """
+    w = int(wins)
+    l = int(losses)
+    if w < 0 or l < 0:
+        raise ValueError(f"wins and losses must be non-negative, got wins={w}, losses={l}")
+    n = w + l
+    if n == 0 or w == 0:
+        return 1.0
+    if n <= 1000:
+        tail = sum(math.comb(n, k) for k in range(w, n + 1))
+        return min(1.0, float(tail) / float(1 << n))
+    # Numerically stable log-sum-exp for large discordant counts
+    log_half = -math.log(2.0)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms = [
+        lg_n1 - math.lgamma(k + 1) - math.lgamma(n - k + 1) + n * log_half
+        for k in range(w, n + 1)
+    ]
+    m = max(log_terms)
+    p = math.exp(m) * sum(math.exp(lt - m) for lt in log_terms)
+    return min(1.0, max(0.0, p))
 
 
 def slice_rows_to_k(rows: Sequence[Row], k: int) -> list[Row]:
@@ -115,14 +149,18 @@ def summarize_paired_slices(
             "w": sf["wins"],
             "l": sf["losses"],
             "net": sf["net"],
+            "mcnemar_p": round(exact_mcnemar_one_sided_p(sf["wins"], sf["losses"]), 6),
             "pure_w": sp["wins"],
             "pure_l": sp["losses"],
             "pure_net": sp["net"],
+            "pure_mcnemar_p": round(exact_mcnemar_one_sided_p(sp["wins"], sp["losses"]), 6),
         }
         if sf["wins"] < sf["losses"]:
             all_slices_w_ge_l = False
             regressing_slices.append(f"{sname}(W={sf['wins']},L={sf['losses']})")
 
+    fused_p = exact_mcnemar_one_sided_p(gm_f["wins"], gm_f["losses"])
+    pure_p = exact_mcnemar_one_sided_p(gm_p["wins"], gm_p["losses"])
     return {
         "n": len(rows),
         "base_fused_top1": round(base_f_acc, 5),
@@ -135,10 +173,12 @@ def summarize_paired_slices(
         "fused_losses": gm_f["losses"],
         "fused_net": gm_f["net"],
         "fused_harm": gm_f["harm"],
+        "fused_mcnemar_p": round(fused_p, 6),
         "pure_wins": gm_p["wins"],
         "pure_losses": gm_p["losses"],
         "pure_net": gm_p["net"],
         "pure_harm": gm_p["harm"],
+        "pure_mcnemar_p": round(pure_p, 6),
         "all_slices_w_ge_l": all_slices_w_ge_l,
         "regressing_slices": regressing_slices,
         "slices": slice_rep,
@@ -198,17 +238,41 @@ def evaluate_stage1_5_gate(
     }
 
 
+def _resolve_metric_p_and_delta(
+    metrics: Mapping[str, Any],
+    *,
+    prefix: str,
+) -> tuple[float, float]:
+    """Extract (delta, exact_mcnemar_p) from paired metrics dict (computes p from W/L if absent)."""
+    if f"{prefix}_wins" in metrics and f"{prefix}_losses" in metrics:
+        p_val = exact_mcnemar_one_sided_p(int(metrics[f"{prefix}_wins"]), int(metrics[f"{prefix}_losses"]))
+    elif f"{prefix}_mcnemar_p" in metrics:
+        p_val = float(metrics[f"{prefix}_mcnemar_p"])
+    else:
+        p_val = 1.0
+    if f"{prefix}_delta" in metrics:
+        delta_val = float(metrics[f"{prefix}_delta"])
+    elif "n" in metrics and int(metrics["n"]) > 0 and f"{prefix}_net" in metrics:
+        delta_val = float(metrics[f"{prefix}_net"]) / float(metrics["n"])
+    else:
+        delta_val = 0.0
+    return delta_val, p_val
+
+
 def evaluate_wise_ft_candidate_eligibility(
     *,
     k16_metrics: Mapping[str, Any],
     k5_metrics: Mapping[str, Any],
     require_strict_improvement: bool = True,
+    min_k16_fused_delta: float = 0.003,
+    min_k16_pure_delta: float = 0.003,
+    max_k16_mcnemar_p: float = 0.01,
 ) -> tuple[bool, list[str]]:
-    """Strict WiSE-FT & Holdout candidate quality gate (ZERO fallback allowed)."""
+    """Strict WiSE-FT Dev Val candidate quality gate (ZERO fallback, statistically significant K=16)."""
     reasons: list[str] = []
     if not k16_metrics.get("all_slices_w_ge_l", False):
         reasons.append(f"k16_slice_regression:{','.join(k16_metrics.get('regressing_slices', []))}")
-    if not k5_metrics.get("all_slices_w_ge_l", True):
+    if not k5_metrics.get("all_slices_w_ge_l", False):
         reasons.append(f"k5_slice_regression:{','.join(k5_metrics.get('regressing_slices', []))}")
     min_net = 1 if require_strict_improvement else 0
     if int(k16_metrics["fused_net"]) < min_net:
@@ -219,6 +283,19 @@ def evaluate_wise_ft_candidate_eligibility(
         reasons.append(f"k5_fused_net={k5_metrics['fused_net']}<0")
     if int(k5_metrics["pure_net"]) < 0:
         reasons.append(f"k5_pure_net={k5_metrics['pure_net']}<0")
+
+    if require_strict_improvement:
+        f_delta, f_p = _resolve_metric_p_and_delta(k16_metrics, prefix="fused")
+        p_delta, p_p = _resolve_metric_p_and_delta(k16_metrics, prefix="pure")
+        if f_delta < min_k16_fused_delta - 1e-9:
+            reasons.append(f"k16_fused_delta={f_delta*100:+.2f}pt<{min_k16_fused_delta*100:+.2f}pt")
+        if f_p >= max_k16_mcnemar_p:
+            reasons.append(f"k16_fused_mcnemar_p={f_p:.4g}>={max_k16_mcnemar_p}")
+        if p_delta < min_k16_pure_delta - 1e-9:
+            reasons.append(f"k16_pure_delta={p_delta*100:+.2f}pt<{min_k16_pure_delta*100:+.2f}pt")
+        if p_p >= max_k16_mcnemar_p:
+            reasons.append(f"k16_pure_mcnemar_p={p_p:.4g}>={max_k16_mcnemar_p}")
+
     return len(reasons) == 0, reasons
 
 
@@ -227,16 +304,38 @@ def evaluate_holdout_gate(
     k16_metrics: Mapping[str, Any],
     k5_metrics: Mapping[str, Any],
     require_strict_improvement: bool = True,
+    min_k16_fused_delta: float = 0.005,
+    min_k16_pure_delta: float = 0.005,
+    max_k16_mcnemar_p: float = 0.01,
+    min_k5_fused_delta: float = 0.002,
+    max_k5_mcnemar_p: float = 0.05,
 ) -> dict[str, Any]:
-    """Strict Independent Holdout Gate (K=16 and K=5 vs Base V6)."""
+    """Strict Independent Holdout Gate (K=16 and K=5 vs Base V6 with exact McNemar significance)."""
     ok, reasons = evaluate_wise_ft_candidate_eligibility(
         k16_metrics=k16_metrics,
         k5_metrics=k5_metrics,
         require_strict_improvement=require_strict_improvement,
+        min_k16_fused_delta=min_k16_fused_delta,
+        min_k16_pure_delta=min_k16_pure_delta,
+        max_k16_mcnemar_p=max_k16_mcnemar_p,
     )
+    failures = list(reasons)
+    if require_strict_improvement:
+        k5_f_delta, k5_f_p = _resolve_metric_p_and_delta(k5_metrics, prefix="fused")
+        if k5_f_delta < min_k5_fused_delta - 1e-9:
+            failures.append(f"k5_fused_delta={k5_f_delta*100:+.2f}pt<{min_k5_fused_delta*100:+.2f}pt")
+        if k5_f_p >= max_k5_mcnemar_p:
+            failures.append(f"k5_fused_mcnemar_p={k5_f_p:.4g}>={max_k5_mcnemar_p}")
     return {
-        "passed": ok,
-        "failures": reasons,
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "thresholds": {
+            "min_k16_fused_delta": min_k16_fused_delta,
+            "min_k16_pure_delta": min_k16_pure_delta,
+            "max_k16_mcnemar_p": max_k16_mcnemar_p,
+            "min_k5_fused_delta": min_k5_fused_delta,
+            "max_k5_mcnemar_p": max_k5_mcnemar_p,
+        },
         "k16": dict(k16_metrics),
         "k5": dict(k5_metrics),
     }
@@ -383,6 +482,114 @@ def _eval_official_split_hits(
     return f_hits, p_hits, adjusted_rows
 
 
+def evaluate_official_split_reports(
+    split_reports: Mapping[str, Mapping[str, Any]],
+    *,
+    pooled_k16: Mapping[str, Any],
+    pooled_k5: Mapping[str, Any],
+    require_strict_improvement: bool = True,
+    min_split_k16_fused_delta: float = 0.005,
+    max_split_k16_mcnemar_p: float = 0.05,
+    min_pooled_k16_fused_delta: float = 0.005,
+    min_pooled_k16_pure_delta: float = 0.005,
+    max_pooled_k16_mcnemar_p: float = 0.01,
+    min_pooled_k5_fused_delta: float = 0.0025,
+    max_pooled_k5_mcnemar_p: float = 0.05,
+) -> dict[str, Any]:
+    """Evaluate statistical & practical pass/fail criteria on official AJIMEE/Anthy reports.
+
+    Rejects statistically meaningless +1 net flips via exact one-sided McNemar tests AND
+    minimum practical effect sizes across BOTH individual primary splits and pooled primary
+    benchmarks (``ajimee_v2_all + anthy_bidir``, N=2,375 disjoint rows).
+    """
+    failures: list[str] = []
+    for sname in ("ajimee_v1", "ajimee_v2_all", "ajimee_v2_dev", "ajimee_v2_test", "anthy_bidir", "anthy_left"):
+        for k_key in ("k16", "k5"):
+            rep = split_reports[sname][k_key]
+            if int(rep["fused_net"]) < 0:
+                failures.append(
+                    f"Official {sname} ({k_key}) fused regressed vs Base V6: "
+                    f"W={rep['fused_wins']}, L={rep['fused_losses']} (net={rep['fused_net']:+d})"
+                )
+            if int(rep["pure_net"]) < 0:
+                failures.append(
+                    f"Official {sname} ({k_key}) pure LM regressed vs Base V6: "
+                    f"W={rep['pure_wins']}, L={rep['pure_losses']} (net={rep['pure_net']:+d})"
+                )
+
+    if require_strict_improvement:
+        for primary in ("ajimee_v2_all", "anthy_bidir"):
+            rep16 = split_reports[primary]["k16"]
+            f_delta, f_p = _resolve_metric_p_and_delta(rep16, prefix="fused")
+            if f_delta < min_split_k16_fused_delta - 1e-9:
+                failures.append(
+                    f"Official {primary} (K=16) fused gain too small: "
+                    f"{f_delta*100:+.2f}pt < {min_split_k16_fused_delta*100:+.2f}pt "
+                    f"(W={rep16['fused_wins']}, L={rep16['fused_losses']})"
+                )
+            if f_p >= max_split_k16_mcnemar_p:
+                failures.append(
+                    f"Official {primary} (K=16) fused gain NOT statistically significant: "
+                    f"exact McNemar one-sided p={f_p:.4g} >= {max_split_k16_mcnemar_p} "
+                    f"(W={rep16['fused_wins']}, L={rep16['fused_losses']})"
+                )
+
+        p16_f_delta, p16_f_p = _resolve_metric_p_and_delta(pooled_k16, prefix="fused")
+        p16_p_delta, p16_p_p = _resolve_metric_p_and_delta(pooled_k16, prefix="pure")
+        if p16_f_delta < min_pooled_k16_fused_delta - 1e-9:
+            failures.append(
+                f"Official pooled primary K=16 fused gain too small: "
+                f"{p16_f_delta*100:+.2f}pt < {min_pooled_k16_fused_delta*100:+.2f}pt"
+            )
+        if p16_f_p >= max_pooled_k16_mcnemar_p:
+            failures.append(
+                f"Official pooled primary K=16 fused NOT significant: "
+                f"McNemar p={p16_f_p:.4g} >= {max_pooled_k16_mcnemar_p}"
+            )
+        if p16_p_delta < min_pooled_k16_pure_delta - 1e-9:
+            failures.append(
+                f"Official pooled primary K=16 pure LM gain too small: "
+                f"{p16_p_delta*100:+.2f}pt < {min_pooled_k16_pure_delta*100:+.2f}pt"
+            )
+        if p16_p_p >= max_pooled_k16_mcnemar_p:
+            failures.append(
+                f"Official pooled primary K=16 pure LM NOT significant: "
+                f"McNemar p={p16_p_p:.4g} >= {max_pooled_k16_mcnemar_p}"
+            )
+
+        p5_f_delta, p5_f_p = _resolve_metric_p_and_delta(pooled_k5, prefix="fused")
+        if p5_f_delta < min_pooled_k5_fused_delta - 1e-9:
+            failures.append(
+                f"Official pooled primary K=5 fused gain too small: "
+                f"{p5_f_delta*100:+.2f}pt < {min_pooled_k5_fused_delta*100:+.2f}pt"
+            )
+        if p5_f_p >= max_pooled_k5_mcnemar_p:
+            failures.append(
+                f"Official pooled primary K=5 fused NOT significant: "
+                f"McNemar p={p5_f_p:.4g} >= {max_pooled_k5_mcnemar_p}"
+            )
+
+    return {
+        "passed": len(failures) == 0,
+        "status": "PASSED" if not failures else "FAILED",
+        "failures": failures,
+        "thresholds": {
+            "min_split_k16_fused_delta": min_split_k16_fused_delta,
+            "max_split_k16_mcnemar_p": max_split_k16_mcnemar_p,
+            "min_pooled_k16_fused_delta": min_pooled_k16_fused_delta,
+            "min_pooled_k16_pure_delta": min_pooled_k16_pure_delta,
+            "max_pooled_k16_mcnemar_p": max_pooled_k16_mcnemar_p,
+            "min_pooled_k5_fused_delta": min_pooled_k5_fused_delta,
+            "max_pooled_k5_mcnemar_p": max_pooled_k5_mcnemar_p,
+        },
+        "pooled_primary": {
+            "k16": dict(pooled_k16),
+            "k5": dict(pooled_k5),
+        },
+        "splits": {k: dict(v) for k, v in split_reports.items()},
+    }
+
+
 def run_official_benchmark_gate(
     *,
     official_bench_dir: Path | None,
@@ -462,6 +669,18 @@ def run_official_benchmark_gate(
         "anthy_bidir": [_parse_official_replay_row(r, idx=i, force_empty_right=False, nbest_cache=nbest_cache, max_k=16) for i, r in enumerate(an_raw)],
         "anthy_left": [_parse_official_replay_row(r, idx=i, force_empty_right=True, nbest_cache=nbest_cache, max_k=16) for i, r in enumerate(an_raw)],
     }
+    if require_k16_cache:
+        mean_k_an = sum(len(r.candidates) for r, _ in splits_k16["anthy_bidir"]) / max(1, len(splits_k16["anthy_bidir"]))
+        if mean_k_an <= 5.5:
+            return {
+                "passed": False,
+                "status": "K16_DEGENERATED_TO_K5",
+                "failures": [
+                    f"Official Anthy K=16 average candidates is {mean_k_an:.2f} (<= 5.5); "
+                    f"reading_to_nbest_k16.jsonl failed to expand Anthy candidates."
+                ],
+                "splits": {},
+            }
     splits_k5: dict[str, list[tuple[Row, frozenset[str]]]] = {
         "ajimee_v1": [x for x in aj_all_k5 if x[0].example_id in v1_ids],
         "ajimee_v2_all": aj_all_k5,
@@ -489,62 +708,66 @@ def run_official_benchmark_gate(
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
     tok = load_tokenizer(base_model_dir)
 
-    base_model = load_or_init_model(base_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+    base_model: torch.nn.Module | None = None
     base_res: dict[tuple[str, int], tuple[list[bool], list[bool], list[Row]]] = {}
-    for sname in splits_k16:
-        base_res[(sname, 16)] = _eval_official_split_hits(base_model, tok, splits_k16[sname], s2_cfg, device, dtype, 16)
-        base_res[(sname, 5)] = _eval_official_split_hits(base_model, tok, splits_k5[sname], s2_cfg, device, dtype, 5)
-    del base_model
-    _clear_accelerator_cache(device)
+    try:
+        base_model = load_or_init_model(base_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+        for sname in splits_k16:
+            base_res[(sname, 16)] = _eval_official_split_hits(base_model, tok, splits_k16[sname], s2_cfg, device, dtype, 16)
+            base_res[(sname, 5)] = _eval_official_split_hits(base_model, tok, splits_k5[sname], s2_cfg, device, dtype, 5)
+    finally:
+        base_model = None
+        _clear_accelerator_cache(device)
 
-    cand_model = load_or_init_model(cand_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+    cand_model: torch.nn.Module | None = None
     split_reports: dict[str, dict[str, Any]] = {}
-    for sname in splits_k16:
-        cf16, cp16, rows16 = _eval_official_split_hits(cand_model, tok, splits_k16[sname], s2_cfg, device, dtype, 16)
-        bf16, bp16, _ = base_res[(sname, 16)]
-        cf5, cp5, rows5 = _eval_official_split_hits(cand_model, tok, splits_k5[sname], s2_cfg, device, dtype, 5)
-        bf5, bp5, _ = base_res[(sname, 5)]
-        split_reports[sname] = {
-            "k16": summarize_paired_slices(rows16, [(sname, 0, len(rows16))], cf16, cp16, bf16, bp16),
-            "k5": summarize_paired_slices(rows5, [(sname, 0, len(rows5))], cf5, cp5, bf5, bp5),
-        }
-    del cand_model
-    _clear_accelerator_cache(device)
+    cand_res: dict[tuple[str, int], tuple[list[bool], list[bool], list[Row]]] = {}
+    try:
+        cand_model = load_or_init_model(cand_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+        for sname in splits_k16:
+            cf16, cp16, rows16 = _eval_official_split_hits(cand_model, tok, splits_k16[sname], s2_cfg, device, dtype, 16)
+            bf16, bp16, _ = base_res[(sname, 16)]
+            cf5, cp5, rows5 = _eval_official_split_hits(cand_model, tok, splits_k5[sname], s2_cfg, device, dtype, 5)
+            bf5, bp5, _ = base_res[(sname, 5)]
+            cand_res[(sname, 16)] = (cf16, cp16, rows16)
+            cand_res[(sname, 5)] = (cf5, cp5, rows5)
+            split_reports[sname] = {
+                "k16": summarize_paired_slices(rows16, [(sname, 0, len(rows16))], cf16, cp16, bf16, bp16),
+                "k5": summarize_paired_slices(rows5, [(sname, 0, len(rows5))], cf5, cp5, bf5, bp5),
+            }
+    finally:
+        cand_model = None
+        _clear_accelerator_cache(device)
 
-    failures: list[str] = []
-    for sname in ("ajimee_v1", "ajimee_v2_all", "ajimee_v2_dev", "ajimee_v2_test", "anthy_bidir", "anthy_left"):
-        for k_key in ("k16", "k5"):
-            rep = split_reports[sname][k_key]
-            if int(rep["fused_net"]) < 0:
-                failures.append(
-                    f"Official {sname} ({k_key}) fused regressed vs Base V6: "
-                    f"W={rep['fused_wins']}, L={rep['fused_losses']} (net={rep['fused_net']:+d})"
-                )
-            if int(rep["pure_net"]) < 0:
-                failures.append(
-                    f"Official {sname} ({k_key}) pure LM regressed vs Base V6: "
-                    f"W={rep['pure_wins']}, L={rep['pure_losses']} (net={rep['pure_net']:+d})"
-                )
-    if require_strict_improvement:
-        if int(split_reports["ajimee_v2_all"]["k16"]["fused_net"]) <= 0:
-            failures.append("Official ajimee_v2_all (K=16) did not strictly improve over Base V6.")
-        if int(split_reports["anthy_bidir"]["k16"]["fused_net"]) <= 0:
-            failures.append("Official anthy_bidir (K=16) did not strictly improve over Base V6.")
-        k5_total_net = (
-            int(split_reports["ajimee_v2_all"]["k5"]["fused_net"])
-            + int(split_reports["anthy_bidir"]["k5"]["fused_net"])
-        )
-        if k5_total_net <= 0:
-            failures.append(
-                f"Official K=5 combined net gain (ajimee_v2_all + anthy_bidir) must be > 0, got {k5_total_net:+d}."
-            )
+    # Disjoint primary pool: ajimee_v2_all (628) + anthy_bidir (1,747) = 2,375 independent rows
+    p16_rows = list(cand_res[("ajimee_v2_all", 16)][2]) + list(cand_res[("anthy_bidir", 16)][2])
+    n_aj16 = len(cand_res[("ajimee_v2_all", 16)][2])
+    pooled_k16 = summarize_paired_slices(
+        p16_rows,
+        [("ajimee_v2_all", 0, n_aj16), ("anthy_bidir", n_aj16, len(p16_rows))],
+        list(cand_res[("ajimee_v2_all", 16)][0]) + list(cand_res[("anthy_bidir", 16)][0]),
+        list(cand_res[("ajimee_v2_all", 16)][1]) + list(cand_res[("anthy_bidir", 16)][1]),
+        list(base_res[("ajimee_v2_all", 16)][0]) + list(base_res[("anthy_bidir", 16)][0]),
+        list(base_res[("ajimee_v2_all", 16)][1]) + list(base_res[("anthy_bidir", 16)][1]),
+    )
 
-    return {
-        "passed": len(failures) == 0,
-        "status": "PASSED" if not failures else "FAILED",
-        "failures": failures,
-        "splits": split_reports,
-    }
+    p5_rows = list(cand_res[("ajimee_v2_all", 5)][2]) + list(cand_res[("anthy_bidir", 5)][2])
+    n_aj5 = len(cand_res[("ajimee_v2_all", 5)][2])
+    pooled_k5 = summarize_paired_slices(
+        p5_rows,
+        [("ajimee_v2_all", 0, n_aj5), ("anthy_bidir", n_aj5, len(p5_rows))],
+        list(cand_res[("ajimee_v2_all", 5)][0]) + list(cand_res[("anthy_bidir", 5)][0]),
+        list(cand_res[("ajimee_v2_all", 5)][1]) + list(cand_res[("anthy_bidir", 5)][1]),
+        list(base_res[("ajimee_v2_all", 5)][0]) + list(base_res[("anthy_bidir", 5)][0]),
+        list(base_res[("ajimee_v2_all", 5)][1]) + list(base_res[("anthy_bidir", 5)][1]),
+    )
+
+    return evaluate_official_split_reports(
+        split_reports,
+        pooled_k16=pooled_k16,
+        pooled_k5=pooled_k5,
+        require_strict_improvement=require_strict_improvement,
+    )
 
 
 def evaluate_gguf_gate(
@@ -839,17 +1062,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         hold_slices.append((hf.stem, s0, len(hold_rows)))
     hold_rows_k5 = slice_rows_to_k(hold_rows, 5)
 
-    base_m = load_or_init_model(args.base_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
-    bf16, bp16 = validation_hits_batched(base_m, tok, hold_rows, s2_cfg, None, device, dtype)
-    bf5, bp5 = validation_hits_batched(base_m, tok, hold_rows_k5, s2_cfg, None, device, dtype)
-    del base_m
-    _clear_accelerator_cache(device)
+    base_m: torch.nn.Module | None = None
+    try:
+        base_m = load_or_init_model(args.base_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+        bf16, bp16 = validation_hits_batched(base_m, tok, hold_rows, s2_cfg, None, device, dtype)
+        bf5, bp5 = validation_hits_batched(base_m, tok, hold_rows_k5, s2_cfg, None, device, dtype)
+    finally:
+        base_m = None
+        _clear_accelerator_cache(device)
 
-    cand_m = load_or_init_model(args.cand_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
-    cf16, cp16 = validation_hits_batched(cand_m, tok, hold_rows, s2_cfg, None, device, dtype)
-    cf5, cp5 = validation_hits_batched(cand_m, tok, hold_rows_k5, s2_cfg, None, device, dtype)
-    del cand_m
-    _clear_accelerator_cache(device)
+    cand_m: torch.nn.Module | None = None
+    try:
+        cand_m = load_or_init_model(args.cand_model_dir, tokenizer=tok).to(device=device, dtype=dtype).eval()
+        cf16, cp16 = validation_hits_batched(cand_m, tok, hold_rows, s2_cfg, None, device, dtype)
+        cf5, cp5 = validation_hits_batched(cand_m, tok, hold_rows_k5, s2_cfg, None, device, dtype)
+    finally:
+        cand_m = None
+        _clear_accelerator_cache(device)
 
     hold_gate = evaluate_holdout_gate(
         k16_metrics=summarize_paired_slices(hold_rows, hold_slices, cf16, cp16, bf16, bp16),

@@ -209,6 +209,14 @@ def test_colab_notebooks_ast_and_safety_invariants(nb_rel: str) -> None:
     assert "unassign" in full_code, f"{nb_rel} must call runtime.unassign() in finally"
     assert "finally:" in full_code, f"{nb_rel} must guard unassign() with try/finally"
     assert "SecretNotFoundError" in full_code, f"{nb_rel} must catch Colab SecretNotFoundError"
+    if "distill" in nb_rel:
+        assert "TIER1_TEACHER_REVISIONS" in full_code and "TIER2_TEACHER_REVISIONS" in full_code
+        assert "--teacher-revisions" in full_code and "--tier2-teacher-revisions" in full_code
+        assert "--cu-ledger-backup-path" in full_code
+        assert "TOTAL_DISTILL_CU_BUDGET = 900.0" in full_code
+    else:
+        assert "--distill-cu-ledger-backup" in full_code
+        assert "380.0" in full_code and "570.0" in full_code
 
 
 def test_run_semantic_k16_train_imports_and_configs() -> None:
@@ -464,19 +472,51 @@ def test_global_4_teacher_cu_budget_cannot_exceed_ceiling_across_restarts(tmp_pa
 
 def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_path: Path) -> None:
     from python.train.distill_hf_shards import (
+        DEFAULT_TEACHER_REVISIONS,
         SCORER_VERSION,
         _write_score_shard,
+        build_distilled_output_schema,
+        combine_ensemble_scores,
         compute_distill_recipe_sha256,
         row_input_fingerprint,
+        row_record_fingerprint,
         validate_and_read_score_shard,
         validate_distilled_shard,
     )
 
+    rev_q14 = DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-14B"]
     rows = [
-        {"style": "", "left": "赤い", "right": "を食べる", "reading": "りんご", "candidates": ["林檎", "りんご"], "distill_tier": 1},
-        {"style": "", "left": "青い", "right": "を見る", "reading": "そら", "candidates": ["空", "宙"], "distill_tier": 1},
+        {
+            "style": "",
+            "left": "赤い",
+            "right": "を食べる",
+            "reading": "りんご",
+            "candidates": ["林檎", "りんご"],
+            "label": 0,
+            "viterbi_costs": [1000.0, 1500.0],
+            "pillar": "general_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+        },
+        {
+            "style": "",
+            "left": "青い",
+            "right": "を見る",
+            "reading": "そら",
+            "candidates": ["空", "宙"],
+            "label": 0,
+            "viterbi_costs": [800.0, 1400.0],
+            "pillar": "general_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+        },
     ]
     fps = {i: row_input_fingerprint(r) for i, r in enumerate(rows)}
+    rfps = {i: row_record_fingerprint(r) for i, r in enumerate(rows)}
     sc_path = tmp_path / "shard_000.parquet"
     _write_score_shard(
         sc_path,
@@ -484,6 +524,7 @@ def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_pat
         fps,
         raw_shard_sha256="aaa111",
         teacher_model_id="Qwen/Qwen2.5-14B",
+        teacher_model_revision=rev_q14,
         tier_id=1,
         max_seq_len=192,
         expected_row_count=2,
@@ -496,6 +537,7 @@ def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_pat
         expected_target_idxs=[0, 1],
         raw_shard_sha256="aaa111",
         teacher_model_id="Qwen/Qwen2.5-14B",
+        teacher_model_revision=rev_q14,
         tier_id=1,
         max_seq_len=192,
     )
@@ -508,10 +550,24 @@ def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_pat
         expected_target_idxs=[0, 1],
         raw_shard_sha256="bbb222",
         teacher_model_id="Qwen/Qwen2.5-14B",
+        teacher_model_revision=rev_q14,
         tier_id=1,
         max_seq_len=192,
     )
     assert bad_map is None and err is not None and "raw_sha_mismatch" in err
+
+    # 2b) Changed teacher_model_revision is rejected
+    bad_rev, err_rev = validate_and_read_score_shard(
+        sc_path,
+        rows=rows,
+        expected_target_idxs=[0, 1],
+        raw_shard_sha256="aaa111",
+        teacher_model_id="Qwen/Qwen2.5-14B",
+        teacher_model_revision="0" * 40,
+        tier_id=1,
+        max_seq_len=192,
+    )
+    assert bad_rev is None and err_rev is not None and "revision_mismatch" in err_rev
 
     # 3) Swapped candidate order (same SHA forced) is rejected by row_fp!
     rows_swapped = [dict(rows[0], candidates=["りんご", "林檎"]), rows[1]]
@@ -521,53 +577,93 @@ def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_pat
         expected_target_idxs=[0, 1],
         raw_shard_sha256="aaa111",
         teacher_model_id="Qwen/Qwen2.5-14B",
+        teacher_model_revision=rev_q14,
         tier_id=1,
         max_seq_len=192,
     )
     assert bad_map2 is None and err2 is not None and "row_fingerprint_mismatch" in err2
 
-    # 4) Distilled shard validation rejects mismatched SHA or recipe
+    # 4) Distilled shard validation rejects mismatched SHA, recipe, or tampered candidates
     recipe = compute_distill_recipe_sha256(
         teacher_models=["Qwen/Qwen2.5-14B"],
+        teacher_revisions=[rev_q14],
         teacher_weights=[1.0],
         teacher_temps=[1.5],
         tier2_teacher_models=[],
+        tier2_teacher_revisions=[],
         tier2_teacher_weights=[],
         tier2_teacher_temps=[],
         b3_consensus_margin=0.5,
         max_seq_len=192,
     )
-    d_rows = [dict(r, row_fp=fps[i], teacher_scores=[-1.0, -2.0]) for i, r in enumerate(rows)]
-    tbl = pa.Table.from_pylist(d_rows).replace_schema_metadata(
-        {
-            b"raw_shard_sha256": b"aaa111",
-            b"distill_recipe_sha256": recipe.encode("utf-8"),
-            b"scorer_version": SCORER_VERSION.encode("utf-8"),
-            b"expected_raw_rows": b"2",
-            b"kept_rows": b"2",
-        }
-    )
+    raw_tbl = pa.Table.from_pylist(rows)
+    out_schema = build_distilled_output_schema(raw_tbl.schema)
+    pm0 = [[-1.0, -2.0]]
+    pm1 = [[-0.5, -3.0]]
+    d_rows = [
+        dict(
+            rows[0],
+            raw_row_idx=0,
+            row_fp=fps[0],
+            row_record_fp=rfps[0],
+            exclude_from_train=False,
+            teacher_scores=combine_ensemble_scores(pm0, [1.0], [1.5]),
+            teacher_scores_per_model=pm0,
+        ),
+        dict(
+            rows[1],
+            raw_row_idx=1,
+            row_fp=fps[1],
+            row_record_fp=rfps[1],
+            exclude_from_train=False,
+            teacher_scores=combine_ensemble_scores(pm1, [1.0], [1.5]),
+            teacher_scores_per_model=pm1,
+        ),
+    ]
+    meta = {
+        b"raw_shard_sha256": b"aaa111",
+        b"distill_recipe_sha256": recipe.encode("utf-8"),
+        b"scorer_version": SCORER_VERSION.encode("utf-8"),
+        b"expected_raw_rows": b"2",
+        b"kept_rows": b"2",
+        b"b3_excluded_rows": b"0",
+    }
+    tbl = pa.Table.from_pylist(d_rows, schema=out_schema).replace_schema_metadata(meta)
     d_path = tmp_path / "distill_000.parquet"
     pq.write_table(tbl, d_path)
-    assert validate_distilled_shard(d_path, raw_rows=rows, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)[0]
+    assert validate_distilled_shard(
+        d_path,
+        raw_rows=rows,
+        raw_shard_sha256="aaa111",
+        distill_recipe_sha256=recipe,
+        teacher_weights=[1.0],
+        teacher_temps=[1.5],
+    )[0]
     assert not validate_distilled_shard(d_path, raw_rows=rows, raw_shard_sha256="ccc333", distill_recipe_sha256=recipe)[0]
     assert not validate_distilled_shard(d_path, raw_rows=rows_swapped, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)[0]
 
     # 5) Tampered candidate order with unchanged row_fp inside distilled file MUST be rejected!
     d_rows_tampered = [dict(d_rows[0], candidates=["りんご", "林檎"]), d_rows[1]]
-    tbl_t = pa.Table.from_pylist(d_rows_tampered).replace_schema_metadata(tbl.schema.metadata)
+    tbl_t = pa.Table.from_pylist(d_rows_tampered, schema=out_schema).replace_schema_metadata(meta)
     d_tampered = tmp_path / "distill_tampered.parquet"
     pq.write_table(tbl_t, d_tampered)
     ok_t, reason_t, _ = validate_distilled_shard(d_tampered, raw_rows=rows, raw_shard_sha256="aaa111", distill_recipe_sha256=recipe)
-    assert not ok_t and reason_t is not None and "recomputed_row_fp_mismatch" in reason_t
+    assert not ok_t and reason_t is not None and "row_input_fingerprint_mismatch" in reason_t
 
     # 6) Explicit output schema handles all-Tier-3 (null teacher_scores) and empty shards without pa.null() crash
-    from python.train.distill_hf_shards import build_distilled_output_schema
-
-    raw_tbl = pa.Table.from_pylist(rows)
-    out_schema = build_distilled_output_schema(raw_tbl.schema)
     tier3_tbl = pa.Table.from_pylist(
-        [dict(rows[0], distill_tier=3, row_fp=fps[0], teacher_scores=None, teacher_scores_per_model=None)],
+        [
+            dict(
+                rows[0],
+                distill_tier=3,
+                raw_row_idx=0,
+                row_fp=fps[0],
+                row_record_fp=rfps[0],
+                exclude_from_train=False,
+                teacher_scores=None,
+                teacher_scores_per_model=None,
+            )
+        ],
         schema=out_schema,
     )
     empty_tbl = pa.Table.from_pylist([], schema=out_schema)
@@ -576,18 +672,30 @@ def test_score_and_distill_shards_reject_stale_sha_and_candidate_reorder(tmp_pat
 
 
 def test_training_preflight_requires_100pct_shards_and_matching_raw_sha(tmp_path: Path) -> None:
-    from python.train.distill_hf_shards import SCORER_VERSION, file_sha256
+    from python.train.distill_hf_shards import DEFAULT_TEACHER_REVISIONS, SCORER_VERSION, file_sha256
     from python.train.run_semantic_k16_train import verify_distilled_dataset_completeness
 
     d_dir = tmp_path / "stage2_k16_distill"
     d_dir.mkdir()
     dist_shas = {}
     for name, sha in (("shard_000.parquet", "sha0"), ("shard_001.parquet", "sha1")):
-        tbl = pa.table({"x": [1]}).replace_schema_metadata(
+        tbl = pa.table(
+            {
+                "raw_row_idx": pa.array([0], type=pa.int32()),
+                "row_fp": pa.array([123], type=pa.int64()),
+                "row_record_fp": pa.array([456], type=pa.int64()),
+                "exclude_from_train": pa.array([False], type=pa.bool_()),
+                "teacher_scores": pa.array([[-1.0, -2.0]], type=pa.list_(pa.float64())),
+                "teacher_scores_per_model": pa.array([[[-1.0, -2.0]]], type=pa.list_(pa.list_(pa.float64()))),
+            }
+        ).replace_schema_metadata(
             {
                 b"raw_shard_sha256": sha.encode("utf-8"),
                 b"distill_recipe_sha256": b"rec123",
                 b"scorer_version": SCORER_VERSION.encode("utf-8"),
+                b"expected_raw_rows": b"1",
+                b"kept_rows": b"1",
+                b"b3_excluded_rows": b"0",
             }
         )
         fp = d_dir / name
@@ -610,16 +718,24 @@ def test_training_preflight_requires_100pct_shards_and_matching_raw_sha(tmp_path
             expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1"},
         )
 
-    # 3) Manifest with complete=True + matching raw, recipe & distilled SHAs -> PASSES
+    # 3) Manifest with complete=True + pinned teacher_revisions + matching raw, recipe & distilled SHAs -> PASSES
     manifest = {
         "scorer_version": SCORER_VERSION,
         "distill_recipe_sha256": "rec123",
+        "teacher_revisions": {
+            "Qwen/Qwen2.5-14B": DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-14B"],
+            "llm-jp/llm-jp-3-13b": DEFAULT_TEACHER_REVISIONS["llm-jp/llm-jp-3-13b"],
+        },
+        "tier2_teacher_revisions": {
+            "Qwen/Qwen2.5-7B": DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-7B"],
+            "llm-jp/llm-jp-3-3.7b": DEFAULT_TEACHER_REVISIONS["llm-jp/llm-jp-3-3.7b"],
+        },
         "complete": True,
         "total_raw_shards": 2,
         "verified_distilled_shards": 2,
         "shards": {
-            "shard_000.parquet": {"raw_shard_sha256": "sha0", "distilled_shard_sha256": dist_shas["shard_000.parquet"]},
-            "shard_001.parquet": {"raw_shard_sha256": "sha1", "distilled_shard_sha256": dist_shas["shard_001.parquet"]},
+            "shard_000.parquet": {"raw_shard_sha256": "sha0", "distilled_shard_sha256": dist_shas["shard_000.parquet"], "raw_rows": 1},
+            "shard_001.parquet": {"raw_shard_sha256": "sha1", "distilled_shard_sha256": dist_shas["shard_001.parquet"], "raw_rows": 1},
         },
     }
     (d_dir / "DISTILL_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -628,6 +744,17 @@ def test_training_preflight_requires_100pct_shards_and_matching_raw_sha(tmp_path
         expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
         expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1"},
     )
+
+    # 3b) Unpinned teacher revision in manifest -> MUST FAIL
+    bad_man = dict(manifest, teacher_revisions={"Qwen/Qwen2.5-14B": "main"})
+    (d_dir / "DISTILL_MANIFEST.json").write_text(json.dumps(bad_man), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unpinned"):
+        verify_distilled_dataset_completeness(
+            s2_distill_dir=d_dir,
+            expected_raw_shard_names={"shard_000.parquet", "shard_001.parquet"},
+            expected_raw_shas={"shard_000.parquet": "sha0", "shard_001.parquet": "sha1"},
+        )
+    (d_dir / "DISTILL_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     # 4) Stale raw SHA mismatch -> MUST FAIL
     with pytest.raises(RuntimeError, match="stale raw data"):
@@ -679,9 +806,20 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
     )
     assert good_s15["passed"]
 
-    # 2) WiSE-FT eligibility rejects K=5 regression or K=5 slice regression
+    # 2) WiSE-FT eligibility rejects K=5 regression or K=5 slice regression AND requires McNemar significance
     ok_w, reasons_w = evaluate_wise_ft_candidate_eligibility(
-        k16_metrics={"all_slices_w_ge_l": True, "fused_net": 10, "pure_net": 15},
+        k16_metrics={
+            "n": 1000,
+            "all_slices_w_ge_l": True,
+            "fused_net": 25,
+            "fused_wins": 35,
+            "fused_losses": 10,
+            "fused_delta": 0.025,
+            "pure_net": 30,
+            "pure_wins": 40,
+            "pure_losses": 10,
+            "pure_delta": 0.030,
+        },
         k5_metrics={"all_slices_w_ge_l": False, "regressing_slices": ["s1"], "fused_net": 5, "pure_net": 5},
     )
     assert not ok_w and any("k5_slice_regression" in r for r in reasons_w)
@@ -786,4 +924,567 @@ def test_strict_stage1_5_wise_ft_and_release_gates(tmp_path: Path) -> None:
             local_dataset_dir=fake_ds,
             work_dir=tmp_path / "work_ext",
         )
+
+
+def test_v43_validate_distilled_shard_rejects_all_three_tamper_attacks(tmp_path: Path) -> None:
+    """Explicitly reproduces ALL 3 external-reviewer tamper attacks against validate_distilled_shard
+    plus Stage 2 exclude_from_train filtering."""
+    from python.train.distill_hf_shards import (
+        DEFAULT_TEACHER_REVISIONS,
+        SCORER_VERSION,
+        build_distilled_output_schema,
+        combine_ensemble_scores,
+        compute_distill_recipe_sha256,
+        row_input_fingerprint,
+        row_record_fingerprint,
+        validate_distilled_shard,
+    )
+    from python.train.train_stage2 import Stage2ArrowMmapDataset, load_stage2_records
+
+    t1_revs = [DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-14B"], DEFAULT_TEACHER_REVISIONS["llm-jp/llm-jp-3-13b"]]
+    t2_revs = [DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-7B"], DEFAULT_TEACHER_REVISIONS["llm-jp/llm-jp-3-3.7b"]]
+    recipe = compute_distill_recipe_sha256(
+        teacher_models=["Qwen/Qwen2.5-14B", "llm-jp/llm-jp-3-13b"],
+        teacher_revisions=t1_revs,
+        teacher_weights=[0.5, 0.5],
+        teacher_temps=[1.5, 1.5],
+        tier2_teacher_models=["Qwen/Qwen2.5-7B", "llm-jp/llm-jp-3-3.7b"],
+        tier2_teacher_revisions=t2_revs,
+        tier2_teacher_weights=[0.5, 0.5],
+        tier2_teacher_temps=[1.6, 1.6],
+        b3_consensus_margin=0.5,
+        max_seq_len=192,
+    )
+
+    raw_rows = [
+        # Row 0: Normal Tier-1 (kept)
+        {
+            "style": "",
+            "left": "赤い",
+            "right": "を食べる",
+            "reading": "りんご",
+            "candidates": ["林檎", "りんご"],
+            "label": 0,
+            "viterbi_costs": [1000.0, 1500.0],
+            "pillar": "general_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+            "source": "corpus_a",
+        },
+        # Row 1: B3 Tier-1 passing dual consensus (kept)
+        {
+            "style": "",
+            "left": "",
+            "right": "",
+            "reading": "きしゃ",
+            "candidates": ["汽車", "記者"],
+            "label": 1,
+            "viterbi_costs": [900.0, 1200.0],
+            "pillar": "zero_ctx_short_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+            "source": "corpus_b",
+        },
+        # Row 2: B3 Tier-1 failing dual consensus (exclude_from_train=True, teacher_scores=None)
+        {
+            "style": "",
+            "left": "",
+            "right": "",
+            "reading": "はし",
+            "candidates": ["橋", "箸"],
+            "label": 1,
+            "viterbi_costs": [850.0, 1100.0],
+            "pillar": "zero_ctx_short_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+            "source": "corpus_b",
+        },
+        # Row 3: Tier-2 (kept)
+        {
+            "style": "",
+            "left": "青い",
+            "right": "を見る",
+            "reading": "そら",
+            "candidates": ["空", "宙"],
+            "label": 0,
+            "viterbi_costs": [700.0, 1300.0],
+            "pillar": "general_k16",
+            "distill_tier": 2,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 0.75,
+            "source": "corpus_c",
+        },
+        # Row 4: Tier-3 style row (kept, null scores)
+        {
+            "style": "[表記:かな]",
+            "left": "よろしく",
+            "right": "",
+            "reading": "おねがいします",
+            "candidates": ["お願いします", "おねがいします"],
+            "label": 1,
+            "viterbi_costs": [600.0, 900.0],
+            "pillar": "style_k16",
+            "distill_tier": 3,
+            "is_noisy": False,
+            "style_alt_indices": [0],
+            "teacher_tier_weight": 0.0,
+            "source": "corpus_style",
+        },
+    ]
+
+    out_schema = build_distilled_output_schema(pa.Table.from_pylist(raw_rows).schema)
+    pm0 = [[-0.5, -2.5], [-0.4, -2.0]]
+    pm1 = [[-2.0, -0.5], [-2.5, -0.4]]  # Both teachers rank label=1 #1 with margin >= 1.5 >= 0.5 -> KEPT
+    pm2 = [[-0.5, -2.0], [-0.4, -2.2]]  # Both teachers disagree with label=1 -> EXCLUDED B3
+    pm3 = [[-0.3, -2.1], [-0.2, -1.9]]
+
+    valid_rows = [
+        dict(
+            raw_rows[0],
+            raw_row_idx=0,
+            row_fp=row_input_fingerprint(raw_rows[0]),
+            row_record_fp=row_record_fingerprint(raw_rows[0]),
+            exclude_from_train=False,
+            teacher_scores=combine_ensemble_scores(pm0, [0.5, 0.5], [1.5, 1.5]),
+            teacher_scores_per_model=pm0,
+        ),
+        dict(
+            raw_rows[1],
+            raw_row_idx=1,
+            row_fp=row_input_fingerprint(raw_rows[1]),
+            row_record_fp=row_record_fingerprint(raw_rows[1]),
+            exclude_from_train=False,
+            teacher_scores=combine_ensemble_scores(pm1, [0.5, 0.5], [1.5, 1.5]),
+            teacher_scores_per_model=pm1,
+        ),
+        dict(
+            raw_rows[2],
+            raw_row_idx=2,
+            row_fp=row_input_fingerprint(raw_rows[2]),
+            row_record_fp=row_record_fingerprint(raw_rows[2]),
+            exclude_from_train=True,
+            teacher_scores=None,
+            teacher_scores_per_model=pm2,
+        ),
+        dict(
+            raw_rows[3],
+            raw_row_idx=3,
+            row_fp=row_input_fingerprint(raw_rows[3]),
+            row_record_fp=row_record_fingerprint(raw_rows[3]),
+            exclude_from_train=False,
+            teacher_scores=combine_ensemble_scores(pm3, [0.5, 0.5], [1.6, 1.6]),
+            teacher_scores_per_model=pm3,
+        ),
+        dict(
+            raw_rows[4],
+            raw_row_idx=4,
+            row_fp=row_input_fingerprint(raw_rows[4]),
+            row_record_fp=row_record_fingerprint(raw_rows[4]),
+            exclude_from_train=False,
+            teacher_scores=None,
+            teacher_scores_per_model=None,
+        ),
+    ]
+    base_meta = {
+        b"raw_shard_sha256": b"raw_sha_ok",
+        b"distill_recipe_sha256": recipe.encode("utf-8"),
+        b"scorer_version": SCORER_VERSION.encode("utf-8"),
+        b"expected_raw_rows": b"5",
+        b"kept_rows": b"4",
+        b"b3_excluded_rows": b"1",
+    }
+
+    def _write_case(name: str, rows_case: list[dict], meta_override: dict | None = None) -> Path:
+        p = tmp_path / f"{name}.parquet"
+        m = dict(base_meta)
+        if meta_override:
+            m.update(meta_override)
+        pq.write_table(pa.Table.from_pylist(rows_case, schema=out_schema).replace_schema_metadata(m), p)
+        return p
+
+    def _validate(p: Path):
+        return validate_distilled_shard(
+            p,
+            raw_rows=raw_rows,
+            raw_shard_sha256="raw_sha_ok",
+            distill_recipe_sha256=recipe,
+            teacher_weights=[0.5, 0.5],
+            teacher_temps=[1.5, 1.5],
+            tier2_teacher_weights=[0.5, 0.5],
+            tier2_teacher_temps=[1.6, 1.6],
+            b3_consensus_margin=0.5,
+        )
+
+    # Baseline valid shard passes
+    p_valid = _write_case("valid", valid_rows)
+    ok_v, err_v, kept_v = _validate(p_valid)
+    assert ok_v and err_v is None and kept_v == 4
+
+    # ATTACK 1a: Duplicate row 0 twice and drop row 3 (keeping original raw_row_idx)
+    dup_a = [valid_rows[0], valid_rows[1], valid_rows[2], dict(valid_rows[0]), valid_rows[4]]
+    ok_1a, err_1a, _ = _validate(_write_case("attack_1a", dup_a))
+    assert not ok_1a and err_1a is not None
+
+    # ATTACK 1b: Duplicate row 0 twice and drop row 3, ALSO forging raw_row_idx=3
+    dup_b = [valid_rows[0], valid_rows[1], valid_rows[2], dict(valid_rows[0], raw_row_idx=3), valid_rows[4]]
+    ok_1b, err_1b, _ = _validate(_write_case("attack_1b", dup_b))
+    assert not ok_1b and err_1b is not None and "row_input_fingerprint_mismatch_at_3" in err_1b
+
+    # ATTACK 2a: Physically delete a kept row (row 0) even if attacker updates kept_rows metadata!
+    del_a = [valid_rows[1], valid_rows[2], valid_rows[3], valid_rows[4]]
+    ok_2a, err_2a, _ = _validate(_write_case("attack_2a", del_a, {b"kept_rows": b"3"}))
+    assert not ok_2a and err_2a is not None and "bijection_row_count_mismatch" in err_2a
+
+    # ATTACK 2b: Keep row count at 5, but flip exclude_from_train=True on row 1 (a B3 row that MUST be kept!)
+    del_b = list(valid_rows)
+    del_b[1] = dict(valid_rows[1], exclude_from_train=True, teacher_scores=None)
+    ok_2b, err_2b, _ = _validate(_write_case("attack_2b", del_b, {b"kept_rows": b"3", b"b3_excluded_rows": b"2"}))
+    assert not ok_2b and err_2b is not None and "exclude_from_train_mismatch_at_1" in err_2b
+
+    # ATTACK 3a: Tamper label & viterbi_costs on row 0 without updating row_record_fp
+    tamp_a = list(valid_rows)
+    tamp_a[0] = dict(valid_rows[0], label=1, viterbi_costs=[9999.0, 100.0])
+    ok_3a, err_3a, _ = _validate(_write_case("attack_3a", tamp_a))
+    assert not ok_3a and err_3a is not None and "row_record_fingerprint_mismatch_at_0" in err_3a
+
+    # ATTACK 3b: Tamper label & viterbi_costs on row 0 AND forge row_record_fp to match tampered row!
+    tamp_b = list(valid_rows)
+    tampered_row0 = dict(valid_rows[0], label=1, viterbi_costs=[9999.0, 100.0])
+    tampered_row0["row_record_fp"] = row_record_fingerprint(tampered_row0)
+    tamp_b[0] = tampered_row0
+    ok_3b, err_3b, _ = _validate(_write_case("attack_3b", tamp_b))
+    assert not ok_3b and err_3b is not None and "row_record_fingerprint_mismatch_at_0" in err_3b
+
+    # ATTACK 4: Tamper ensemble teacher_scores away from combine_ensemble_scores(teacher_scores_per_model)
+    tamp_ens = list(valid_rows)
+    tamp_ens[0] = dict(valid_rows[0], teacher_scores=[-9.0, -0.1])
+    ok_4, err_4, _ = _validate(_write_case("attack_4", tamp_ens))
+    assert not ok_4 and err_4 is not None and "tier1_ensemble_score_mismatch_at_0" in err_4
+
+    # ATTACK 5: Tamper an extra raw metadata column ("source") not in the core input tuple
+    tamp_extra = list(valid_rows)
+    tamp_extra[0] = dict(valid_rows[0], source="forged_corpus")
+    ok_5, err_5, _ = _validate(_write_case("attack_5", tamp_extra))
+    assert not ok_5 and err_5 is not None and "raw_field_mismatch_source_at_0" in err_5
+
+    # ATTACK 6 (Round #7): Inject an extra unverified "costs" column not present in raw_rows -> MUST FAIL!
+    inj_rows = [dict(r, costs=[999.0, 1.0]) for r in valid_rows]
+    inj_schema = out_schema.append(pa.field("costs", pa.list_(pa.float64())))
+    p_inj = tmp_path / "attack_6_inject_costs.parquet"
+    pq.write_table(pa.Table.from_pylist(inj_rows, schema=inj_schema).replace_schema_metadata(base_meta), p_inj)
+    ok_6, err_6, _ = _validate(p_inj)
+    assert not ok_6 and err_6 is not None and "column_set_mismatch" in err_6
+
+    # Stage 2 loaders MUST skip row 2 (exclude_from_train=True) and keep the other 4 rows!
+    loaded_recs = load_stage2_records([p_valid])
+    assert len(loaded_recs) == 4
+    assert all(r["reading"] != "はし" for r in loaded_recs)
+
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
+    ipc_dir = tmp_path / "ipc_filter_test"
+    ds_arrow = Stage2ArrowMmapDataset(
+        [p_valid], ipc_dir, tok, mode="prose", seq_len=64, max_candidates=16
+    )
+    assert len(ds_arrow) == 4
+    sig_v43 = (ipc_dir / "ARROW_IPC_READY").read_text(encoding="utf-8").strip()
+    assert sig_v43.startswith("v4_3_excl:max_k=16|")
+
+
+def test_v43_teacher_switch_gc_releases_previous_model_before_next_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global Rule 6 memory-leak regression test: WeakReference proves teacher #1 is 100% GC'd
+    BEFORE teacher #2 starts loading (preventing 54GB > 40GB GPU OOM on teacher switch)."""
+    import weakref
+
+    import python.train.distill_hf_shards as dmod
+
+    raw_dir = tmp_path / "fake_hf" / "stage2_k16_raw"
+    raw_dir.mkdir(parents=True)
+    raw_rows = [
+        {
+            "style": "",
+            "left": "赤い",
+            "right": "を食べる",
+            "reading": "りんご",
+            "candidates": ["林檎", "りんご"],
+            "label": 0,
+            "viterbi_costs": [1000.0, 1500.0],
+            "pillar": "general_k16",
+            "distill_tier": 1,
+            "is_noisy": False,
+            "style_alt_indices": [],
+            "teacher_tier_weight": 1.0,
+        }
+    ]
+    raw_shard = raw_dir / "shard_000.parquet"
+    pq.write_table(pa.Table.from_pylist(raw_rows), raw_shard)
+
+    class _FakeHfApi:
+        def list_repo_files(self, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            return ["stage2_k16_raw/shard_000.parquet"]
+
+    def _fake_download(repo_id: str, filename: str, repo_type: str = "dataset", local_dir: str = "") -> str:
+        assert filename == "stage2_k16_raw/shard_000.parquet"
+        return str(raw_shard)
+
+    class _DummyTeacher(torch.nn.Module):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self.tag = tag
+            self.weight = torch.nn.Parameter(torch.zeros(4, 4))
+
+    weak_refs: list[tuple[str, weakref.ref]] = []
+    release_calls: list[str] = []
+    orig_release = dmod._release_accelerator_memory
+
+    def _tracked_release(device: torch.device) -> None:
+        release_calls.append(device.type)
+        orig_release(device)
+
+    def _fake_load_teacher(model_id: str, device: torch.device, dtype: torch.dtype, *, revision: str):
+        # CRITICAL ASSERTION: EVERY previously loaded teacher MUST ALREADY be garbage-collected!
+        for prev_tag, wref in weak_refs:
+            assert wref() is None, (
+                f"GPU OOM reference leak! Previous teacher {prev_tag!r} is STILL alive "
+                f"when loading next teacher {model_id!r}."
+            )
+        mdl = _DummyTeacher(model_id)
+        weak_refs.append((model_id, weakref.ref(mdl)))
+        return mdl, object()
+
+    def _fake_score(model, tokenizer, records, **kwargs):
+        return [[-0.5, -1.5] for _ in records]
+
+    monkeypatch.setattr(dmod, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(dmod, "hf_hub_download", _fake_download)
+    monkeypatch.setattr(dmod, "_load_teacher", _fake_load_teacher)
+    monkeypatch.setattr(dmod, "score_candidates_lcp_prefix_shared", _fake_score)
+    monkeypatch.setattr(dmod, "_release_accelerator_memory", _tracked_release)
+
+    t1_dir = tmp_path / "t1_local"
+    t2_dir = tmp_path / "t2_local"
+    t1_dir.mkdir()
+    t2_dir.mkdir()
+
+    backup_ledger = tmp_path / "drive_backup" / "cu_ledger.json"
+    done = dmod.run_hf_shard_distillation(
+        hf_repo="dummy/repo",
+        work_dir=tmp_path / "work",
+        teacher_models=[str(t1_dir), str(t2_dir)],
+        teacher_weights=[0.5, 0.5],
+        teacher_temps=[1.5, 1.5],
+        tier2_teacher_models=[],
+        tier2_teacher_weights=[],
+        tier2_teacher_temps=[],
+        device_name="cpu",
+        dry_run_no_upload=True,
+        cu_budget_guard=900.0,
+        cu_ledger_backup_path=backup_ledger,
+        evict_teacher_cache=False,
+        heartbeat_sec=0.0,
+    )
+    assert done == ["stage2_k16_distill/shard_000.parquet"]
+    assert len(weak_refs) == 2
+    assert all(wref() is None for _, wref in weak_refs), "All teachers must be GC'd after pass finishes!"
+    assert len(release_calls) >= 2
+    assert backup_ledger.is_file()
+
+
+def test_v43_pinned_revisions_gpu_sku_cu_clamping_and_drive_backup_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from python.train.distill_hf_shards import DEFAULT_TEACHER_REVISIONS, resolve_teacher_revision
+    from python.train.run_semantic_k16_train import _read_external_project_cu
+    from python.utils.colab_cu import resolve_cu_per_hour
+
+    # 1) Pinned revision checks
+    assert resolve_teacher_revision("Qwen/Qwen2.5-14B") == DEFAULT_TEACHER_REVISIONS["Qwen/Qwen2.5-14B"]
+    with pytest.raises(ValueError, match="40-char lowercase hex"):
+        resolve_teacher_revision("org/some-unpinned-teacher")
+    with pytest.raises(ValueError, match="40-char lowercase hex"):
+        resolve_teacher_revision("Qwen/Qwen2.5-14B", "main")
+
+    # 2) GPU SKU CU/h auto-detection & upward clamping on faster GPUs (H100 cannot be under-billed at 15 CU/h!)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(name="NVIDIA H100 80GB HBM3", total_memory=80 * (1024**3)),
+    )
+    rate_h100, lbl_h100 = resolve_cu_per_hour(torch.device("cuda:0"), explicit_cu_per_hour=15.0)
+    assert rate_h100 == 26.0 and "clamped_up_from=15.0" in lbl_h100
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(name="NVIDIA A100-SXM4-40GB", total_memory=40 * (1024**3)),
+    )
+    rate_a40, _ = resolve_cu_per_hour(torch.device("cuda:0"), explicit_cu_per_hour=None)
+    assert rate_a40 == 13.0
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(name="NVIDIA A100-SXM4-80GB", total_memory=80 * (1024**3)),
+    )
+    rate_a80, _ = resolve_cu_per_hour(torch.device("cuda:0"), explicit_cu_per_hour=None)
+    assert rate_a80 == 15.5
+
+    # Round #7: L40S must NOT match L4 (5.5 CU/h); must use conservative 20.0 CU/h!
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(name="NVIDIA L40S", total_memory=48 * (1024**3)),
+    )
+    rate_l40s, _ = resolve_cu_per_hour(torch.device("cuda:0"), explicit_cu_per_hour=None)
+    assert rate_l40s == 20.0
+
+    # Round #7: SKU switch A100 40GB (13.0 CU/h) -> H100 (26.0 CU/h) preserves rows_per_cu (no 2x false abort!)
+    from python.train.distill_hf_shards import GlobalDistillCUBudgetTracker
+    from python.train.run_semantic_k16_train import TrainingCUBudgetTracker
+
+    sku_ledger = tmp_path / "sku_switch_ledger.json"
+    t_a40 = GlobalDistillCUBudgetTracker(
+        total_budget_cu=900.0,
+        cu_per_hour=13.0,
+        teacher_plan=[(1, "t1_qwen", 1_000_000)],
+        ledger_path=sku_ledger,
+    )
+    # 10 rows/s on A100 40GB = 36,000 rows/h / 13 CU/h = 2,769 rows/CU -> 1M rows ~= 361 CU < 900 CU
+    t_a40.record_progress_and_check(slug="t1_qwen", rows_scored=1000, elapsed_sec=100.0)
+    # Resume on H100 (26.0 CU/h): old rows/s * 26 CU/h would falsely project 722->double, but rows_per_cu stays ~361 CU!
+    t_h100 = GlobalDistillCUBudgetTracker(
+        total_budget_cu=500.0,
+        cu_per_hour=26.0,
+        teacher_plan=[(1, "t1_qwen", 999_000)],
+        ledger_path=sku_ledger,
+    )
+    summary_h100 = t_h100.check_budget(active_slug="t1_qwen")
+    assert summary_h100["projected_total_all_teachers_cu"] < 400.0
+
+    # Round #7: Startup/warmup overhead (is_overhead=True) & <50 steps do NOT cause false projection blowup!
+    tr_startup = TrainingCUBudgetTracker(tmp_path / "startup_tr.json", budget_cu=380.0, cu_per_hour=15.5)
+    cb_s = tr_startup.make_step_cb("stage1_5", start_step=0)
+    # 120s setup + 70s first-step CUDA compile + 60s on steps 2..15: would have blown up to >3,000 CU before!
+    cb_s(0, 31392, 120.0, is_overhead=True)
+    cb_s(1, 31392, 70.0, is_overhead=True)
+    cb_s(15, 31392, 60.0)
+    assert tr_startup.total_spent_cu() > 0.0  # Overhead IS billed to actual spent CU!
+    # Steady-state steps 16..65 taking 25s total (0.5s/step -> 31,327 * 0.5s = 4.35h = 67.4 CU < 380 CU) -> passes!
+    cb_s(65, 31392, 25.0)
+    # Slow steady-state stall at step 120 (55 steps took 5,000s -> projects > 380 CU) -> MUST trip!
+    with pytest.raises(RuntimeError, match="Training CU budget guard tripped"):
+        cb_s(120, 31392, 5000.0)
+
+    # 3) _read_external_project_cu takes max(HF/local ledger, Google Drive 60s heartbeat backup ledger)
+    fake_ds = tmp_path / "ds"
+    (fake_ds / "stage2_k16_scores").mkdir(parents=True)
+    (fake_ds / "stage2_k16_scores" / "cu_ledger.json").write_text(json.dumps({"spent_cu_total": 320.5}), encoding="utf-8")
+    backup = tmp_path / "drive_backup_ledger.json"
+    backup.write_text(json.dumps({"spent_cu_total": 345.25}), encoding="utf-8")
+    ext = _read_external_project_cu(
+        tier="xsmall",
+        output_dir=tmp_path / "out",
+        hf_dataset_repo=None,
+        local_dataset_dir=fake_ds,
+        work_dir=tmp_path / "work",
+        distill_cu_ledger_backup=backup,
+    )
+    assert ext == pytest.approx(345.25)
+
+
+def test_v43_exact_mcnemar_and_statistical_official_holdout_gates() -> None:
+    """Verifies exact one-sided McNemar test REJECTS +1 random flips and PASSES significant gains."""
+    from python.eval.release_gate import (
+        evaluate_holdout_gate,
+        evaluate_official_split_reports,
+        exact_mcnemar_one_sided_p,
+    )
+
+    # 1) Exact McNemar math
+    assert exact_mcnemar_one_sided_p(0, 0) == 1.0
+    assert exact_mcnemar_one_sided_p(1, 0) == pytest.approx(0.5)
+    assert exact_mcnemar_one_sided_p(10, 9) == pytest.approx(0.5)  # +1 net flip is p=0.5!
+    assert exact_mcnemar_one_sided_p(5, 0) == pytest.approx(1.0 / 32.0)
+    assert exact_mcnemar_one_sided_p(15, 4) < 0.01
+    # Large n > 1000 uses log-gamma branch cleanly without overflow
+    p_large = exact_mcnemar_one_sided_p(650, 550)
+    assert math.isfinite(p_large) and p_large < 0.005
+
+    def _mk_rep(n: int, fw: int, fl: int, pw: int, pl: int) -> dict:
+        return {
+            "n": n,
+            "fused_wins": fw,
+            "fused_losses": fl,
+            "fused_net": fw - fl,
+            "fused_delta": (fw - fl) / n,
+            "fused_mcnemar_p": exact_mcnemar_one_sided_p(fw, fl),
+            "pure_wins": pw,
+            "pure_losses": pl,
+            "pure_net": pw - pl,
+            "pure_delta": (pw - pl) / n,
+            "pure_mcnemar_p": exact_mcnemar_one_sided_p(pw, pl),
+            "all_slices_w_ge_l": True,
+            "regressing_slices": [],
+        }
+
+    # 2) Reviewer's exact attack: +1 net win on every major official set -> MUST FAIL!
+    noise_splits = {
+        "ajimee_v1": {"k16": _mk_rep(200, 3, 2, 3, 2), "k5": _mk_rep(200, 2, 1, 2, 1)},
+        "ajimee_v2_all": {"k16": _mk_rep(628, 10, 9, 10, 9), "k5": _mk_rep(628, 6, 5, 6, 5)},
+        "ajimee_v2_dev": {"k16": _mk_rep(298, 5, 4, 5, 4), "k5": _mk_rep(298, 3, 2, 3, 2)},
+        "ajimee_v2_test": {"k16": _mk_rep(130, 2, 1, 2, 1), "k5": _mk_rep(130, 1, 0, 1, 0)},
+        "anthy_bidir": {"k16": _mk_rep(1747, 25, 24, 25, 24), "k5": _mk_rep(1747, 15, 14, 15, 14)},
+        "anthy_left": {"k16": _mk_rep(1747, 20, 19, 20, 19), "k5": _mk_rep(1747, 10, 9, 10, 9)},
+    }
+    res_noise = evaluate_official_split_reports(
+        noise_splits,
+        pooled_k16=_mk_rep(2375, 35, 33, 35, 33),
+        pooled_k5=_mk_rep(2375, 21, 19, 21, 19),
+    )
+    assert not res_noise["passed"]
+    assert any("NOT statistically significant" in f for f in res_noise["failures"])
+    assert any("fused gain too small" in f for f in res_noise["failures"])
+
+    # 3) Statistically significant genuine improvement across AJIMEE + Anthy (K=16 & K=5) -> PASSES!
+    sig_splits = {
+        "ajimee_v1": {"k16": _mk_rep(200, 6, 1, 7, 1), "k5": _mk_rep(200, 4, 1, 4, 2)},
+        "ajimee_v2_all": {"k16": _mk_rep(628, 14, 3, 18, 4), "k5": _mk_rep(628, 9, 4, 10, 5)},
+        "ajimee_v2_dev": {"k16": _mk_rep(298, 7, 1, 9, 2), "k5": _mk_rep(298, 5, 2, 5, 2)},
+        "ajimee_v2_test": {"k16": _mk_rep(130, 4, 1, 5, 1), "k5": _mk_rep(130, 2, 1, 3, 1)},
+        "anthy_bidir": {"k16": _mk_rep(1747, 34, 14, 42, 16), "k5": _mk_rep(1747, 22, 10, 24, 12)},
+        "anthy_left": {"k16": _mk_rep(1747, 28, 14, 35, 16), "k5": _mk_rep(1747, 18, 10, 20, 12)},
+    }
+    res_sig = evaluate_official_split_reports(
+        sig_splits,
+        pooled_k16=_mk_rep(2375, 48, 17, 60, 20),
+        pooled_k5=_mk_rep(2375, 31, 14, 34, 17),
+    )
+    assert res_sig["passed"], f"Expected significant official improvement to pass, got: {res_sig['failures']}"
+
+    # 4) Independent Holdout (N=6,231) rejects +1 noise flip and passes statistically significant gain
+    hold_noise = evaluate_holdout_gate(
+        k16_metrics=_mk_rep(6231, 50, 49, 50, 49),
+        k5_metrics=_mk_rep(6231, 30, 29, 30, 29),
+    )
+    assert not hold_noise["passed"]
+    assert any("mcnemar_p" in f for f in hold_noise["failures"])
+
+    hold_sig = evaluate_holdout_gate(
+        k16_metrics=_mk_rep(6231, 120, 60, 140, 65),
+        k5_metrics=_mk_rep(6231, 70, 45, 65, 50),
+    )
+    assert hold_sig["passed"], f"Expected significant holdout gain to pass, got: {hold_sig['failures']}"
+
 

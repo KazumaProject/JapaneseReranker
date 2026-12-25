@@ -411,6 +411,7 @@ def compute_stage1_kd_loss(
 
 def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
     """Run Step 1-A Causal LM pretraining and save the final HF checkpoint."""
+    t_fn_start = time.monotonic()
     if config.gradient_accumulation_steps < 1:
         raise ValueError("gradient_accumulation_steps must be >= 1.")
     if config.batch_size < 1:
@@ -550,10 +551,20 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         flush=True,
     )
 
+    if config.step_budget_cb is not None:
+        setup_s = max(0.0, time.monotonic() - t_fn_start)
+        if setup_s > 0.0:
+            config.step_budget_cb(global_step, total_steps, setup_s, is_overhead=True)
+
     last_budget_ts = time.monotonic()
     try:
         while global_step < total_steps:
+            t_dl = time.monotonic()
             dataloader = _make_loader(epoch_idx, offset_in_epoch)
+            dl_s = max(0.0, time.monotonic() - t_dl)
+            if config.step_budget_cb is not None and dl_s > 0.0:
+                config.step_budget_cb(global_step, total_steps, dl_s, is_overhead=True)
+            last_budget_ts = time.monotonic()
             epoch_idx += 1
             offset_in_epoch = 0
             for batch in dataloader:
@@ -667,14 +678,21 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                         saved_now = True
 
                     budget_cadence = config.save_every_steps if config.save_every_steps > 0 else 500
+                    now_ts = time.monotonic()
+                    is_first_step = global_step == start_step + 1
+                    heartbeat_due = (now_ts - last_budget_ts) >= 60.0
                     if config.step_budget_cb is not None and (
-                        global_step % budget_cadence == 0 or global_step == total_steps
+                        is_first_step or heartbeat_due or global_step % budget_cadence == 0 or global_step == total_steps
                     ):
-                        now_ts = time.monotonic()
                         delta_s = now_ts - last_budget_ts
                         last_budget_ts = now_ts
                         try:
-                            config.step_budget_cb(global_step, total_steps, delta_s)
+                            config.step_budget_cb(
+                                global_step,
+                                total_steps,
+                                delta_s,
+                                is_overhead=is_first_step,
+                            )
                         except Exception:
                             if not saved_now and global_step > start_step:
                                 ckpt_dir = config.output_dir / f"checkpoint-{global_step}"

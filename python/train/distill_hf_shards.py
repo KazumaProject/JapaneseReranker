@@ -1,25 +1,30 @@
-"""Cross-shard Tiered LCP-Exact 2-Teacher Distillation over HF Parquet Shards (Design v4.2).
+"""Cross-shard Tiered LCP-Exact 2-Teacher Distillation over HF Parquet Shards (Design v4.3).
 
-Key v4.2 guarantees (hardened across Rounds #1-#4 adversarial reviews):
-  1. **100% Native-Japanese 2-Teacher Calibration**:
-       - Tier-1 (distill_tier==1): Qwen/Qwen2.5-14B (0.5) + llm-jp/llm-jp-3-13b (0.5), T=1.5
-       - Tier-2 (distill_tier==2): Qwen/Qwen2.5-7B (0.5) + llm-jp/llm-jp-3-3.7b (0.5), T=1.6
-       - Tier-3 (distill_tier==3, style_orthography): 0 CU (teacher_scores=None, masked in Stage 2)
-  2. **Global Cumulative CU Budget Enforcement Across ALL 4 Teachers + Restarts**:
-       - Persists actual elapsed CU per teacher + session overhead in ``stage2_k16_scores/cu_ledger.json``
-         (merging remote + local via ``max()`` per key; raising on corrupted ledger JSON).
-       - Projects remaining CU across ALL un-distilled shards in ``stage2_k16_raw/`` (even when
-         ``--max-shards`` is set) and ALWAYS flushes scored shards + ``cu_ledger.json`` in ``finally:``
-         before propagating any budget breach or error.
-  3. **Cryptographic Input SHA-256 & Per-Row Candidate-Order Fingerprinting**:
-       - Every score shard & distilled shard embeds ``raw_shard_sha256``, ``distill_recipe_sha256``,
-         ``scorer_version``, ``expected_raw_rows``/``kept_rows``, and per-row ``row_fp``.
-       - Explicit PyArrow output schema prevents ``pa.null()``/0-column crashes on all-Tier-3 or
-         all-B3-dropped shards.
-       - On resume, ``validate_distilled_shard`` recomputes ``row_input_fingerprint`` from actual
-         distilled row fields and verifies ``kept_rows`` & Tier-1/2/3 invariants.
-  4. **Non-Clobbering Completeness Manifest (``stage2_k16_distill/DISTILL_MANIFEST.json``)** &
-     automatic HF hub cache eviction between teacher passes (~77 GB disk protection on Colab).
+Key v4.3 guarantees (closing every row-integrity, CU-budget, revision-pinning, and OOM finding):
+  1. **Mathematical 1-to-1 Row Bijection & Full-Row Cryptographic Integrity**:
+       - Distilled shards preserve ALL ``len(raw_rows)`` rows in exact index order (``raw_row_idx == i``)
+         with ``exclude_from_train: bool`` marking B3 dual-teacher consensus exclusions (filtered in
+         Stage 2 loader) while STILL preserving ``teacher_scores_per_model`` so ``validate_distilled_shard``
+         independently recomputes BOTH ``exclude_from_train`` AND ``teacher_scores``.
+       - ``row_record_fingerprint`` hashes EVERY raw field (``style``, ``left``, ``right``, ``reading``,
+         ``candidates``, ``label``, ``viterbi_costs``, ``pillar``, ``distill_tier``, ``is_noisy``,
+         ``style_alt_indices``, ``teacher_tier_weight``): impossible to duplicate, delete, reorder,
+         or tamper with ``label`` / ``viterbi_costs`` or any field without instant rejection.
+  2. **Pinned 40-Char HF Teacher Commit SHAs**:
+       - Every remote HF teacher MUST resolve to a pinned 40-char hex commit SHA passed explicitly
+         as ``revision=...`` to both ``AutoTokenizer`` and ``AutoModelForCausalLM``, embedded in
+         score shard metadata and ``distill_recipe_sha256``.
+  3. **Zero Teacher-Switch GPU OOM Reference Leak**:
+       - Each teacher runs inside an isolated ``_run_single_teacher_pass`` scope with explicit
+         ``model = None; tokenizer = None`` + ``gc.collect()`` + ``torch.cuda.synchronize()`` +
+         ``torch.cuda.empty_cache()`` + ``torch.cuda.ipc_collect()`` before the next teacher loads.
+  4. **Dynamic GPU-SKU CU/h + 60-Second Wall-Clock Heartbeat + Drive Ledger Backup**:
+       - Automatically detects GPU SKU CU/h (e.g. H100=26.0, A100 80GB=15.5, A100 40GB=13.0, L4=5.5)
+         via ``resolve_cu_per_hour`` (never under-billing faster GPUs).
+       - Updates ``cu_ledger.json`` (plus optional Google Drive mirror) and checks global 4-teacher
+         actual + projected CU every ``<= 60s`` INSIDE shard scoring (not only once per shard!),
+         enforcing default ``900.0 CU`` ceiling (+ ``380`` XSmall + ``570`` Small = ``1,850 CU``
+         with ``150 CU`` hard safety reserve under ``2,000 CU``).
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,20 +50,47 @@ from huggingface_hub import CommitOperationDelete, HfApi, hf_hub_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from python.train.precompute_teacher import score_candidates_lcp_prefix_shared
+from python.utils.colab_cu import resolve_cu_per_hour
 from python.utils.device import get_default_dtype, select_device
 
-SCORER_VERSION = "lcp_v4_2"
+SCORER_VERSION = "lcp_v4_3"
 DISTILL_MANIFEST_REL = "stage2_k16_distill/DISTILL_MANIFEST.json"
 CU_LEDGER_REL = "stage2_k16_scores/cu_ledger.json"
+CU_HEARTBEAT_SEC = 60.0
+HF_LEDGER_FLUSH_SEC = 600.0
 
-_DEFAULT_TIER_ROWS_PER_SEC: dict[int, float] = {
-    1: 12.0,
-    2: 28.0,
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Verified live 40-char HF commit SHAs for all 4 Apache-2.0 non-gated teachers
+DEFAULT_TEACHER_REVISIONS: dict[str, str] = {
+    "Qwen/Qwen2.5-14B": "97e1e76335b7017d8f67c08a19d103c0504298c9",
+    "llm-jp/llm-jp-3-13b": "cd3823f4c1fcbb0ad2e2af46036ab1b0ca13192a",
+    "Qwen/Qwen2.5-7B": "d149729398750b98c0af14eb82c78cfe92750796",
+    "llm-jp/llm-jp-3-3.7b": "de7300741d630a925fe08b3d1bf96ae36833c891",
+}
+
+# SKU-invariant fallback throughput (rows per CU): ~12 rows/s on A100 80GB (15.5 CU/h) for Tier-1, ~28 rows/s for Tier-2
+_DEFAULT_TIER_ROWS_PER_CU: dict[int, float] = {
+    1: 12.0 * 3600.0 / 15.5,
+    2: 28.0 * 3600.0 / 15.5,
 }
 
 
 def teacher_slug(model_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", model_id).strip("_").lower()
+
+
+def resolve_teacher_revision(model_id: str, explicit_revision: str | None = None) -> str:
+    """Resolve and strictly validate a pinned 40-char HF commit SHA (or 'local' for local directories)."""
+    if Path(model_id).is_dir():
+        return "local"
+    rev = (explicit_revision or "").strip() or DEFAULT_TEACHER_REVISIONS.get(model_id, "")
+    if not _HEX40_RE.match(rev):
+        raise ValueError(
+            f"Remote teacher model {model_id!r} MUST be pinned to a 40-char lowercase hex HF commit SHA; "
+            f"got {rev!r}. Pass --teacher-revisions / --tier2-teacher-revisions explicitly."
+        )
+    return rev
 
 
 def _is_direct_parquet_child(rel_path: str, folder: str) -> bool:
@@ -94,12 +126,108 @@ def row_input_fingerprint(row: Mapping[str, Any]) -> int:
     return int.from_bytes(digest, byteorder="little", signed=True)
 
 
+def row_record_fingerprint(row: Mapping[str, Any]) -> int:
+    """Full-row cryptographic signed int64 fingerprint covering ALL raw columns (label, viterbi_costs, etc.)."""
+    raw_cands = row.get("candidates")
+    if not isinstance(raw_cands, list):
+        raise ValueError("Row candidates must be a list.")
+
+    raw_costs = row.get("viterbi_costs")
+    if raw_costs is not None:
+        if not isinstance(raw_costs, list):
+            raise ValueError("viterbi_costs must be a list or None.")
+        norm_costs: list[float] | None = []
+        for x in raw_costs:
+            if x is None or isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+                raise ValueError(f"Invalid viterbi_costs element: {x!r}")
+            norm_costs.append(round(float(x), 6))
+    else:
+        norm_costs = None
+
+    raw_vscores = row.get("viterbi_scores")
+    if raw_vscores is not None:
+        if not isinstance(raw_vscores, list):
+            raise ValueError("viterbi_scores must be a list or None.")
+        norm_vscores: list[float] | None = []
+        for x in raw_vscores:
+            if x is None or isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+                raise ValueError(f"Invalid viterbi_scores element: {x!r}")
+            norm_vscores.append(round(float(x), 6))
+    else:
+        norm_vscores = None
+
+    raw_alt_costs = row.get("costs")
+    if raw_alt_costs is not None:
+        if not isinstance(raw_alt_costs, list):
+            raise ValueError("costs must be a list or None.")
+        norm_alt_costs: list[float] | None = []
+        for x in raw_alt_costs:
+            if x is None or isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+                raise ValueError(f"Invalid costs element: {x!r}")
+            norm_alt_costs.append(round(float(x), 6))
+    else:
+        norm_alt_costs = None
+
+    lbl = row.get("label")
+    if lbl is None or isinstance(lbl, bool):
+        raise ValueError(f"Invalid label: {lbl!r}")
+
+    tier_val = row.get("distill_tier", 1)
+    if tier_val is None or isinstance(tier_val, bool):
+        raise ValueError(f"Invalid distill_tier: {tier_val!r}")
+
+    ttw = row.get("teacher_tier_weight", 1.0)
+    if ttw is None:
+        ttw_f = 1.0
+    elif isinstance(ttw, bool) or not isinstance(ttw, (int, float)) or not math.isfinite(float(ttw)):
+        raise ValueError(f"Invalid teacher_tier_weight: {ttw!r}")
+    else:
+        ttw_f = round(float(ttw), 6)
+
+    raw_alts = row.get("style_alt_indices")
+    if raw_alts is None:
+        norm_alts: list[int] = []
+    elif isinstance(raw_alts, list):
+        norm_alts = []
+        for a in raw_alts:
+            if a is None or isinstance(a, bool) or not isinstance(a, int):
+                raise ValueError(f"Invalid style_alt_indices element: {a!r}")
+            norm_alts.append(int(a))
+    else:
+        raise ValueError(f"Invalid style_alt_indices: {raw_alts!r}")
+
+    payload = json.dumps(
+        [
+            str(row.get("style") or ""),
+            str(row.get("left") or ""),
+            str(row.get("right") or ""),
+            str(row.get("reading") or ""),
+            [str(c) for c in raw_cands],
+            int(lbl),
+            norm_costs,
+            norm_vscores,
+            norm_alt_costs,
+            str(row.get("pillar") or ""),
+            int(tier_val),
+            bool(row.get("is_noisy", False)),
+            norm_alts,
+            ttw_f,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="little", signed=True)
+
+
 def compute_distill_recipe_sha256(
     *,
     teacher_models: Sequence[str],
+    teacher_revisions: Sequence[str],
     teacher_weights: Sequence[float],
     teacher_temps: Sequence[float],
     tier2_teacher_models: Sequence[str],
+    tier2_teacher_revisions: Sequence[str],
     tier2_teacher_weights: Sequence[float],
     tier2_teacher_temps: Sequence[float],
     b3_consensus_margin: float,
@@ -109,9 +237,11 @@ def compute_distill_recipe_sha256(
         {
             "scorer_version": SCORER_VERSION,
             "tier1_models": list(teacher_models),
+            "tier1_revisions": list(teacher_revisions),
             "tier1_weights": [float(x) for x in teacher_weights],
             "tier1_temps": [float(x) for x in teacher_temps],
             "tier2_models": list(tier2_teacher_models),
+            "tier2_revisions": list(tier2_teacher_revisions),
             "tier2_weights": [float(x) for x in tier2_teacher_weights],
             "tier2_temps": [float(x) for x in tier2_teacher_temps],
             "b3_consensus_margin": float(b3_consensus_margin),
@@ -149,8 +279,15 @@ def _is_valid_finite_score_list(val: Any, expected_len: int) -> tuple[bool, list
 
 
 def build_distilled_output_schema(raw_schema: pa.Schema) -> pa.Schema:
-    """Build explicit PyArrow schema preventing pa.null() or 0-column inference on Tier-3/empty shards."""
-    drop = {"row_fp", "teacher_scores", "teacher_scores_per_model"}
+    """Explicit PyArrow schema for 1-to-1 bijection distilled shards (zero pa.null() or 0-col risk)."""
+    drop = {
+        "raw_row_idx",
+        "row_fp",
+        "row_record_fp",
+        "exclude_from_train",
+        "teacher_scores",
+        "teacher_scores_per_model",
+    }
     fields: list[pa.Field] = []
     for f in raw_schema:
         if f.name in drop:
@@ -159,7 +296,10 @@ def build_distilled_output_schema(raw_schema: pa.Schema) -> pa.Schema:
             fields.append(pa.field("style_alt_indices", pa.list_(pa.int64()), nullable=True))
         else:
             fields.append(f)
+    fields.append(pa.field("raw_row_idx", pa.int32(), nullable=False))
     fields.append(pa.field("row_fp", pa.int64(), nullable=False))
+    fields.append(pa.field("row_record_fp", pa.int64(), nullable=False))
+    fields.append(pa.field("exclude_from_train", pa.bool_(), nullable=False))
     fields.append(pa.field("teacher_scores", pa.list_(pa.float64()), nullable=True))
     fields.append(pa.field("teacher_scores_per_model", pa.list_(pa.list_(pa.float64())), nullable=True))
     return pa.schema(fields)
@@ -204,6 +344,15 @@ def _normalized_entropy(log_probs: Sequence[float]) -> float:
     return ent / math.log(k)
 
 
+def _is_b3_rescue_row(row: Mapping[str, Any]) -> bool:
+    return (
+        str(row.get("pillar") or "") == "zero_ctx_short_k16"
+        and not str(row.get("left") or "")
+        and not str(row.get("right") or "")
+        and int(row.get("label", 0)) >= 1
+    )
+
+
 def _passes_b3_dual_consensus(
     per_model: Sequence[Sequence[float]],
     label: int,
@@ -227,6 +376,7 @@ def _write_score_shard(
     *,
     raw_shard_sha256: str,
     teacher_model_id: str,
+    teacher_model_revision: str,
     tier_id: int,
     max_seq_len: int,
     expected_row_count: int,
@@ -242,6 +392,7 @@ def _write_score_shard(
         metadata={
             b"raw_shard_sha256": raw_shard_sha256.encode("utf-8"),
             b"teacher_model_id": teacher_model_id.encode("utf-8"),
+            b"teacher_model_revision": teacher_model_revision.encode("utf-8"),
             b"tier_id": str(tier_id).encode("utf-8"),
             b"max_seq_len": str(max_seq_len).encode("utf-8"),
             b"scorer_version": SCORER_VERSION.encode("utf-8"),
@@ -268,10 +419,11 @@ def validate_and_read_score_shard(
     expected_target_idxs: Sequence[int],
     raw_shard_sha256: str,
     teacher_model_id: str,
+    teacher_model_revision: str,
     tier_id: int,
     max_seq_len: int,
 ) -> tuple[dict[int, list[float]] | None, str | None]:
-    """Validate score shard metadata + per-row candidate-order fingerprint."""
+    """Validate score shard metadata (incl. pinned revision) + per-row candidate-order fingerprint."""
     if not path.is_file():
         return None, "missing_file"
     try:
@@ -284,6 +436,8 @@ def validate_and_read_score_shard(
         return None, f"raw_sha_mismatch(cached={meta.get('raw_shard_sha256', '<none>')[:12]} vs cur={raw_shard_sha256[:12]})"
     if meta.get("teacher_model_id") != teacher_model_id:
         return None, f"teacher_mismatch(cached={meta.get('teacher_model_id')} vs cur={teacher_model_id})"
+    if meta.get("teacher_model_revision") != teacher_model_revision:
+        return None, f"revision_mismatch(cached={meta.get('teacher_model_revision')} vs cur={teacher_model_revision})"
     if meta.get("tier_id") != str(tier_id):
         return None, f"tier_mismatch(cached={meta.get('tier_id')} vs cur={tier_id})"
     if meta.get("max_seq_len") != str(max_seq_len):
@@ -323,14 +477,51 @@ def validate_and_read_score_shard(
     return out, None
 
 
+def _raw_field_values_match(a: Any, b: Any, *, abs_tol: float = 1e-5) -> bool:
+    """Deep equality check for raw shard values with float32/float64 tolerance."""
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        fa, fb = float(a), float(b)
+        return math.isfinite(fa) and math.isfinite(fb) and abs(fa - fb) <= abs_tol
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_raw_field_values_match(x, y, abs_tol=abs_tol) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+_DISTILL_ADDED_COLS: frozenset[str] = frozenset(
+    {
+        "raw_row_idx",
+        "row_fp",
+        "row_record_fp",
+        "exclude_from_train",
+        "teacher_scores",
+        "teacher_scores_per_model",
+    }
+)
+
+
 def validate_distilled_shard(
     distill_path: Path,
     *,
     raw_rows: Sequence[Mapping[str, Any]],
     raw_shard_sha256: str,
     distill_recipe_sha256: str,
+    teacher_weights: Sequence[float] | None = None,
+    teacher_temps: Sequence[float] | None = None,
+    tier2_teacher_weights: Sequence[float] | None = None,
+    tier2_teacher_temps: Sequence[float] | None = None,
+    b3_consensus_margin: float = 0.5,
 ) -> tuple[bool, str | None, int]:
-    """Verify distilled shard metadata, kept_rows, recomputed row_fp, and Tier-1/2/3 score invariants."""
+    """Verify strict 1-to-1 row bijection, full-row content integrity (label/viterbi_costs/etc.),
+    B3 exclusion recomputation, and ensemble score parity.
+
+    Returns ``(ok, error_reason, kept_for_train_count)``.
+    """
     if not distill_path.is_file():
         return False, "missing_file", 0
     try:
@@ -348,73 +539,176 @@ def validate_distilled_shard(
     if meta.get("expected_raw_rows") != str(len(raw_rows)):
         return False, f"raw_row_count_mismatch({meta.get('expected_raw_rows')} vs {len(raw_rows)})", 0
 
-    required = {"row_fp", "distill_tier", "style", "left", "right", "reading", "candidates", "teacher_scores"}
-    if not required.issubset(set(pf.schema_arrow.names)):
-        return False, "missing_required_columns", 0
+    required = {
+        "raw_row_idx",
+        "row_fp",
+        "row_record_fp",
+        "exclude_from_train",
+        "distill_tier",
+        "style",
+        "left",
+        "right",
+        "reading",
+        "candidates",
+        "label",
+        "teacher_scores",
+        "teacher_scores_per_model",
+    }
+    schema_names = set(pf.schema_arrow.names)
+    if not required.issubset(schema_names):
+        return False, f"missing_required_columns:{sorted(required - schema_names)}", 0
+    if raw_rows:
+        expected_cols = (set(raw_rows[0].keys()) - _DISTILL_ADDED_COLS) | _DISTILL_ADDED_COLS
+        extra_cols = sorted(schema_names - expected_cols)
+        missing_raw_cols = sorted(expected_cols - schema_names)
+        if extra_cols or missing_raw_cols:
+            return False, f"column_set_mismatch(extra={extra_cols},missing={missing_raw_cols})", 0
 
     try:
-        tbl = pq.read_table(distill_path, columns=sorted(required))
+        tbl = pq.read_table(distill_path)
     except Exception as exc:
         return False, f"parquet_body_read_error:{exc}", 0
 
-    n_rows = tbl.num_rows
-    if meta.get("kept_rows") != str(n_rows):
-        return False, f"kept_rows_mismatch(meta={meta.get('kept_rows')} vs actual={n_rows})", 0
+    # 1. Exact 1-to-1 row count bijection: ZERO rows may be deleted, duplicated, or inserted!
+    if tbl.num_rows != len(raw_rows):
+        return False, f"bijection_row_count_mismatch(distill={tbl.num_rows} vs raw={len(raw_rows)})", 0
 
-    raw_fps = {row_input_fingerprint(r) for r in raw_rows}
     rows_d = tbl.to_pylist()
-    for i, r in enumerate(rows_d):
+    kept_train_count = 0
+    excluded_count = 0
+
+    for i, (r, raw_r) in enumerate(zip(rows_d, raw_rows, strict=True)):
+        # 2. Exact 1-to-1 raw_row_idx order bijection
+        idx_val = r.get("raw_row_idx")
+        if idx_val is None or isinstance(idx_val, bool) or int(idx_val) != i:
+            return False, f"raw_row_idx_mismatch_at_{i}(got={idx_val!r})", 0
+
+        # 3. Full-row cryptographic content integrity (label, viterbi_costs, candidates, style, left, right, ...)
+        try:
+            expected_in_fp = row_input_fingerprint(raw_r)
+            actual_in_fp = row_input_fingerprint(r)
+            expected_rec_fp = row_record_fingerprint(raw_r)
+            actual_rec_fp = row_record_fingerprint(r)
+        except Exception as exc:
+            return False, f"fingerprint_error_at_{i}:{exc}", 0
+
+        fp_col = r.get("row_fp")
+        rfp_col = r.get("row_record_fp")
+        if fp_col is None or isinstance(fp_col, bool) or int(fp_col) != expected_in_fp or actual_in_fp != expected_in_fp:
+            return False, f"row_input_fingerprint_mismatch_at_{i}", 0
+        if rfp_col is None or isinstance(rfp_col, bool) or int(rfp_col) != expected_rec_fp or actual_rec_fp != expected_rec_fp:
+            return False, f"row_record_fingerprint_mismatch_at_{i}", 0
+
+        # 3b. Direct column-by-column equality for EVERY raw shard column (guards even future columns!)
+        for k, raw_val in raw_r.items():
+            if k in _DISTILL_ADDED_COLS:
+                continue
+            if k not in r or not _raw_field_values_match(r[k], raw_val):
+                return False, f"raw_field_mismatch_{k}_at_{i}", 0
+
         cands = r.get("candidates")
         if not isinstance(cands, list) or not cands:
             return False, f"invalid_candidates_at_{i}", 0
-        fp_col = r.get("row_fp")
-        if fp_col is None or isinstance(fp_col, bool):
-            return False, f"invalid_row_fp_at_{i}", 0
-        try:
-            recomputed = row_input_fingerprint(r)
-        except Exception as exc:
-            return False, f"fingerprint_error_at_{i}:{exc}", 0
-        if int(fp_col) != recomputed:
-            return False, f"recomputed_row_fp_mismatch_at_{i}", 0
-        if recomputed not in raw_fps:
-            return False, f"row_fp_not_in_current_raw_shard_at_{i}", 0
 
-        tier_val = r.get("distill_tier")
-        if tier_val is None or isinstance(tier_val, bool):
-            return False, f"invalid_distill_tier_at_{i}", 0
-        t = int(tier_val)
+        excl_val = r.get("exclude_from_train")
+        if not isinstance(excl_val, bool):
+            return False, f"invalid_exclude_from_train_at_{i}", 0
+
+        t = int(raw_r.get("distill_tier", 1))
         ts = r.get("teacher_scores")
-        if t in (1, 2):
-            ok_sc, _ = _is_valid_finite_score_list(ts, len(cands))
+        per_m = r.get("teacher_scores_per_model")
+
+        if t == 1:
+            if not isinstance(per_m, list) or not per_m:
+                return False, f"missing_tier1_per_model_scores_at_{i}", 0
+            if teacher_weights is not None and len(per_m) != len(teacher_weights):
+                return False, f"tier1_teacher_count_mismatch_at_{i}", 0
+            parsed_pm: list[list[float]] = []
+            for m_sc in per_m:
+                ok_pm, f_pm = _is_valid_finite_score_list(m_sc, len(cands))
+                if not ok_pm:
+                    return False, f"invalid_tier1_per_model_scores_at_{i}", 0
+                parsed_pm.append(f_pm)
+
+            # Deterministically recompute exclude_from_train!
+            expected_excl = _is_b3_rescue_row(raw_r) and (
+                not _passes_b3_dual_consensus(parsed_pm, int(raw_r["label"]), min_margin=b3_consensus_margin)
+            )
+            if excl_val != expected_excl:
+                return False, f"exclude_from_train_mismatch_at_{i}(got={excl_val} vs expected={expected_excl})", 0
+
+            if expected_excl:
+                if ts is not None:
+                    return False, f"excluded_b3_row_must_have_null_teacher_scores_at_{i}", 0
+                excluded_count += 1
+            else:
+                ok_sc, f_sc = _is_valid_finite_score_list(ts, len(cands))
+                if not ok_sc:
+                    return False, f"invalid_tier1_teacher_scores_at_{i}", 0
+                if teacher_weights is not None and teacher_temps is not None:
+                    expected_comb = combine_ensemble_scores(parsed_pm, teacher_weights, teacher_temps)
+                    if max(abs(a - b) for a, b in zip(f_sc, expected_comb, strict=True)) > 1e-4:
+                        return False, f"tier1_ensemble_score_mismatch_at_{i}", 0
+                kept_train_count += 1
+        elif t == 2:
+            if excl_val:
+                return False, f"tier2_row_cannot_be_excluded_at_{i}", 0
+            if not isinstance(per_m, list) or not per_m:
+                return False, f"missing_tier2_per_model_scores_at_{i}", 0
+            if tier2_teacher_weights is not None and len(per_m) != len(tier2_teacher_weights):
+                return False, f"tier2_teacher_count_mismatch_at_{i}", 0
+            parsed_pm2: list[list[float]] = []
+            for m_sc in per_m:
+                ok_pm, f_pm = _is_valid_finite_score_list(m_sc, len(cands))
+                if not ok_pm:
+                    return False, f"invalid_tier2_per_model_scores_at_{i}", 0
+                parsed_pm2.append(f_pm)
+            ok_sc, f_sc = _is_valid_finite_score_list(ts, len(cands))
             if not ok_sc:
-                return False, f"invalid_teacher_scores_for_tier_{t}_at_{i}", 0
+                return False, f"invalid_tier2_teacher_scores_at_{i}", 0
+            if tier2_teacher_weights is not None and tier2_teacher_temps is not None:
+                expected_comb2 = combine_ensemble_scores(parsed_pm2, tier2_teacher_weights, tier2_teacher_temps)
+                if max(abs(a - b) for a, b in zip(f_sc, expected_comb2, strict=True)) > 1e-4:
+                    return False, f"tier2_ensemble_score_mismatch_at_{i}", 0
+            kept_train_count += 1
         elif t == 3:
-            if ts is not None:
-                return False, f"tier3_must_have_null_teacher_scores_at_{i}", 0
+            if excl_val:
+                return False, f"tier3_row_cannot_be_excluded_at_{i}", 0
+            if ts is not None or per_m is not None:
+                return False, f"tier3_must_have_null_scores_at_{i}", 0
+            kept_train_count += 1
         else:
             return False, f"unexpected_tier_{t}_at_{i}", 0
-    return True, None, n_rows
+
+    if meta.get("kept_rows") != str(kept_train_count):
+        return False, f"kept_rows_meta_mismatch(meta={meta.get('kept_rows')} vs actual={kept_train_count})", 0
+    if meta.get("b3_excluded_rows") != str(excluded_count):
+        return False, f"b3_excluded_rows_meta_mismatch(meta={meta.get('b3_excluded_rows')} vs actual={excluded_count})", 0
+    return True, None, kept_train_count
 
 
 class GlobalDistillCUBudgetTracker:
-    """Enforces a SINGLE global cumulative CU ceiling across ALL 4 teachers + session overhead + restarts."""
+    """Enforces a SINGLE global cumulative CU ceiling across ALL 4 teachers with 60s Drive heartbeat."""
 
     def __init__(
         self,
         *,
         total_budget_cu: float,
         cu_per_hour: float,
-        teacher_plan: Sequence[tuple[int, str, int]],  # (tier_id, slug, remaining_rows across ALL raw shards)
+        teacher_plan: Sequence[tuple[int, str, int]],
         ledger_path: Path,
+        backup_ledger_path: Path | None = None,
         remote_ledger_data: Mapping[str, Any] | None = None,
     ) -> None:
         self.total_budget_cu = float(total_budget_cu)
         self.cu_per_hour = float(cu_per_hour)
         self.ledger_path = ledger_path
+        self.backup_ledger_path = backup_ledger_path
         self.tier_by_slug: dict[str, int] = {slug: tid for tid, slug, _ in teacher_plan}
         self.remaining_rows: dict[str, int] = {slug: int(rem) for _, slug, rem in teacher_plan}
         self.spent_cu_by_slug: dict[str, float] = {}
         self.measured_rate_by_slug: dict[str, float] = {}
+        self.measured_rows_per_cu_by_slug: dict[str, float] = {}
         self._load_and_merge_ledgers(remote_ledger_data)
 
     def _merge_ledger_dict(self, data: Mapping[str, Any], *, source: str) -> None:
@@ -425,40 +719,70 @@ class GlobalDistillCUBudgetTracker:
                 raise ValueError(f"Corrupted spent_cu_by_slug[{slug!r}] in {source}: {val!r}")
             s = str(slug)
             self.spent_cu_by_slug[s] = max(self.spent_cu_by_slug.get(s, 0.0), float(val))
+
+        # Prefer GPU-SKU-invariant rows_per_cu across sessions (prevents 2x false abort when switching A100 -> H100!)
+        rpc_map = data.get("measured_rows_per_cu_by_slug")
+        if isinstance(rpc_map, Mapping):
+            for slug, val in rpc_map.items():
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                    raise ValueError(f"Corrupted measured_rows_per_cu_by_slug[{slug!r}] in {source}: {val!r}")
+                if float(val) > 0.0:
+                    s = str(slug)
+                    prev = self.measured_rows_per_cu_by_slug.get(s)
+                    self.measured_rows_per_cu_by_slug[s] = float(val) if prev is None else min(prev, float(val))
+
+        src_cph = data.get("cu_per_hour")
+        valid_src_cph = (
+            float(src_cph)
+            if (not isinstance(src_cph, bool) and isinstance(src_cph, (int, float)) and math.isfinite(float(src_cph)) and float(src_cph) > 0.0)
+            else None
+        )
         for slug, val in (data.get("measured_rate_by_slug") or {}).items():
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
                 raise ValueError(f"Corrupted measured_rate_by_slug[{slug!r}] in {source}: {val!r}")
             if float(val) > 0.0:
                 s = str(slug)
-                prev = self.measured_rate_by_slug.get(s)
-                self.measured_rate_by_slug[s] = float(val) if prev is None else min(prev, float(val))
+                if valid_src_cph is not None and abs(valid_src_cph - self.cu_per_hour) <= 1e-3:
+                    prev = self.measured_rate_by_slug.get(s)
+                    self.measured_rate_by_slug[s] = float(val) if prev is None else min(prev, float(val))
+                if s not in self.measured_rows_per_cu_by_slug and valid_src_cph is not None:
+                    conv_rpc = (float(val) * 3600.0) / valid_src_cph
+                    self.measured_rows_per_cu_by_slug[s] = conv_rpc
 
     def _load_and_merge_ledgers(self, remote_ledger_data: Mapping[str, Any] | None) -> None:
         if remote_ledger_data is not None:
             self._merge_ledger_dict(remote_ledger_data, source="hf_remote")
-        if self.ledger_path.is_file():
-            raw = self.ledger_path.read_text(encoding="utf-8")
-            try:
-                local_data = json.loads(raw)
-            except Exception as exc:
-                raise ValueError(
-                    f"Corrupted local distillation CU ledger {self.ledger_path}; refusing to reset CU to 0: {exc}"
-                ) from exc
-            self._merge_ledger_dict(local_data, source=str(self.ledger_path))
+        for candidate in (self.ledger_path, self.backup_ledger_path):
+            if candidate is not None and candidate.is_file():
+                raw = candidate.read_text(encoding="utf-8")
+                try:
+                    local_data = json.loads(raw)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Corrupted distillation CU ledger {candidate}; refusing to reset CU to 0: {exc}"
+                    ) from exc
+                self._merge_ledger_dict(local_data, source=str(candidate))
 
     def save_ledger(self) -> None:
-        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "total_budget_cu": self.total_budget_cu,
             "cu_per_hour": self.cu_per_hour,
             "spent_cu_total": round(self.total_spent_cu(), 4),
             "spent_cu_by_slug": {k: round(v, 4) for k, v in sorted(self.spent_cu_by_slug.items())},
             "measured_rate_by_slug": {k: round(v, 4) for k, v in sorted(self.measured_rate_by_slug.items())},
+            "measured_rows_per_cu_by_slug": {
+                k: round(v, 4) for k, v in sorted(self.measured_rows_per_cu_by_slug.items())
+            },
             "remaining_rows_by_slug": dict(sorted(self.remaining_rows.items())),
         }
-        tmp = self.ledger_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.ledger_path)
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        for target in (self.ledger_path, self.backup_ledger_path):
+            if target is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(target)
 
     def total_spent_cu(self) -> float:
         return sum(self.spent_cu_by_slug.values())
@@ -470,23 +794,52 @@ class GlobalDistillCUBudgetTracker:
         self.spent_cu_by_slug["session_overhead"] = self.spent_cu_by_slug.get("session_overhead", 0.0) + cu
         self.save_ledger()
 
-    def _estimate_rate_for_slug(self, slug: str) -> float:
-        if slug in self.measured_rate_by_slug and self.measured_rate_by_slug[slug] > 0.0:
-            return self.measured_rate_by_slug[slug]
+    def _estimate_rows_per_cu_for_slug(self, slug: str) -> float:
+        if slug in self.measured_rows_per_cu_by_slug and self.measured_rows_per_cu_by_slug[slug] > 0.0:
+            return self.measured_rows_per_cu_by_slug[slug]
         tier = self.tier_by_slug[slug]
         same_tier = [
-            r for s, r in self.measured_rate_by_slug.items() if self.tier_by_slug.get(s) == tier and r > 0.0
+            r for s, r in self.measured_rows_per_cu_by_slug.items() if self.tier_by_slug.get(s) == tier and r > 0.0
         ]
         if same_tier:
             return min(same_tier) * 0.95
         if tier == 2:
             t1_rates = [
-                r for s, r in self.measured_rate_by_slug.items() if self.tier_by_slug.get(s) == 1 and r > 0.0
+                r for s, r in self.measured_rows_per_cu_by_slug.items() if self.tier_by_slug.get(s) == 1 and r > 0.0
             ]
             if t1_rates:
                 return min(t1_rates) * 1.8
-        return _DEFAULT_TIER_ROWS_PER_SEC.get(tier, 12.0)
+        return _DEFAULT_TIER_ROWS_PER_CU.get(tier, _DEFAULT_TIER_ROWS_PER_CU[1])
 
+    def record_progress_and_check(
+        self,
+        *,
+        slug: str,
+        rows_scored: int,
+        elapsed_sec: float,
+        record_only: bool = False,
+    ) -> dict[str, float]:
+        """Record fine-grained heartbeat (<=60s) or shard progress & enforce global 4-teacher ceiling."""
+        delta_cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
+        self.spent_cu_by_slug[slug] = self.spent_cu_by_slug.get(slug, 0.0) + delta_cu
+        self.remaining_rows[slug] = max(0, self.remaining_rows.get(slug, 0) - int(rows_scored))
+        if rows_scored > 0 and elapsed_sec > 0.0:
+            rate = rows_scored / elapsed_sec
+            prev = self.measured_rate_by_slug.get(slug)
+            self.measured_rate_by_slug[slug] = rate if prev is None else (0.7 * prev + 0.3 * rate)
+            if delta_cu > 0.0:
+                rpc = rows_scored / delta_cu
+                prev_rpc = self.measured_rows_per_cu_by_slug.get(slug)
+                self.measured_rows_per_cu_by_slug[slug] = rpc if prev_rpc is None else (0.7 * prev_rpc + 0.3 * rpc)
+        self.save_ledger()
+        if record_only:
+            return {
+                "spent_total_cu": round(self.total_spent_cu(), 2),
+                "budget_limit_cu": round(self.total_budget_cu, 2),
+            }
+        return self.check_budget(active_slug=slug)
+
+    # Backwards-compatible alias
     def record_shard_and_check(
         self,
         *,
@@ -494,17 +847,7 @@ class GlobalDistillCUBudgetTracker:
         rows_scored: int,
         elapsed_sec: float,
     ) -> dict[str, float]:
-        """Record actual CU spent on one shard and enforce the GLOBAL 4-teacher CU ceiling."""
-        shard_cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
-        self.spent_cu_by_slug[slug] = self.spent_cu_by_slug.get(slug, 0.0) + shard_cu
-        self.remaining_rows[slug] = max(0, self.remaining_rows.get(slug, 0) - int(rows_scored))
-        if rows_scored > 0 and elapsed_sec > 0.0:
-            rate = rows_scored / elapsed_sec
-            prev = self.measured_rate_by_slug.get(slug)
-            self.measured_rate_by_slug[slug] = rate if prev is None else (0.7 * prev + 0.3 * rate)
-
-        self.save_ledger()
-        return self.check_budget(active_slug=slug)
+        return self.record_progress_and_check(slug=slug, rows_scored=rows_scored, elapsed_sec=elapsed_sec)
 
     def check_budget(self, *, active_slug: str | None = None) -> dict[str, float]:
         spent_total = self.total_spent_cu()
@@ -513,8 +856,8 @@ class GlobalDistillCUBudgetTracker:
         for slug, rem_rows in self.remaining_rows.items():
             if rem_rows <= 0:
                 continue
-            rate = max(self._estimate_rate_for_slug(slug), 1e-6)
-            est_cu = (rem_rows / rate / 3600.0) * self.cu_per_hour
+            rpc = max(self._estimate_rows_per_cu_for_slug(slug), 1e-6)
+            est_cu = rem_rows / rpc
             if slug == active_slug:
                 rem_active += est_cu
             else:
@@ -529,31 +872,32 @@ class GlobalDistillCUBudgetTracker:
             "budget_limit_cu": round(self.total_budget_cu, 2),
         }
         print(
-            f"[cu-budget] ALL-TEACHERS: spent={summary['spent_total_cu']:.1f} + "
-            f"cur_rem={summary['remaining_active_cu']:.1f} + "
-            f"other_teachers_rem={summary['remaining_other_teachers_cu']:.1f} = "
-            f"projected_total={summary['projected_total_all_teachers_cu']:.1f} CU / "
+            f"[cu-budget] ALL-TEACHERS ({self.cu_per_hour:.1f} CU/h): spent={summary['spent_total_cu']:.2f} + "
+            f"cur_rem={summary['remaining_active_cu']:.2f} + "
+            f"other_teachers_rem={summary['remaining_other_teachers_cu']:.2f} = "
+            f"projected_total={summary['projected_total_all_teachers_cu']:.2f} CU / "
             f"limit={summary['budget_limit_cu']:.1f} CU",
             flush=True,
         )
         if self.total_budget_cu > 0.0:
             if spent_total > self.total_budget_cu:
                 raise RuntimeError(
-                    f"GLOBAL distillation CU budget exceeded (actual spent {spent_total:.1f} CU > "
+                    f"GLOBAL distillation CU budget exceeded (actual spent {spent_total:.2f} CU > "
                     f"limit {self.total_budget_cu:.1f} CU across all 4 teachers). Aborting cleanly."
                 )
             if projected_total > self.total_budget_cu:
                 raise RuntimeError(
                     f"GLOBAL distillation CU budget guard tripped across ALL teachers: "
-                    f"spent={spent_total:.1f} + cur_rem={rem_active:.1f} + other_rem={rem_others:.1f} = "
-                    f"projected {projected_total:.1f} CU > limit {self.total_budget_cu:.1f} CU. "
+                    f"spent={spent_total:.2f} + cur_rem={rem_active:.2f} + other_rem={rem_others:.2f} = "
+                    f"projected {projected_total:.2f} CU > limit {self.total_budget_cu:.1f} CU. "
                     f"Check batch_size/FlashAttention-2 before continuing."
                 )
         return summary
 
 
 def _evict_hf_model_cache(model_id: str) -> None:
-    """Evict a finished teacher's HF hub cache directory to avoid filling Colab disk (~77GB across 4 models)."""
+    if Path(model_id).is_dir():
+        return
     cache_root = Path(os.environ.get("HF_HUB_CACHE") or (Path.home() / ".cache" / "huggingface" / "hub"))
     folder_name = "models--" + model_id.replace("/", "--")
     target = cache_root / folder_name
@@ -562,9 +906,26 @@ def _evict_hf_model_cache(model_id: str) -> None:
         print(f"[distill-hf] Evicted finished teacher cache: {target}", flush=True)
 
 
-def _load_teacher(model_id: str, device: torch.device, dtype: torch.dtype) -> tuple[Any, Any]:
-    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
-    load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
+def _release_accelerator_memory(device: torch.device) -> None:
+    gc.collect()
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
+
+
+def _load_teacher(
+    model_id: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    revision: str,
+) -> tuple[Any, Any]:
+    rev_kwargs: dict[str, Any] = {} if revision == "local" else {"revision": revision}
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True, **rev_kwargs)
+    load_kwargs: dict[str, Any] = {"torch_dtype": dtype, **rev_kwargs}
     if importlib.util.find_spec("accelerate") is not None:
         load_kwargs["low_cpu_mem_usage"] = True
     if device.type == "cuda" and importlib.util.find_spec("flash_attn") is not None:
@@ -575,15 +936,6 @@ def _load_teacher(model_id: str, device: torch.device, dtype: torch.dtype) -> tu
     for p in model.parameters():
         p.requires_grad_(False)
     return model, tokenizer
-
-
-def _unload_teacher(model: Any, tokenizer: Any, device: torch.device) -> None:
-    del model, tokenizer
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    elif device.type == "mps":
-        torch.mps.empty_cache()
 
 
 def _score_rows_with_loaded_teacher(
@@ -597,52 +949,81 @@ def _score_rows_with_loaded_teacher(
     dtype: torch.dtype,
     batch_size: int,
     max_seq_len: int,
+    progress_cb: Callable[..., None] | None = None,
+    heartbeat_sec: float = CU_HEARTBEAT_SEC,
 ) -> tuple[dict[int, list[float]], float, float]:
-    """Score selected row indices with LCP-Exact Prefix-Shared scoring; returns (scores, rows_per_sec, elapsed_sec)."""
+    """Score selected row indices with LCP-Exact Prefix-Shared scoring & <=60s CU heartbeat."""
     if not row_indices:
         return {}, 0.0, 0.0
     t0 = time.monotonic()
+    last_hb_ts = t0
+    hb_rows = 0
     n = len(row_indices)
     out: dict[int, list[float]] = {}
     super_size = max(batch_size * 16, 128)
     done = 0
+    completed_cleanly = False
 
-    for s_start in range(0, n, super_size):
-        sub_idxs = list(row_indices[s_start : s_start + super_size])
-        sub_idxs.sort(
-            key=lambda i: (
-                len(rows[i].get("left", "")),
-                len(rows[i].get("right", "")) + max((len(c) for c in rows[i].get("candidates", [])), default=0),
-            )
-        )
-        for b_off in range(0, len(sub_idxs), batch_size):
-            b_idxs = sub_idxs[b_off : b_off + batch_size]
-            batch_recs = [rows[i] for i in b_idxs]
-            batch_scores = score_candidates_lcp_prefix_shared(
-                model,
-                tokenizer,
-                batch_recs,
-                device=device,
-                dtype=dtype,
-                max_seq_len=max_seq_len,
-                max_suffix_batch=max(batch_size * 16, 128),
-            )
-            for idx, sc in zip(b_idxs, batch_scores, strict=True):
-                if len(sc) != len(rows[idx].get("candidates") or []):
-                    raise RuntimeError(f"Candidate score length mismatch for {model_label} at row {idx}")
-                if not all(math.isfinite(x) for x in sc):
-                    raise RuntimeError(f"Non-finite teacher score for {model_label} at row {idx}: {sc}")
-                out[idx] = sc
-            done += len(b_idxs)
-            if (done // max(batch_size, 1)) % 100 == 0 or done >= n:
-                elapsed = max(time.monotonic() - t0, 1e-6)
-                rate = done / elapsed
-                eta_min = (n - done) / max(rate, 1e-6) / 60.0
-                print(
-                    f"[distill] {model_label}: {done:,}/{n:,} ({100.0 * done / n:.1f}%) | "
-                    f"{rate:.1f} rows/s | ETA {eta_min:.1f} min",
-                    flush=True,
+    try:
+        for s_start in range(0, n, super_size):
+            sub_idxs = list(row_indices[s_start : s_start + super_size])
+            sub_idxs.sort(
+                key=lambda i: (
+                    len(rows[i].get("left", "")),
+                    len(rows[i].get("right", "")) + max((len(c) for c in rows[i].get("candidates", [])), default=0),
                 )
+            )
+            for b_off in range(0, len(sub_idxs), batch_size):
+                b_idxs = sub_idxs[b_off : b_off + batch_size]
+                batch_recs = [rows[i] for i in b_idxs]
+                batch_scores = score_candidates_lcp_prefix_shared(
+                    model,
+                    tokenizer,
+                    batch_recs,
+                    device=device,
+                    dtype=dtype,
+                    max_seq_len=max_seq_len,
+                    max_suffix_batch=max(batch_size * 16, 128),
+                )
+                for idx, sc in zip(b_idxs, batch_scores, strict=True):
+                    if len(sc) != len(rows[idx].get("candidates") or []):
+                        raise RuntimeError(f"Candidate score length mismatch for {model_label} at row {idx}")
+                    if not all(math.isfinite(x) for x in sc):
+                        raise RuntimeError(f"Non-finite teacher score for {model_label} at row {idx}: {sc}")
+                    out[idx] = sc
+                done += len(b_idxs)
+                hb_rows += len(b_idxs)
+
+                now_ts = time.monotonic()
+                if progress_cb is not None and (now_ts - last_hb_ts) >= heartbeat_sec:
+                    delta_t = now_ts - last_hb_ts
+                    rows_snap = hb_rows
+                    hb_rows = 0
+                    last_hb_ts = now_ts
+                    progress_cb(rows_snap, delta_t, False)
+
+                if (done // max(batch_size, 1)) % 100 == 0 or done >= n:
+                    elapsed = max(now_ts - t0, 1e-6)
+                    rate = done / elapsed
+                    eta_min = (n - done) / max(rate, 1e-6) / 60.0
+                    print(
+                        f"[distill] {model_label}: {done:,}/{n:,} ({100.0 * done / n:.1f}%) | "
+                        f"{rate:.1f} rows/s | ETA {eta_min:.1f} min",
+                        flush=True,
+                    )
+        completed_cleanly = True
+    finally:
+        now_end = time.monotonic()
+        rem_dt = max(now_end - last_hb_ts, 0.0)
+        if progress_cb is not None and (hb_rows > 0 or rem_dt > 0.0):
+            if completed_cleanly:
+                progress_cb(hb_rows, rem_dt, False)
+            else:
+                try:
+                    progress_cb(hb_rows, rem_dt, True)
+                except Exception:
+                    pass
+
     elapsed_tot = max(time.monotonic() - t0, 1e-6)
     return out, n / elapsed_tot, elapsed_tot
 
@@ -671,14 +1052,158 @@ def _flush_batch_to_hf(
     )
 
 
+def _run_single_teacher_pass(
+    *,
+    tier_id: int,
+    model_id: str,
+    model_rev: str,
+    slug: str,
+    need_shards: Sequence[tuple[str, list[int]]],
+    raw_shas: Mapping[str, str],
+    load_shard_rows: Callable[[str], list[dict[str, Any]]],
+    scores_root: Path,
+    device: torch.device,
+    dtype: torch.dtype,
+    batch_size: int,
+    max_seq_len: int,
+    cu_tracker: GlobalDistillCUBudgetTracker,
+    api: HfApi,
+    hf_repo: str,
+    repo_files: set[str],
+    upload_every_shards: int,
+    dry_run_no_upload: bool,
+    upload_cu_ledger: Callable[[str], None],
+    evict_teacher_cache: bool,
+    heartbeat_sec: float = CU_HEARTBEAT_SEC,
+) -> None:
+    """Isolated function scope guaranteeing 100% GC release of teacher GPU weights before returning."""
+    cu_tracker.check_budget(active_slug=slug)
+    local_slug_dir = scores_root / slug
+    repo_slug_dir = f"stage2_k16_scores/{slug}"
+    print(
+        f"[distill-hf] === Tier-{tier_id} Teacher {model_id}@{model_rev[:12]} ({slug}) "
+        f"across {len(need_shards)} shards on {device} ({dtype}) ===",
+        flush=True,
+    )
+    model: Any = None
+    tokenizer: Any = None
+    staged_uploads: list[str] = []
+    teacher_succeeded = False
+    last_hf_ledger_ts = time.monotonic()
+
+    def _on_heartbeat(rows_delta: int, elapsed_delta: float, record_only: bool = False) -> None:
+        nonlocal last_hf_ledger_ts
+        cu_tracker.record_progress_and_check(
+            slug=slug,
+            rows_scored=rows_delta,
+            elapsed_sec=elapsed_delta,
+            record_only=record_only,
+        )
+        now_t = time.monotonic()
+        if not record_only and not dry_run_no_upload and (now_t - last_hf_ledger_ts) >= HF_LEDGER_FLUSH_SEC:
+            try:
+                upload_cu_ledger(f"Periodic CU heartbeat ledger for {slug}")
+                last_hf_ledger_ts = now_t
+            except Exception as hb_exc:
+                print(
+                    f"[distill-hf] WARNING: periodic HF CU ledger upload failed (local+Drive ledger intact): {hb_exc}",
+                    flush=True,
+                )
+
+    try:
+        t_load = time.monotonic()
+        model, tokenizer = _load_teacher(model_id, device, dtype, revision=model_rev)
+        cu_tracker.record_overhead(time.monotonic() - t_load)
+
+        for raw_rel, target_idxs in need_shards:
+            shard_name = Path(raw_rel).name
+            cur_sha = raw_shas[raw_rel]
+            rows = load_shard_rows(raw_rel)
+            row_fps = {i: row_input_fingerprint(rows[i]) for i in target_idxs}
+            scored, _rate, _elapsed_s = _score_rows_with_loaded_teacher(
+                model,
+                tokenizer,
+                rows,
+                target_idxs,
+                model_label=f"{model_id}@{model_rev[:8]} [{shard_name}]",
+                device=device,
+                dtype=dtype,
+                batch_size=batch_size,
+                max_seq_len=max_seq_len,
+                progress_cb=_on_heartbeat,
+                heartbeat_sec=heartbeat_sec,
+            )
+            _write_score_shard(
+                local_slug_dir / shard_name,
+                scored,
+                row_fps,
+                raw_shard_sha256=cur_sha,
+                teacher_model_id=model_id,
+                teacher_model_revision=model_rev,
+                tier_id=tier_id,
+                max_seq_len=max_seq_len,
+                expected_row_count=len(rows),
+            )
+            staged_uploads.append(shard_name)
+
+            if not dry_run_no_upload and len(staged_uploads) >= max(1, upload_every_shards):
+                t_up = time.monotonic()
+                _flush_batch_to_hf(
+                    api,
+                    hf_repo,
+                    local_slug_dir,
+                    repo_slug_dir,
+                    staged_uploads,
+                    f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards)",
+                )
+                for sname in staged_uploads:
+                    repo_files.add(f"{repo_slug_dir}/{sname}")
+                staged_uploads.clear()
+                cu_tracker.record_overhead(time.monotonic() - t_up)
+                upload_cu_ledger(f"Update distillation CU ledger after {slug}")
+                last_hf_ledger_ts = time.monotonic()
+
+        teacher_succeeded = True
+    finally:
+        # 1. Flush any paid scores + ledger BEFORE unloading/re-raising!
+        if not dry_run_no_upload and staged_uploads:
+            try:
+                _flush_batch_to_hf(
+                    api,
+                    hf_repo,
+                    local_slug_dir,
+                    repo_slug_dir,
+                    staged_uploads,
+                    f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards, flush-on-exit)",
+                )
+                for sname in staged_uploads:
+                    repo_files.add(f"{repo_slug_dir}/{sname}")
+                staged_uploads.clear()
+            except Exception as flush_exc:
+                print(f"[distill-hf] WARNING: failed to flush scores on exit: {flush_exc}", flush=True)
+        try:
+            upload_cu_ledger(f"Flush distillation CU ledger for {slug}")
+        except Exception as led_exc:
+            print(f"[distill-hf] WARNING: failed to flush CU ledger on exit: {led_exc}", flush=True)
+
+        # 2. Explicitly clear strong references in THIS scope BEFORE gc + empty_cache (fixes 40GB OOM!)
+        model = None
+        tokenizer = None
+        _release_accelerator_memory(device)
+        if teacher_succeeded and evict_teacher_cache:
+            _evict_hf_model_cache(model_id)
+
+
 def run_hf_shard_distillation(
     *,
     hf_repo: str,
     work_dir: Path,
     teacher_models: Sequence[str],
+    teacher_revisions: Sequence[str] = (),
     teacher_weights: Sequence[float],
     teacher_temps: Sequence[float],
     tier2_teacher_models: Sequence[str] = ("Qwen/Qwen2.5-7B", "llm-jp/llm-jp-3-3.7b"),
+    tier2_teacher_revisions: Sequence[str] = (),
     tier2_teacher_weights: Sequence[float] = (0.5, 0.5),
     tier2_teacher_temps: Sequence[float] = (1.6, 1.6),
     batch_size: int = 16,
@@ -690,13 +1215,35 @@ def run_hf_shard_distillation(
     dry_run_no_upload: bool = False,
     b3_consensus_margin: float = 0.5,
     upload_every_shards: int = 8,
-    cu_budget_guard: float = 0.0,
-    cu_per_hour: float = 15.0,
+    cu_budget_guard: float = 900.0,
+    cu_per_hour: float | None = None,
+    cu_ledger_backup_path: Path | None = None,
     combine_only: bool = False,
     evict_teacher_cache: bool = True,
+    heartbeat_sec: float = CU_HEARTBEAT_SEC,
 ) -> list[str]:
-    """Run crash-proof, SHA-verified cross-shard 2-teacher distillation over HF stage2_k16_raw/*.parquet."""
+    """Run crash-proof, SHA+revision+1:1-bijection verified 2-teacher distillation over HF shards."""
     t_session_start = time.monotonic()
+
+    # Resolve & strictly validate pinned 40-char HF revisions BEFORE doing any work
+    if teacher_revisions and len(teacher_revisions) != len(teacher_models):
+        raise ValueError("--teacher-revisions must match length of --teacher-models.")
+    if tier2_teacher_revisions and len(tier2_teacher_revisions) != len(tier2_teacher_models):
+        raise ValueError("--tier2-teacher-revisions must match length of --tier2-teacher-models.")
+
+    t1_revs = [
+        resolve_teacher_revision(m, teacher_revisions[i] if teacher_revisions else None)
+        for i, m in enumerate(teacher_models)
+    ]
+    t2_revs = [
+        resolve_teacher_revision(m, tier2_teacher_revisions[i] if tier2_teacher_revisions else None)
+        for i, m in enumerate(tier2_teacher_models)
+    ]
+
+    device = select_device(device_name)
+    effective_cu_per_hour, sku_label = resolve_cu_per_hour(device, cu_per_hour)
+    print(f"[cu-rate] GPU={sku_label} -> billing rate={effective_cu_per_hour:.1f} CU/h (limit={cu_budget_guard:.1f} CU)", flush=True)
+
     api = HfApi()
     repo_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="dataset"))
     all_raw_shards = sorted(f for f in repo_files if _is_direct_parquet_child(f, "stage2_k16_raw"))
@@ -710,9 +1257,11 @@ def run_hf_shard_distillation(
 
     recipe_sha = compute_distill_recipe_sha256(
         teacher_models=teacher_models,
+        teacher_revisions=t1_revs,
         teacher_weights=teacher_weights,
         teacher_temps=teacher_temps,
         tier2_teacher_models=tier2_teacher_models,
+        tier2_teacher_revisions=t2_revs,
         tier2_teacher_weights=tier2_teacher_weights,
         tier2_teacher_temps=tier2_teacher_temps,
         b3_consensus_margin=b3_consensus_margin,
@@ -725,7 +1274,6 @@ def run_hf_shard_distillation(
     distilled_dir = work_dir / "distilled"
     distilled_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load any existing valid HF manifest entries so partial runs NEVER clobber verified entries!
     existing_hf_manifest_shards: dict[str, dict[str, Any]] = {}
     if DISTILL_MANIFEST_REL in repo_files:
         try:
@@ -787,6 +1335,11 @@ def run_hf_shard_distillation(
                 raw_rows=raw_rows,
                 raw_shard_sha256=cur_sha,
                 distill_recipe_sha256=recipe_sha,
+                teacher_weights=teacher_weights,
+                teacher_temps=teacher_temps,
+                tier2_teacher_weights=tier2_teacher_weights,
+                tier2_teacher_temps=tier2_teacher_temps,
+                b3_consensus_margin=b3_consensus_margin,
             )
             if ok:
                 verified_existing_manifest[shard_name] = {
@@ -794,6 +1347,7 @@ def run_hf_shard_distillation(
                     "distilled_shard_sha256": file_sha256(dl_distill),
                     "raw_rows": len(raw_rows),
                     "kept_rows": kept_cnt,
+                    "b3_excluded_rows": len(raw_rows) - kept_cnt,
                 }
                 print(f"[distill-hf] VERIFIED existing distilled shard: {distill_rel} (sha={cur_sha[:12]})", flush=True)
                 continue
@@ -804,8 +1358,6 @@ def run_hf_shard_distillation(
 
         all_pending_untruncated.append(raw_rel)
 
-    # Evict every pending/invalidated shard from existing_hf_manifest_shards so partial runs
-    # can NEVER mark stale un-re-distilled shards as complete=True!
     for raw_rel in all_pending_untruncated:
         existing_hf_manifest_shards.pop(Path(raw_rel).name, None)
 
@@ -815,16 +1367,14 @@ def run_hf_shard_distillation(
         else list(all_pending_untruncated)
     )
 
-    teacher_specs: list[tuple[int, str, str]] = [
-        (1, m, f"t1_{teacher_slug(m)}") for m in teacher_models
+    teacher_specs: list[tuple[int, str, str, str]] = [
+        (1, m, rev, f"t1_{teacher_slug(m)}") for m, rev in zip(teacher_models, t1_revs, strict=True)
     ] + [
-        (2, m, f"t2_{teacher_slug(m)}") for m in tier2_teacher_models
+        (2, m, rev, f"t2_{teacher_slug(m)}") for m, rev in zip(tier2_teacher_models, t2_revs, strict=True)
     ]
 
-    need_by_slug: dict[str, list[tuple[str, list[int]]]] = {slug: [] for _, _, slug in teacher_specs}
-    # Count remaining rows across ALL un-distilled raw shards (NOT just pending[:max_shards]!)
-    # so MAX_SHARDS_PER_RUN cannot defeat the global 4-teacher CU projection guard!
-    remaining_rows_all_by_slug: dict[str, int] = {slug: 0 for _, _, slug in teacher_specs}
+    need_by_slug: dict[str, list[tuple[str, list[int]]]] = {slug: [] for _, _, _, slug in teacher_specs}
+    remaining_rows_all_by_slug: dict[str, int] = {slug: 0 for _, _, _, slug in teacher_specs}
     pending_set = set(pending)
 
     for raw_rel in all_pending_untruncated:
@@ -837,7 +1387,7 @@ def run_hf_shard_distillation(
         tier_idx_map = {1: t1_idxs, 2: t2_idxs}
         in_current_batch = raw_rel in pending_set
 
-        for tier_id, model_id, slug in teacher_specs:
+        for tier_id, model_id, model_rev, slug in teacher_specs:
             target_idxs = tier_idx_map[tier_id]
             local_slug_dir = scores_root / slug
             local_slug_dir.mkdir(parents=True, exist_ok=True)
@@ -852,6 +1402,7 @@ def run_hf_shard_distillation(
                         expected_target_idxs=target_idxs,
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
+                        teacher_model_revision=model_rev,
                         tier_id=tier_id,
                         max_seq_len=max_seq_len,
                     )
@@ -875,6 +1426,7 @@ def run_hf_shard_distillation(
                         expected_target_idxs=target_idxs,
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
+                        teacher_model_revision=model_rev,
                         tier_id=tier_id,
                         max_seq_len=max_seq_len,
                     )
@@ -893,17 +1445,15 @@ def run_hf_shard_distillation(
                         row_fps_all,
                         raw_shard_sha256=cur_sha,
                         teacher_model_id=model_id,
+                        teacher_model_revision=model_rev,
                         tier_id=tier_id,
                         max_seq_len=max_seq_len,
                         expected_row_count=len(rows),
                     )
             else:
-                # Future shards beyond max_shards: conservatively include in global CU projection
-                # whenever the distilled shard is pending (even if a stale score file exists on HF)
                 if target_idxs:
                     remaining_rows_all_by_slug[slug] += len(target_idxs)
 
-    # Always download HF remote CU ledger and merge with local via max() per slug
     ledger_local = scores_root / "cu_ledger.json"
     remote_ledger_data: dict[str, Any] | None = None
     if CU_LEDGER_REL in repo_files:
@@ -919,9 +1469,10 @@ def run_hf_shard_distillation(
 
     cu_tracker = GlobalDistillCUBudgetTracker(
         total_budget_cu=cu_budget_guard,
-        cu_per_hour=cu_per_hour,
-        teacher_plan=[(tid, slug, remaining_rows_all_by_slug[slug]) for tid, _, slug in teacher_specs],
+        cu_per_hour=effective_cu_per_hour,
+        teacher_plan=[(tid, slug, remaining_rows_all_by_slug[slug]) for tid, _, _, slug in teacher_specs],
         ledger_path=ledger_local,
+        backup_ledger_path=cu_ledger_backup_path,
         remote_ledger_data=remote_ledger_data,
     )
     cu_tracker.record_overhead(time.monotonic() - t_session_start)
@@ -939,113 +1490,42 @@ def run_hf_shard_distillation(
         repo_files.add(CU_LEDGER_REL)
 
     if pending and not combine_only:
-        device = select_device(device_name)
         dtype = torch.bfloat16 if device.type in ("cuda", "mps") else get_default_dtype(device)
-
-        for tier_id, model_id, slug in teacher_specs:
+        for tier_id, model_id, model_rev, slug in teacher_specs:
             need_shards = need_by_slug[slug]
             if not need_shards:
                 print(
-                    f"[distill-hf] Tier-{tier_id} teacher {model_id}: all {len(pending)} pending shards verified cached.",
+                    f"[distill-hf] Tier-{tier_id} teacher {model_id}@{model_rev[:12]}: all {len(pending)} pending shards verified cached.",
                     flush=True,
                 )
                 continue
-
-            cu_tracker.check_budget(active_slug=slug)
-
-            local_slug_dir = scores_root / slug
-            repo_slug_dir = f"stage2_k16_scores/{slug}"
-            print(
-                f"[distill-hf] === Tier-{tier_id} Teacher {model_id} ({slug}) "
-                f"across {len(need_shards)} shards (global remaining={remaining_rows_all_by_slug[slug]:,} rows) on {device} ({dtype}) ===",
-                flush=True,
+            _run_single_teacher_pass(
+                tier_id=tier_id,
+                model_id=model_id,
+                model_rev=model_rev,
+                slug=slug,
+                need_shards=need_shards,
+                raw_shas=raw_shas,
+                load_shard_rows=_load_shard_rows,
+                scores_root=scores_root,
+                device=device,
+                dtype=dtype,
+                batch_size=batch_size,
+                max_seq_len=max_seq_len,
+                cu_tracker=cu_tracker,
+                api=api,
+                hf_repo=hf_repo,
+                repo_files=repo_files,
+                upload_every_shards=upload_every_shards,
+                dry_run_no_upload=dry_run_no_upload,
+                upload_cu_ledger=_upload_cu_ledger,
+                evict_teacher_cache=evict_teacher_cache,
+                heartbeat_sec=heartbeat_sec,
             )
-            t_load = time.monotonic()
-            model, tokenizer = _load_teacher(model_id, device, dtype)
-            cu_tracker.record_overhead(time.monotonic() - t_load)
 
-            staged_uploads: list[str] = []
-            teacher_succeeded = False
-            try:
-                for raw_rel, target_idxs in need_shards:
-                    shard_name = Path(raw_rel).name
-                    cur_sha = raw_shas[raw_rel]
-                    rows = _load_shard_rows(raw_rel)
-                    row_fps = {i: row_input_fingerprint(rows[i]) for i in target_idxs}
-                    scored, _rate, elapsed_s = _score_rows_with_loaded_teacher(
-                        model,
-                        tokenizer,
-                        rows,
-                        target_idxs,
-                        model_label=f"{model_id} [{shard_name}]",
-                        device=device,
-                        dtype=dtype,
-                        batch_size=batch_size,
-                        max_seq_len=max_seq_len,
-                    )
-                    _write_score_shard(
-                        local_slug_dir / shard_name,
-                        scored,
-                        row_fps,
-                        raw_shard_sha256=cur_sha,
-                        teacher_model_id=model_id,
-                        tier_id=tier_id,
-                        max_seq_len=max_seq_len,
-                        expected_row_count=len(rows),
-                    )
-                    staged_uploads.append(shard_name)
-
-                    # Check global CU budget (finally will flush staged_uploads + ledger even if tripped!)
-                    cu_tracker.record_shard_and_check(
-                        slug=slug,
-                        rows_scored=len(target_idxs),
-                        elapsed_sec=elapsed_s,
-                    )
-
-                    if not dry_run_no_upload and len(staged_uploads) >= max(1, upload_every_shards):
-                        t_up = time.monotonic()
-                        _flush_batch_to_hf(
-                            api,
-                            hf_repo,
-                            local_slug_dir,
-                            repo_slug_dir,
-                            staged_uploads,
-                            f"Persist {slug} v4.2 SHA-verified scores ({len(staged_uploads)} shards)",
-                        )
-                        for sname in staged_uploads:
-                            repo_files.add(f"{repo_slug_dir}/{sname}")
-                        staged_uploads.clear()
-                        cu_tracker.record_overhead(time.monotonic() - t_up)
-                        _upload_cu_ledger(f"Update distillation CU ledger after {slug}")
-                teacher_succeeded = True
-            finally:
-                # Always persist any paid scored shards & CU ledger before propagating errors/budget trips!
-                if not dry_run_no_upload and staged_uploads:
-                    try:
-                        _flush_batch_to_hf(
-                            api,
-                            hf_repo,
-                            local_slug_dir,
-                            repo_slug_dir,
-                            staged_uploads,
-                            f"Persist {slug} v4.2 SHA-verified scores ({len(staged_uploads)} shards, flush-on-exit)",
-                        )
-                        for sname in staged_uploads:
-                            repo_files.add(f"{repo_slug_dir}/{sname}")
-                        staged_uploads.clear()
-                    except Exception as flush_exc:
-                        print(f"[distill-hf] WARNING: failed to flush scores on exit: {flush_exc}", flush=True)
-                try:
-                    _upload_cu_ledger(f"Flush distillation CU ledger for {slug}")
-                except Exception as led_exc:
-                    print(f"[distill-hf] WARNING: failed to flush CU ledger on exit: {led_exc}", flush=True)
-                _unload_teacher(model, tokenizer, device)
-                if teacher_succeeded and evict_teacher_cache:
-                    _evict_hf_model_cache(model_id)
-
-    # Pass 3: Fast CPU combine with explicit PyArrow schema + strict per-row SHA/fingerprint verification
-    t1_specs = [(m, f"t1_{teacher_slug(m)}") for m in teacher_models]
-    t2_specs = [(m, f"t2_{teacher_slug(m)}") for m in tier2_teacher_models]
+    # Pass 3: Fast CPU combine preserving EXACT 1-to-1 bijection + full-row fingerprints
+    t1_specs = [(m, rev, f"t1_{teacher_slug(m)}") for m, rev in zip(teacher_models, t1_revs, strict=True)]
+    t2_specs = [(m, rev, f"t2_{teacher_slug(m)}") for m, rev in zip(tier2_teacher_models, t2_revs, strict=True)]
 
     completed_now: list[str] = []
     staged_distill: list[str] = []
@@ -1065,10 +1545,10 @@ def run_hf_shard_distillation(
         t2_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 2]
 
         def _load_verified_teacher_maps(
-            specs: Sequence[tuple[str, str]], tier_id: int, expected_idxs: Sequence[int]
+            specs: Sequence[tuple[str, str, str]], tier_id: int, expected_idxs: Sequence[int]
         ) -> list[dict[int, list[float]]]:
             maps: list[dict[int, list[float]]] = []
-            for model_id, slug in specs:
+            for model_id, model_rev, slug in specs:
                 fp = scores_root / slug / shard_name
                 if not fp.is_file() and f"stage2_k16_scores/{slug}/{shard_name}" in repo_files:
                     dl = Path(
@@ -1087,12 +1567,13 @@ def run_hf_shard_distillation(
                     expected_target_idxs=expected_idxs,
                     raw_shard_sha256=cur_sha,
                     teacher_model_id=model_id,
+                    teacher_model_revision=model_rev,
                     tier_id=tier_id,
                     max_seq_len=max_seq_len,
                 )
                 if parsed is None:
                     raise RuntimeError(
-                        f"Combine failed SHA/fingerprint verification for {slug}/{shard_name}: {reason}"
+                        f"Combine failed SHA/revision/fingerprint verification for {slug}/{shard_name}: {reason}"
                     )
                 maps.append(parsed)
             return maps
@@ -1100,57 +1581,64 @@ def run_hf_shard_distillation(
         t1_maps = _load_verified_teacher_maps(t1_specs, 1, t1_idxs)
         t2_maps = _load_verified_teacher_maps(t2_specs, 2, t2_idxs) if t2_specs else []
 
-        kept_rows: list[dict[str, Any]] = []
-        b3_dropped = 0
+        out_rows: list[dict[str, Any]] = []
+        b3_excluded = 0
+        kept_train = 0
         t1_ents: list[float] = []
         t2_ents: list[float] = []
 
         for i, row in enumerate(rows):
             row_out = dict(row)
+            row_out["raw_row_idx"] = i
             row_out["row_fp"] = row_input_fingerprint(row)
+            row_out["row_record_fp"] = row_record_fingerprint(row)
             tier = int(row.get("distill_tier", 1))
+
             if tier == 1:
                 per_m = [m[i] for m in t1_maps]
-                if (
-                    row.get("pillar") == "zero_ctx_short_k16"
-                    and not row.get("left")
-                    and not row.get("right")
-                    and int(row.get("label", 0)) >= 1
-                ):
-                    if not _passes_b3_dual_consensus(per_m, int(row["label"]), min_margin=b3_consensus_margin):
-                        b3_dropped += 1
-                        continue
-                combined = combine_ensemble_scores(per_m, teacher_weights, teacher_temps)
-                row_out["teacher_scores"] = combined
                 row_out["teacher_scores_per_model"] = per_m
-                t1_ents.append(_normalized_entropy(combined))
-                kept_rows.append(row_out)
+                if _is_b3_rescue_row(row) and not _passes_b3_dual_consensus(
+                    per_m, int(row["label"]), min_margin=b3_consensus_margin
+                ):
+                    row_out["exclude_from_train"] = True
+                    row_out["teacher_scores"] = None
+                    b3_excluded += 1
+                else:
+                    combined = combine_ensemble_scores(per_m, teacher_weights, teacher_temps)
+                    row_out["exclude_from_train"] = False
+                    row_out["teacher_scores"] = combined
+                    t1_ents.append(_normalized_entropy(combined))
+                    kept_train += 1
+                out_rows.append(row_out)
             elif tier == 2:
                 if not t2_maps:
                     raise RuntimeError(f"Tier-2 row at {shard_name}:{i} has no configured Tier-2 teachers.")
                 per_m2 = [m[i] for m in t2_maps]
                 combined2 = combine_ensemble_scores(per_m2, tier2_teacher_weights, tier2_teacher_temps)
+                row_out["exclude_from_train"] = False
                 row_out["teacher_scores"] = combined2
                 row_out["teacher_scores_per_model"] = per_m2
                 t2_ents.append(_normalized_entropy(combined2))
-                kept_rows.append(row_out)
+                kept_train += 1
+                out_rows.append(row_out)
             elif tier == 3:
+                row_out["exclude_from_train"] = False
                 row_out["teacher_scores"] = None
                 row_out["teacher_scores_per_model"] = None
-                kept_rows.append(row_out)
+                kept_train += 1
+                out_rows.append(row_out)
             else:
                 raise RuntimeError(f"Unexpected distill_tier={tier} at {shard_name}:{i}")
 
         t1_mean_e = sum(t1_ents) / max(1, len(t1_ents))
         t2_mean_e = sum(t2_ents) / max(1, len(t2_ents))
         print(
-            f"[distill-hf] {shard_name}: kept={len(kept_rows):,}/{len(rows):,} (b3_consensus_dropped={b3_dropped}) | "
+            f"[distill-hf] {shard_name}: total={len(out_rows):,} (train_kept={kept_train:,}, b3_excluded={b3_excluded}) | "
             f"mean_norm_entropy Tier1={t1_mean_e:.3f} Tier2={t2_mean_e:.3f}",
             flush=True,
         )
 
-        # Explicit schema guarantees zero pa.null() or 0-column crashes on all-Tier-3 or empty shards
-        tbl_out = pa.Table.from_pylist(kept_rows, schema=out_schema)
+        tbl_out = pa.Table.from_pylist(out_rows, schema=out_schema)
         new_meta = dict(tbl_out.schema.metadata or {})
         new_meta.update(
             {
@@ -1158,7 +1646,8 @@ def run_hf_shard_distillation(
                 b"distill_recipe_sha256": recipe_sha.encode("utf-8"),
                 b"scorer_version": SCORER_VERSION.encode("utf-8"),
                 b"expected_raw_rows": str(len(rows)).encode("utf-8"),
-                b"kept_rows": str(len(kept_rows)).encode("utf-8"),
+                b"kept_rows": str(kept_train).encode("utf-8"),
+                b"b3_excluded_rows": str(b3_excluded).encode("utf-8"),
             }
         )
         tbl_out = tbl_out.replace_schema_metadata(new_meta)
@@ -1168,11 +1657,27 @@ def run_hf_shard_distillation(
         pq.write_table(tbl_out, tmp_out, compression="zstd")
         tmp_out.replace(local_out)
 
+        # Self-verify immediately after writing before staging for upload!
+        ok_self, reason_self, _ = validate_distilled_shard(
+            local_out,
+            raw_rows=rows,
+            raw_shard_sha256=cur_sha,
+            distill_recipe_sha256=recipe_sha,
+            teacher_weights=teacher_weights,
+            teacher_temps=teacher_temps,
+            tier2_teacher_weights=tier2_teacher_weights,
+            tier2_teacher_temps=tier2_teacher_temps,
+            b3_consensus_margin=b3_consensus_margin,
+        )
+        if not ok_self:
+            raise RuntimeError(f"Self-validation failed on newly written {local_out}: {reason_self}")
+
         manifest_shards[shard_name] = {
             "raw_shard_sha256": cur_sha,
             "distilled_shard_sha256": file_sha256(local_out),
             "raw_rows": len(rows),
-            "kept_rows": len(kept_rows),
+            "kept_rows": kept_train,
+            "b3_excluded_rows": b3_excluded,
         }
         staged_distill.append(shard_name)
         completed_now.append(distill_rel)
@@ -1184,7 +1689,7 @@ def run_hf_shard_distillation(
                 distilled_dir,
                 "stage2_k16_distill",
                 staged_distill,
-                f"Add v4.2 SHA-verified 2-teacher distilled shards ({len(staged_distill)} shards)",
+                f"Add v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
             )
             staged_distill.clear()
 
@@ -1195,12 +1700,11 @@ def run_hf_shard_distillation(
             distilled_dir,
             "stage2_k16_distill",
             staged_distill,
-            f"Add final v4.2 SHA-verified 2-teacher distilled shards ({len(staged_distill)} shards)",
+            f"Add final v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
         )
         staged_distill.clear()
 
     all_raw_names = {Path(f).name for f in all_raw_shards}
-    # Prune any manifest keys not in current stage2_k16_raw/
     manifest_shards = {k: v for k, v in manifest_shards.items() if k in all_raw_names}
     complete = (
         (max_rows_per_shard == 0)
@@ -1212,6 +1716,8 @@ def run_hf_shard_distillation(
     manifest_obj = {
         "scorer_version": SCORER_VERSION,
         "distill_recipe_sha256": recipe_sha,
+        "teacher_revisions": {m: r for m, r in zip(teacher_models, t1_revs, strict=True)},
+        "tier2_teacher_revisions": {m: r for m, r in zip(tier2_teacher_models, t2_revs, strict=True)},
         "complete": complete,
         "total_raw_shards": len(all_raw_names),
         "verified_distilled_shards": len(manifest_shards),
@@ -1255,7 +1761,7 @@ def run_hf_shard_distillation(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Cross-shard v4.2 SHA-verified 2-teacher tiered LCP-exact distillation.")
+    ap = argparse.ArgumentParser(description="Cross-shard v4.3 1:1-bijection SHA+revision-verified 2-teacher distillation.")
     ap.add_argument("--hf-repo", type=str, required=True)
     ap.add_argument("--work-dir", type=Path, default=Path("/content/nazuna_distill_work"))
     ap.add_argument(
@@ -1263,6 +1769,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         nargs="+",
         default=["Qwen/Qwen2.5-14B", "llm-jp/llm-jp-3-13b"],
     )
+    ap.add_argument("--teacher-revisions", nargs="*", default=[])
     ap.add_argument("--teacher-weights", nargs="+", type=float, default=[0.5, 0.5])
     ap.add_argument("--teacher-temps", nargs="+", type=float, default=[1.5, 1.5])
     ap.add_argument(
@@ -1270,6 +1777,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         nargs="*",
         default=["Qwen/Qwen2.5-7B", "llm-jp/llm-jp-3-3.7b"],
     )
+    ap.add_argument("--tier2-teacher-revisions", nargs="*", default=[])
     ap.add_argument("--tier2-teacher-weights", nargs="*", type=float, default=[0.5, 0.5])
     ap.add_argument("--tier2-teacher-temps", nargs="*", type=float, default=[1.6, 1.6])
     ap.add_argument("--b3-consensus-margin", type=float, default=0.5)
@@ -1277,10 +1785,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--cu-budget-guard",
         type=float,
-        default=950.0,
-        help="Global cumulative CU ceiling across ALL 4 teachers combined (0 disables).",
+        default=900.0,
+        help="Global cumulative CU ceiling across ALL 4 teachers combined (0 disables; default 900 leaves 150 CU safety reserve under 2,000 CU).",
     )
-    ap.add_argument("--cu-per-hour", type=float, default=15.0)
+    ap.add_argument(
+        "--cu-per-hour",
+        type=float,
+        default=None,
+        help="Optional explicit CU/h (default auto-detects conservative GPU SKU rate; never under-bills faster GPUs).",
+    )
+    ap.add_argument(
+        "--cu-ledger-backup-path",
+        type=Path,
+        default=None,
+        help="Optional persistent Google Drive path mirrored on every 60-second CU heartbeat.",
+    )
     ap.add_argument("--combine-only", action="store_true")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-seq-len", type=int, default=192)
@@ -1308,9 +1827,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         hf_repo=args.hf_repo,
         work_dir=args.work_dir,
         teacher_models=args.teacher_models,
+        teacher_revisions=args.teacher_revisions,
         teacher_weights=args.teacher_weights,
         teacher_temps=args.teacher_temps,
         tier2_teacher_models=args.tier2_teacher_models,
+        tier2_teacher_revisions=args.tier2_teacher_revisions,
         tier2_teacher_weights=args.tier2_teacher_weights,
         tier2_teacher_temps=args.tier2_teacher_temps,
         batch_size=args.batch_size,
@@ -1324,6 +1845,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         upload_every_shards=args.upload_every_shards,
         cu_budget_guard=args.cu_budget_guard,
         cu_per_hour=args.cu_per_hour,
+        cu_ledger_backup_path=args.cu_ledger_backup_path,
         combine_only=args.combine_only,
         evict_teacher_cache=not args.no_evict_teacher_cache,
     )
