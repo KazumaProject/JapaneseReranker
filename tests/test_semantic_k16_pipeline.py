@@ -1488,3 +1488,336 @@ def test_v43_exact_mcnemar_and_statistical_official_holdout_gates() -> None:
     assert hold_sig["passed"], f"Expected significant holdout gain to pass, got: {hold_sig['failures']}"
 
 
+def test_v44_stage1_5_missing_gate_blocks_stage2_and_blocks_production_release(tmp_path: Path) -> None:
+    """Directly reproduces external reviewer's Stage 1.5 gate bypass findings on b785cd3:
+    1) STAGE1_5_DONE without stage1_5_gate.json MUST block Stage 2 resume.
+    2) evaluate_release_decision(stage1_5_gate=None, ...) MUST block BOTH staging & production release
+       even when every other gate passes.
+    """
+    from python.eval.release_gate import evaluate_release_decision
+    from python.train.run_semantic_k16_train import verify_stage1_5_resume_gate
+
+    s15_out = tmp_path / "stage1_5_ckpt"
+    s15_out.mkdir()
+    (s15_out / "STAGE1_5_DONE").write_text("ok\n", encoding="utf-8")
+
+    # 1a) STAGE1_5_DONE present WITHOUT stage1_5_gate.json -> MUST FAIL BEFORE STAGE 2!
+    with pytest.raises(RuntimeError, match="MISSING"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1b) Corrupted stage1_5_gate.json -> MUST FAIL!
+    (s15_out / "stage1_5_gate.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupted"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1c) Missing k16/k5 payload -> MUST FAIL!
+    (s15_out / "stage1_5_gate.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing required k16/k5"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1d) Valid structure but passed=False (or non-bool truthy "true") -> MUST FAIL!
+    (s15_out / "stage1_5_gate.json").write_text(
+        json.dumps({"passed": "true", "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="has passed="):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1e) Valid passed=True but SELECTED_CKPT missing -> MUST FAIL!
+    (s15_out / "stage1_5_gate.json").write_text(
+        json.dumps({"passed": True, "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="SELECTED_CKPT"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1f) SELECTED_CKPT mismatches evaluated_checkpoint -> MUST FAIL!
+    other_ckpt = s15_out / "best"
+    other_ckpt.mkdir()
+    (other_ckpt / "config.json").write_text("{}", encoding="utf-8")
+    (other_ckpt / "model.safetensors").write_bytes(b"weights")
+    (s15_out / "SELECTED_CKPT").write_text(str(other_ckpt) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="evaluated_checkpoint"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1g) Missing evaluated_checkpoint or blank SELECTED_CKPT or path outside s15_out -> MUST FAIL!
+    (s15_out / "stage1_5_gate.json").write_text(
+        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="evaluated_checkpoint"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    outside_dir = tmp_path / "outside_ckpt"
+    outside_dir.mkdir()
+    (outside_dir / "config.json").write_text("{}", encoding="utf-8")
+    (outside_dir / "model.safetensors").write_bytes(b"weights")
+    (s15_out / "stage1_5_gate.json").write_text(
+        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}, "evaluated_checkpoint": str(outside_dir)}),
+        encoding="utf-8",
+    )
+    (s15_out / "SELECTED_CKPT").write_text(str(outside_dir) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="points outside"):
+        verify_stage1_5_resume_gate(s15_out)
+
+    # 1h) Matching SELECTED_CKPT + config.json + model.safetensors + passed=True + empty failures -> PASSES!
+    (s15_out / "stage1_5_gate.json").write_text(
+        json.dumps({"passed": True, "failures": [], "k16": {}, "k5": {}, "evaluated_checkpoint": str(s15_out)}),
+        encoding="utf-8",
+    )
+    (s15_out / "config.json").write_text("{}", encoding="utf-8")
+    (s15_out / "model.safetensors").write_bytes(b"weights")
+    (s15_out / "SELECTED_CKPT").write_text(str(s15_out) + "\n", encoding="utf-8")
+    rep, init_dir = verify_stage1_5_resume_gate(s15_out)
+    assert rep["passed"] is True and init_dir == s15_out
+
+    # 1i) Stage 3 resume fail-closed verification (missing weights / tampered report / valid report)
+    from python.train.run_semantic_k16_train import verify_stage3_resume_gate
+
+    s3_dir = tmp_path / "wise_ft_merged"
+    s3_dir.mkdir()
+    (s3_dir / "STAGE3_DONE").write_text("ok\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="MISSING"):
+        verify_stage3_resume_gate(s3_dir)
+    (s3_dir / "wise_ft_sweep_report.json").write_text(json.dumps({"gate_passed": True}), encoding="utf-8")
+    (s3_dir / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        verify_stage3_resume_gate(s3_dir)
+    (s3_dir / "model.safetensors").write_bytes(b"weights")
+    with pytest.raises(RuntimeError, match="strict integrity check"):
+        verify_stage3_resume_gate(s3_dir)
+    (s3_dir / "wise_ft_sweep_report.json").write_text(
+        json.dumps({"gate_passed": True, "eligible_count": 2, "selected": {"eligible": True}}),
+        encoding="utf-8",
+    )
+    w_rep, w_ok = verify_stage3_resume_gate(s3_dir)
+    assert w_ok is True and w_rep["eligible_count"] == 2
+
+    # 2) evaluate_release_decision with stage1_5_gate=None MUST BLOCK BOTH staging & production
+    #    even when wise_ft, holdout, official, gguf, and pixel ALL pass!
+    dec_missing_s15 = evaluate_release_decision(
+        stage1_5_gate=None,
+        wise_ft_gate_passed=True,
+        holdout_gate={"passed": True},
+        official_gate={"passed": True, "status": "PASSED"},
+        gguf_gate={"passed": True, "status": "PASSED"},
+        pixel_gate={"passed": True, "status": "PASSED"},
+    )
+    assert not dec_missing_s15["staging_upload_allowed"]
+    assert not dec_missing_s15["production_release_allowed"]
+    assert "stage1_5_gate_missing" in dec_missing_s15["staging_blockers"]
+    assert "stage1_5_gate_missing" in dec_missing_s15["production_blockers"]
+
+    # 2b) Non-bool truthy passed="yes" OR contradictory passed=True with non-empty failures must fail closed
+    for bad_s15 in ({"passed": "yes"}, {"passed": True, "failures": ["some_failure"]}):
+        dec_bad = evaluate_release_decision(
+            stage1_5_gate=bad_s15,
+            wise_ft_gate_passed=True,
+            holdout_gate={"passed": True},
+            official_gate={"passed": True, "status": "PASSED"},
+            gguf_gate={"passed": True, "status": "PASSED"},
+            pixel_gate={"passed": True, "status": "PASSED"},
+        )
+        assert not dec_bad["production_release_allowed"]
+        assert "stage1_5_gate_failed" in dec_bad["production_blockers"]
+
+    # 2c) Standalone release_gate JSON loaders handle corrupt JSON cleanly without crashing
+    from python.eval.release_gate import _load_validated_stage1_5_gate_json, _load_validated_wise_ft_report_json
+
+    corrupt_fp = tmp_path / "corrupt_gate.json"
+    corrupt_fp.write_text("{bad json", encoding="utf-8")
+    s15_c, err_s15_c = _load_validated_stage1_5_gate_json(corrupt_fp)
+    assert err_s15_c == "corrupt_json" and s15_c is not None and s15_c["passed"] is False
+    w_c, err_w_c = _load_validated_wise_ft_report_json(corrupt_fp)
+    assert w_c is False and err_w_c is not None and "corrupt_json" in err_w_c
+
+
+def test_v44_wall_clock_cu_watchdog_interrupts_blocking_load_stage3_and_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Proves continuous WallClockCUWatchdog enforces 2,000 CU hard ceiling DURING blocking
+    Stage 3/4 evals, third-party `except Exception:` retry loops, subprocesses, and teacher loads."""
+    import sys
+    import time
+
+    import python.train.distill_hf_shards as dmod
+    from python.train.run_semantic_k16_train import TrainingCUBudgetTracker, _run_stream_cmd
+    from python.utils.colab_cu import CUBudgetExceededError, WallClockCUWatchdog
+
+    # 1) Blocking Stage 3 call wrapped in third-party `except Exception` retry loop MUST abort in <1.5s!
+    ledger_s3 = tmp_path / "train_watchdog_s3.json"
+    tr = TrainingCUBudgetTracker(
+        ledger_s3,
+        budget_cu=380.0,
+        cu_per_hour=3600.0,  # 1.0 CU per second for fast deterministic test
+        external_project_spent_cu=1999.90,
+        project_total_ceiling_cu=2000.0,
+    )
+    wd = WallClockCUWatchdog(
+        on_tick=lambda ph, dt: tr.charge_wall_clock(ph, dt, shutdown_reserve_cu=0.0),
+        initial_phase="stage3_wise_ft",
+        interval_sec=0.05,
+    )
+    swallowed_by_third_party = False
+    t0 = time.monotonic()
+    with pytest.raises(CUBudgetExceededError, match="GLOBAL 2,000 CU watchdog"):
+        with wd:
+            with wd.phase("stage3_wise_ft"):
+                try:
+                    time.sleep(5.0)
+                except Exception:
+                    swallowed_by_third_party = True
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"Watchdog failed to interrupt blocking Stage 3 call promptly: {elapsed:.2f}s"
+    assert not swallowed_by_third_party, "CUBudgetAbortSignal must NOT be swallowable by `except Exception`!"
+    saved = json.loads(ledger_s3.read_text(encoding="utf-8"))
+    assert "stage3_wise_ft" in saved["spent_by_stage"] and saved["spent_by_stage"]["stage3_wise_ft"] > 0.0
+
+    # 2) Child subprocess (e.g. llama.cpp cmake / export_nazuna.sh) MUST be killed immediately on breach!
+    ledger_sub = tmp_path / "train_watchdog_sub.json"
+    tr_sub = TrainingCUBudgetTracker(
+        ledger_sub,
+        budget_cu=0.10,
+        cu_per_hour=3600.0,
+        external_project_spent_cu=0.0,
+        project_total_ceiling_cu=2000.0,
+    )
+    wd_sub = WallClockCUWatchdog(
+        on_tick=lambda ph, dt: tr_sub.charge_wall_clock(ph, dt, shutdown_reserve_cu=0.0),
+        initial_phase="stage4_gguf_export",
+        interval_sec=0.05,
+    )
+    t_sub = time.monotonic()
+    with pytest.raises(CUBudgetExceededError):
+        with wd_sub:
+            _run_stream_cmd([sys.executable, "-c", "import time; time.sleep(10.0)"], watchdog=wd_sub)
+    assert (time.monotonic() - t_sub) < 1.5, "Watchdog failed to kill long-running child subprocess promptly!"
+
+    # 3) Distillation teacher model load (_load_teacher) MUST be interrupted mid-load & backup Drive ledger saved!
+    raw_dir = tmp_path / "fake_hf_wd" / "stage2_k16_raw"
+    raw_dir.mkdir(parents=True)
+    raw_shard = raw_dir / "shard_000.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "style": "",
+                    "left": "赤い",
+                    "right": "を食べる",
+                    "reading": "りんご",
+                    "candidates": ["林檎", "りんご"],
+                    "label": 0,
+                    "viterbi_costs": [1000.0, 1500.0],
+                    "pillar": "general_k16",
+                    "distill_tier": 1,
+                    "is_noisy": False,
+                    "style_alt_indices": [],
+                    "teacher_tier_weight": 1.0,
+                }
+            ]
+        ),
+        raw_shard,
+    )
+
+    class _FakeApiWd:
+        def list_repo_files(self, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            return ["stage2_k16_raw/shard_000.parquet"]
+
+    scored_called = False
+
+    def _hanging_load_teacher(model_id: str, device: torch.device, dtype: torch.dtype, *, revision: str):
+        time.sleep(5.0)
+        return object(), object()
+
+    def _unexpected_score(*args, **kwargs):
+        nonlocal scored_called
+        scored_called = True
+        return [[-0.5, -1.5]]
+
+    monkeypatch.setattr(dmod, "HfApi", _FakeApiWd)
+    monkeypatch.setattr(dmod, "hf_hub_download", lambda **kwargs: str(raw_shard))
+    monkeypatch.setattr(dmod, "_load_teacher", _hanging_load_teacher)
+    monkeypatch.setattr(dmod, "score_candidates_lcp_prefix_shared", _unexpected_score)
+
+    t1_dir = tmp_path / "t1_wd_dir"
+    t1_dir.mkdir()
+    drive_backup = tmp_path / "drive_wd_backup.json"
+    t_dist = time.monotonic()
+    with pytest.raises(CUBudgetExceededError, match="watchdog tripped in teacher_load"):
+        dmod.run_hf_shard_distillation(
+            hf_repo="dummy/repo",
+            work_dir=tmp_path / "wd_distill_work",
+            teacher_models=[str(t1_dir)],
+            teacher_weights=[1.0],
+            teacher_temps=[1.5],
+            tier2_teacher_models=[],
+            tier2_teacher_weights=[],
+            tier2_teacher_temps=[],
+            device_name="cpu",
+            dry_run_no_upload=True,
+            cu_budget_guard=0.10,
+            cu_per_hour=3600.0,
+            cu_ledger_backup_path=drive_backup,
+            evict_teacher_cache=False,
+            watchdog_interval_sec=0.05,
+        )
+    assert (time.monotonic() - t_dist) < 1.5, "Watchdog failed to interrupt hanging _load_teacher promptly!"
+    assert not scored_called
+    assert drive_backup.is_file()
+    b_data = json.loads(drive_backup.read_text(encoding="utf-8"))
+    assert "teacher_load" in b_data["spent_cu_by_slug"] and b_data["spent_cu_by_slug"]["teacher_load"] > 0.0
+
+    # 4) Zero double-counting when watchdog is attached to make_step_cb
+    ledger_nodup = tmp_path / "train_nodup.json"
+    tr_nodup = TrainingCUBudgetTracker(ledger_nodup, budget_cu=100.0, cu_per_hour=3600.0)
+    wd_nodup = WallClockCUWatchdog(
+        on_tick=lambda ph, dt: tr_nodup.charge_wall_clock(ph, dt, shutdown_reserve_cu=0.0),
+        initial_phase="stage2",
+        interval_sec=0.05,
+        enable_signal_interrupt=False,
+    )
+    cb = tr_nodup.make_step_cb("stage2", start_step=0, watchdog=wd_nodup)
+    t_nd = time.monotonic()
+    with wd_nodup:
+        time.sleep(0.15)
+        cb(10, 1000, 0.15)
+        time.sleep(0.15)
+        cb(20, 1000, 0.15)
+    real_wall_cu = time.monotonic() - t_nd  # since 3600 CU/h == 1.0 CU/s
+    # Must match actual wall time (~0.30 CU), NEVER double-counted (~0.60 CU)!
+    assert abs(tr_nodup.total_spent_cu() - real_wall_cu) < 0.08
+
+    # 5) Round #9 CRITICAL #1 regression: final-tick breach & enable_signal_interrupt=False breach
+    #    MUST NEVER be silently swallowed by WallClockCUWatchdog.__exit__!
+    ledger_exit = tmp_path / "train_exit_breach.json"
+    tr_exit = TrainingCUBudgetTracker(ledger_exit, budget_cu=0.05, cu_per_hour=3600.0)
+    wd_exit = WallClockCUWatchdog(
+        on_tick=lambda ph, dt: tr_exit.charge_wall_clock(ph, dt, shutdown_reserve_cu=0.0),
+        initial_phase="stage4_holdout",
+        interval_sec=60.0,  # Won't fire background tick during 100ms sleep; final stop() tick catches breach!
+        enable_signal_interrupt=False,
+    )
+    with pytest.raises(CUBudgetExceededError, match="stage4_holdout"):
+        with wd_exit:
+            time.sleep(0.10)
+
+    # 6) Round #9 HIGH #3 regression: watchdog stays alive after first breach & keeps updating ledger / re-signaling
+    ticks_after_breach = 0
+    def _counting_breach_tick(_ph: str, _dt: float) -> str:
+        nonlocal ticks_after_breach
+        ticks_after_breach += 1
+        return "synthetic_breach"
+
+    wd_persist = WallClockCUWatchdog(
+        on_tick=_counting_breach_tick,
+        initial_phase="stage3_wise_ft",
+        interval_sec=0.03,
+        enable_signal_interrupt=False,
+    )
+    with pytest.raises(CUBudgetExceededError, match="synthetic_breach"):
+        with wd_persist:
+            time.sleep(0.15)
+    assert ticks_after_breach >= 3, f"Watchdog exited after first breach instead of continuing ticks ({ticks_after_breach})"
+
+
+

@@ -38,6 +38,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -50,7 +51,12 @@ from huggingface_hub import CommitOperationDelete, HfApi, hf_hub_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from python.train.precompute_teacher import score_candidates_lcp_prefix_shared
-from python.utils.colab_cu import resolve_cu_per_hour
+from python.utils.colab_cu import (
+    CUBudgetExceededError,
+    WallClockCUWatchdog,
+    compute_shutdown_reserve_cu,
+    resolve_cu_per_hour,
+)
 from python.utils.device import get_default_dtype, select_device
 
 SCORER_VERSION = "lcp_v4_3"
@@ -58,6 +64,7 @@ DISTILL_MANIFEST_REL = "stage2_k16_distill/DISTILL_MANIFEST.json"
 CU_LEDGER_REL = "stage2_k16_scores/cu_ledger.json"
 CU_HEARTBEAT_SEC = 60.0
 HF_LEDGER_FLUSH_SEC = 600.0
+PROJECT_TOTAL_CU_CEILING = 2000.0
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -688,7 +695,7 @@ def validate_distilled_shard(
 
 
 class GlobalDistillCUBudgetTracker:
-    """Enforces a SINGLE global cumulative CU ceiling across ALL 4 teachers with 60s Drive heartbeat."""
+    """Thread-safe tracker enforcing a SINGLE global cumulative CU ceiling across ALL 4 teachers + 2,000 CU hard cap."""
 
     def __init__(
         self,
@@ -699,8 +706,11 @@ class GlobalDistillCUBudgetTracker:
         ledger_path: Path,
         backup_ledger_path: Path | None = None,
         remote_ledger_data: Mapping[str, Any] | None = None,
+        project_total_ceiling_cu: float = PROJECT_TOTAL_CU_CEILING,
     ) -> None:
+        self._lock = threading.RLock()
         self.total_budget_cu = float(total_budget_cu)
+        self.project_total_ceiling_cu = float(project_total_ceiling_cu)
         self.cu_per_hour = float(cu_per_hour)
         self.ledger_path = ledger_path
         self.backup_ledger_path = backup_ledger_path
@@ -710,6 +720,12 @@ class GlobalDistillCUBudgetTracker:
         self.measured_rate_by_slug: dict[str, float] = {}
         self.measured_rows_per_cu_by_slug: dict[str, float] = {}
         self._load_and_merge_ledgers(remote_ledger_data)
+
+    def set_remaining_rows(self, remaining_rows_by_slug: Mapping[str, int]) -> None:
+        with self._lock:
+            for slug, rem in remaining_rows_by_slug.items():
+                self.remaining_rows[str(slug)] = max(0, int(rem))
+            self.save_ledger()
 
     def _merge_ledger_dict(self, data: Mapping[str, Any], *, source: str) -> None:
         if not isinstance(data, Mapping):
@@ -764,35 +780,70 @@ class GlobalDistillCUBudgetTracker:
                 self._merge_ledger_dict(local_data, source=str(candidate))
 
     def save_ledger(self) -> None:
-        payload = {
-            "total_budget_cu": self.total_budget_cu,
-            "cu_per_hour": self.cu_per_hour,
-            "spent_cu_total": round(self.total_spent_cu(), 4),
-            "spent_cu_by_slug": {k: round(v, 4) for k, v in sorted(self.spent_cu_by_slug.items())},
-            "measured_rate_by_slug": {k: round(v, 4) for k, v in sorted(self.measured_rate_by_slug.items())},
-            "measured_rows_per_cu_by_slug": {
-                k: round(v, 4) for k, v in sorted(self.measured_rows_per_cu_by_slug.items())
-            },
-            "remaining_rows_by_slug": dict(sorted(self.remaining_rows.items())),
-        }
-        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        for target in (self.ledger_path, self.backup_ledger_path):
-            if target is None:
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".json.tmp")
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(target)
+        with self._lock:
+            payload = {
+                "total_budget_cu": self.total_budget_cu,
+                "project_total_ceiling_cu": self.project_total_ceiling_cu,
+                "cu_per_hour": self.cu_per_hour,
+                "spent_cu_total": round(sum(self.spent_cu_by_slug.values()), 4),
+                "spent_cu_by_slug": {k: round(v, 4) for k, v in sorted(self.spent_cu_by_slug.items())},
+                "measured_rate_by_slug": {k: round(v, 4) for k, v in sorted(self.measured_rate_by_slug.items())},
+                "measured_rows_per_cu_by_slug": {
+                    k: round(v, 4) for k, v in sorted(self.measured_rows_per_cu_by_slug.items())
+                },
+                "remaining_rows_by_slug": dict(sorted(self.remaining_rows.items())),
+            }
+            text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            for target in (self.ledger_path, self.backup_ledger_path):
+                if target is None:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_suffix(".json.tmp")
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(target)
 
     def total_spent_cu(self) -> float:
-        return sum(self.spent_cu_by_slug.values())
+        with self._lock:
+            return sum(self.spent_cu_by_slug.values())
+
+    def charge_wall_clock(
+        self,
+        phase_name: str,
+        elapsed_sec: float,
+        *,
+        shutdown_reserve_cu: float = 0.0,
+    ) -> str | None:
+        """Called every <=60s by WallClockCUWatchdog across downloads, model loads, scoring, uploads & combine."""
+        with self._lock:
+            cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
+            if cu > 0.0 or phase_name not in self.spent_cu_by_slug:
+                self.spent_cu_by_slug[phase_name] = self.spent_cu_by_slug.get(phase_name, 0.0) + cu
+            self.save_ledger()
+            spent_total = sum(self.spent_cu_by_slug.values())
+            reserve = max(0.0, float(shutdown_reserve_cu))
+            if self.total_budget_cu > 0.0:
+                eff_lim = max(0.0, self.total_budget_cu - reserve)
+                if spent_total > eff_lim:
+                    return (
+                        f"GLOBAL distillation CU watchdog tripped in {phase_name}: actual spent {spent_total:.2f} CU > "
+                        f"effective limit {eff_lim:.2f} CU (budget={self.total_budget_cu:.1f}, reserve={reserve:.2f})."
+                    )
+            if self.project_total_ceiling_cu > 0.0:
+                eff_proj = max(0.0, self.project_total_ceiling_cu - reserve)
+                if spent_total > eff_proj:
+                    return (
+                        f"GLOBAL 2,000 CU project watchdog tripped in {phase_name}: actual spent {spent_total:.2f} CU > "
+                        f"effective ceiling {eff_proj:.2f} CU (limit={self.project_total_ceiling_cu:.1f}, reserve={reserve:.2f})."
+                    )
+            return None
 
     def record_overhead(self, elapsed_sec: float) -> None:
         if elapsed_sec <= 0.0:
             return
-        cu = (elapsed_sec / 3600.0) * self.cu_per_hour
-        self.spent_cu_by_slug["session_overhead"] = self.spent_cu_by_slug.get("session_overhead", 0.0) + cu
-        self.save_ledger()
+        with self._lock:
+            cu = (elapsed_sec / 3600.0) * self.cu_per_hour
+            self.spent_cu_by_slug["session_overhead"] = self.spent_cu_by_slug.get("session_overhead", 0.0) + cu
+            self.save_ledger()
 
     def _estimate_rows_per_cu_for_slug(self, slug: str) -> float:
         if slug in self.measured_rows_per_cu_by_slug and self.measured_rows_per_cu_by_slug[slug] > 0.0:
@@ -818,23 +869,32 @@ class GlobalDistillCUBudgetTracker:
         rows_scored: int,
         elapsed_sec: float,
         record_only: bool = False,
+        watchdog: WallClockCUWatchdog | None = None,
     ) -> dict[str, float]:
-        """Record fine-grained heartbeat (<=60s) or shard progress & enforce global 4-teacher ceiling."""
-        delta_cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
-        self.spent_cu_by_slug[slug] = self.spent_cu_by_slug.get(slug, 0.0) + delta_cu
-        self.remaining_rows[slug] = max(0, self.remaining_rows.get(slug, 0) - int(rows_scored))
-        if rows_scored > 0 and elapsed_sec > 0.0:
-            rate = rows_scored / elapsed_sec
-            prev = self.measured_rate_by_slug.get(slug)
-            self.measured_rate_by_slug[slug] = rate if prev is None else (0.7 * prev + 0.3 * rate)
-            if delta_cu > 0.0:
-                rpc = rows_scored / delta_cu
-                prev_rpc = self.measured_rows_per_cu_by_slug.get(slug)
-                self.measured_rows_per_cu_by_slug[slug] = rpc if prev_rpc is None else (0.7 * prev_rpc + 0.3 * rpc)
-        self.save_ledger()
+        """Record fine-grained heartbeat (<=60s) or shard progress & enforce global 4-teacher ceiling.
+
+        When ``watchdog`` is attached, wall-clock CU is flushed solely via ``watchdog`` (zero double-counting).
+        """
+        if watchdog is not None:
+            watchdog.flush(raise_on_breach=not record_only)
+        with self._lock:
+            delta_cu = (max(elapsed_sec, 0.0) / 3600.0) * self.cu_per_hour
+            if watchdog is None:
+                self.spent_cu_by_slug[slug] = self.spent_cu_by_slug.get(slug, 0.0) + delta_cu
+            self.remaining_rows[slug] = max(0, self.remaining_rows.get(slug, 0) - int(rows_scored))
+            if rows_scored > 0 and elapsed_sec > 0.0:
+                rate = rows_scored / elapsed_sec
+                prev = self.measured_rate_by_slug.get(slug)
+                self.measured_rate_by_slug[slug] = rate if prev is None else (0.7 * prev + 0.3 * rate)
+                if delta_cu > 0.0:
+                    rpc = rows_scored / delta_cu
+                    prev_rpc = self.measured_rows_per_cu_by_slug.get(slug)
+                    self.measured_rows_per_cu_by_slug[slug] = rpc if prev_rpc is None else (0.7 * prev_rpc + 0.3 * rpc)
+            self.save_ledger()
+            spent_now = sum(self.spent_cu_by_slug.values())
         if record_only:
             return {
-                "spent_total_cu": round(self.total_spent_cu(), 2),
+                "spent_total_cu": round(spent_now, 2),
                 "budget_limit_cu": round(self.total_budget_cu, 2),
             }
         return self.check_budget(active_slug=slug)
@@ -850,27 +910,28 @@ class GlobalDistillCUBudgetTracker:
         return self.record_progress_and_check(slug=slug, rows_scored=rows_scored, elapsed_sec=elapsed_sec)
 
     def check_budget(self, *, active_slug: str | None = None) -> dict[str, float]:
-        spent_total = self.total_spent_cu()
-        rem_active = 0.0
-        rem_others = 0.0
-        for slug, rem_rows in self.remaining_rows.items():
-            if rem_rows <= 0:
-                continue
-            rpc = max(self._estimate_rows_per_cu_for_slug(slug), 1e-6)
-            est_cu = rem_rows / rpc
-            if slug == active_slug:
-                rem_active += est_cu
-            else:
-                rem_others += est_cu
+        with self._lock:
+            spent_total = sum(self.spent_cu_by_slug.values())
+            rem_active = 0.0
+            rem_others = 0.0
+            for slug, rem_rows in self.remaining_rows.items():
+                if rem_rows <= 0:
+                    continue
+                rpc = max(self._estimate_rows_per_cu_for_slug(slug), 1e-6)
+                est_cu = rem_rows / rpc
+                if slug == active_slug:
+                    rem_active += est_cu
+                else:
+                    rem_others += est_cu
 
-        projected_total = spent_total + rem_active + rem_others
-        summary = {
-            "spent_total_cu": round(spent_total, 2),
-            "remaining_active_cu": round(rem_active, 2),
-            "remaining_other_teachers_cu": round(rem_others, 2),
-            "projected_total_all_teachers_cu": round(projected_total, 2),
-            "budget_limit_cu": round(self.total_budget_cu, 2),
-        }
+            projected_total = spent_total + rem_active + rem_others
+            summary = {
+                "spent_total_cu": round(spent_total, 2),
+                "remaining_active_cu": round(rem_active, 2),
+                "remaining_other_teachers_cu": round(rem_others, 2),
+                "projected_total_all_teachers_cu": round(projected_total, 2),
+                "budget_limit_cu": round(self.total_budget_cu, 2),
+            }
         print(
             f"[cu-budget] ALL-TEACHERS ({self.cu_per_hour:.1f} CU/h): spent={summary['spent_total_cu']:.2f} + "
             f"cur_rem={summary['remaining_active_cu']:.2f} + "
@@ -881,17 +942,22 @@ class GlobalDistillCUBudgetTracker:
         )
         if self.total_budget_cu > 0.0:
             if spent_total > self.total_budget_cu:
-                raise RuntimeError(
+                raise CUBudgetExceededError(
                     f"GLOBAL distillation CU budget exceeded (actual spent {spent_total:.2f} CU > "
                     f"limit {self.total_budget_cu:.1f} CU across all 4 teachers). Aborting cleanly."
                 )
             if projected_total > self.total_budget_cu:
-                raise RuntimeError(
+                raise CUBudgetExceededError(
                     f"GLOBAL distillation CU budget guard tripped across ALL teachers: "
                     f"spent={spent_total:.2f} + cur_rem={rem_active:.2f} + other_rem={rem_others:.2f} = "
                     f"projected {projected_total:.2f} CU > limit {self.total_budget_cu:.1f} CU. "
                     f"Check batch_size/FlashAttention-2 before continuing."
                 )
+        if self.project_total_ceiling_cu > 0.0 and projected_total > self.project_total_ceiling_cu:
+            raise CUBudgetExceededError(
+                f"GLOBAL 2,000 CU project ceiling tripped in distillation: "
+                f"projected {projected_total:.2f} CU > {self.project_total_ceiling_cu:.1f} CU."
+            )
         return summary
 
 
@@ -1075,6 +1141,7 @@ def _run_single_teacher_pass(
     upload_cu_ledger: Callable[[str], None],
     evict_teacher_cache: bool,
     heartbeat_sec: float = CU_HEARTBEAT_SEC,
+    watchdog: WallClockCUWatchdog | None = None,
 ) -> None:
     """Isolated function scope guaranteeing 100% GC release of teacher GPU weights before returning."""
     cu_tracker.check_budget(active_slug=slug)
@@ -1098,6 +1165,7 @@ def _run_single_teacher_pass(
             rows_scored=rows_delta,
             elapsed_sec=elapsed_delta,
             record_only=record_only,
+            watchdog=watchdog,
         )
         now_t = time.monotonic()
         if not record_only and not dry_run_no_upload and (now_t - last_hf_ledger_ts) >= HF_LEDGER_FLUSH_SEC:
@@ -1111,28 +1179,50 @@ def _run_single_teacher_pass(
                 )
 
     try:
-        t_load = time.monotonic()
-        model, tokenizer = _load_teacher(model_id, device, dtype, revision=model_rev)
-        cu_tracker.record_overhead(time.monotonic() - t_load)
+        if watchdog is not None:
+            with watchdog.phase("teacher_load"):
+                model, tokenizer = _load_teacher(model_id, device, dtype, revision=model_rev)
+        else:
+            t_load = time.monotonic()
+            model, tokenizer = _load_teacher(model_id, device, dtype, revision=model_rev)
+            cu_tracker.record_overhead(time.monotonic() - t_load)
 
         for raw_rel, target_idxs in need_shards:
+            if watchdog is not None:
+                watchdog.raise_if_breached()
             shard_name = Path(raw_rel).name
             cur_sha = raw_shas[raw_rel]
             rows = load_shard_rows(raw_rel)
             row_fps = {i: row_input_fingerprint(rows[i]) for i in target_idxs}
-            scored, _rate, _elapsed_s = _score_rows_with_loaded_teacher(
-                model,
-                tokenizer,
-                rows,
-                target_idxs,
-                model_label=f"{model_id}@{model_rev[:8]} [{shard_name}]",
-                device=device,
-                dtype=dtype,
-                batch_size=batch_size,
-                max_seq_len=max_seq_len,
-                progress_cb=_on_heartbeat,
-                heartbeat_sec=heartbeat_sec,
-            )
+            if watchdog is not None:
+                with watchdog.phase(slug):
+                    scored, _rate, _elapsed_s = _score_rows_with_loaded_teacher(
+                        model,
+                        tokenizer,
+                        rows,
+                        target_idxs,
+                        model_label=f"{model_id}@{model_rev[:8]} [{shard_name}]",
+                        device=device,
+                        dtype=dtype,
+                        batch_size=batch_size,
+                        max_seq_len=max_seq_len,
+                        progress_cb=_on_heartbeat,
+                        heartbeat_sec=heartbeat_sec,
+                    )
+            else:
+                scored, _rate, _elapsed_s = _score_rows_with_loaded_teacher(
+                    model,
+                    tokenizer,
+                    rows,
+                    target_idxs,
+                    model_label=f"{model_id}@{model_rev[:8]} [{shard_name}]",
+                    device=device,
+                    dtype=dtype,
+                    batch_size=batch_size,
+                    max_seq_len=max_seq_len,
+                    progress_cb=_on_heartbeat,
+                    heartbeat_sec=heartbeat_sec,
+                )
             _write_score_shard(
                 local_slug_dir / shard_name,
                 scored,
@@ -1147,51 +1237,72 @@ def _run_single_teacher_pass(
             staged_uploads.append(shard_name)
 
             if not dry_run_no_upload and len(staged_uploads) >= max(1, upload_every_shards):
-                t_up = time.monotonic()
-                _flush_batch_to_hf(
-                    api,
-                    hf_repo,
-                    local_slug_dir,
-                    repo_slug_dir,
-                    staged_uploads,
-                    f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards)",
-                )
-                for sname in staged_uploads:
-                    repo_files.add(f"{repo_slug_dir}/{sname}")
-                staged_uploads.clear()
-                cu_tracker.record_overhead(time.monotonic() - t_up)
-                upload_cu_ledger(f"Update distillation CU ledger after {slug}")
-                last_hf_ledger_ts = time.monotonic()
+                if watchdog is not None:
+                    with watchdog.phase("hf_upload"):
+                        _flush_batch_to_hf(
+                            api,
+                            hf_repo,
+                            local_slug_dir,
+                            repo_slug_dir,
+                            staged_uploads,
+                            f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards)",
+                        )
+                        for sname in staged_uploads:
+                            repo_files.add(f"{repo_slug_dir}/{sname}")
+                        staged_uploads.clear()
+                        upload_cu_ledger(f"Update distillation CU ledger after {slug}")
+                        last_hf_ledger_ts = time.monotonic()
+                else:
+                    t_up = time.monotonic()
+                    _flush_batch_to_hf(
+                        api,
+                        hf_repo,
+                        local_slug_dir,
+                        repo_slug_dir,
+                        staged_uploads,
+                        f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards)",
+                    )
+                    for sname in staged_uploads:
+                        repo_files.add(f"{repo_slug_dir}/{sname}")
+                    staged_uploads.clear()
+                    cu_tracker.record_overhead(time.monotonic() - t_up)
+                    upload_cu_ledger(f"Update distillation CU ledger after {slug}")
+                    last_hf_ledger_ts = time.monotonic()
 
         teacher_succeeded = True
     finally:
-        # 1. Flush any paid scores + ledger BEFORE unloading/re-raising!
-        if not dry_run_no_upload and staged_uploads:
-            try:
-                _flush_batch_to_hf(
-                    api,
-                    hf_repo,
-                    local_slug_dir,
-                    repo_slug_dir,
-                    staged_uploads,
-                    f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards, flush-on-exit)",
-                )
-                for sname in staged_uploads:
-                    repo_files.add(f"{repo_slug_dir}/{sname}")
-                staged_uploads.clear()
-            except Exception as flush_exc:
-                print(f"[distill-hf] WARNING: failed to flush scores on exit: {flush_exc}", flush=True)
+        # 1. Always release GPU weights FIRST inside an inner try/finally so BaseException in network flush
+        #    can NEVER leak 28GB teacher VRAM!
         try:
-            upload_cu_ledger(f"Flush distillation CU ledger for {slug}")
-        except Exception as led_exc:
-            print(f"[distill-hf] WARNING: failed to flush CU ledger on exit: {led_exc}", flush=True)
-
-        # 2. Explicitly clear strong references in THIS scope BEFORE gc + empty_cache (fixes 40GB OOM!)
-        model = None
-        tokenizer = None
-        _release_accelerator_memory(device)
-        if teacher_succeeded and evict_teacher_cache:
-            _evict_hf_model_cache(model_id)
+            model = None
+            tokenizer = None
+            _release_accelerator_memory(device)
+            # 2. Flush any paid scores (skip slow multi-shard upload on hard CU watchdog breach so abort is instant)
+            if not dry_run_no_upload and staged_uploads and (watchdog is None or watchdog.breach_error is None):
+                try:
+                    _flush_batch_to_hf(
+                        api,
+                        hf_repo,
+                        local_slug_dir,
+                        repo_slug_dir,
+                        staged_uploads,
+                        f"Persist {slug} v4.3 SHA+rev-verified scores ({len(staged_uploads)} shards, flush-on-exit)",
+                    )
+                    for sname in staged_uploads:
+                        repo_files.add(f"{repo_slug_dir}/{sname}")
+                    staged_uploads.clear()
+                except Exception as flush_exc:
+                    print(f"[distill-hf] WARNING: failed to flush scores on exit: {flush_exc}", flush=True)
+            try:
+                upload_cu_ledger(f"Flush distillation CU ledger for {slug}")
+            except Exception as led_exc:
+                print(f"[distill-hf] WARNING: failed to flush CU ledger on exit: {led_exc}", flush=True)
+        finally:
+            model = None
+            tokenizer = None
+            _release_accelerator_memory(device)
+            if teacher_succeeded and evict_teacher_cache:
+                _evict_hf_model_cache(model_id)
 
 
 def run_hf_shard_distillation(
@@ -1216,15 +1327,16 @@ def run_hf_shard_distillation(
     b3_consensus_margin: float = 0.5,
     upload_every_shards: int = 8,
     cu_budget_guard: float = 900.0,
+    project_cu_ceiling: float = PROJECT_TOTAL_CU_CEILING,
     cu_per_hour: float | None = None,
     cu_ledger_backup_path: Path | None = None,
     combine_only: bool = False,
     evict_teacher_cache: bool = True,
     heartbeat_sec: float = CU_HEARTBEAT_SEC,
+    watchdog_interval_sec: float = CU_HEARTBEAT_SEC,
 ) -> list[str]:
-    """Run crash-proof, SHA+revision+1:1-bijection verified 2-teacher distillation over HF shards."""
-    t_session_start = time.monotonic()
-
+    """Run crash-proof, SHA+revision+1:1-bijection verified 2-teacher distillation over HF shards
+    under a continuous process-wide 60s WallClockCUWatchdog."""
     # Resolve & strictly validate pinned 40-char HF revisions BEFORE doing any work
     if teacher_revisions and len(teacher_revisions) != len(teacher_models):
         raise ValueError("--teacher-revisions must match length of --teacher-models.")
@@ -1244,12 +1356,126 @@ def run_hf_shard_distillation(
     effective_cu_per_hour, sku_label = resolve_cu_per_hour(device, cu_per_hour)
     print(f"[cu-rate] GPU={sku_label} -> billing rate={effective_cu_per_hour:.1f} CU/h (limit={cu_budget_guard:.1f} CU)", flush=True)
 
+    work_dir.mkdir(parents=True, exist_ok=True)
+    scores_root = work_dir / "scores"
+    scores_root.mkdir(parents=True, exist_ok=True)
+    distilled_dir = work_dir / "distilled"
+    distilled_dir.mkdir(parents=True, exist_ok=True)
+
+    teacher_specs: list[tuple[int, str, str, str]] = [
+        (1, m, rev, f"t1_{teacher_slug(m)}") for m, rev in zip(teacher_models, t1_revs, strict=True)
+    ] + [
+        (2, m, rev, f"t2_{teacher_slug(m)}") for m, rev in zip(tier2_teacher_models, t2_revs, strict=True)
+    ]
+
     api = HfApi()
     repo_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="dataset"))
     all_raw_shards = sorted(f for f in repo_files if _is_direct_parquet_child(f, "stage2_k16_raw"))
     if not all_raw_shards:
         raise FileNotFoundError(f"No stage2_k16_raw/*.parquet files found in HF dataset {hf_repo}")
 
+    # Load CU ledger & start continuous 60s WallClockCUWatchdog BEFORE 138-shard downloads/validation!
+    ledger_local = scores_root / "cu_ledger.json"
+    remote_ledger_data: dict[str, Any] | None = None
+    if CU_LEDGER_REL in repo_files:
+        dl_ledger = Path(
+            hf_hub_download(
+                repo_id=hf_repo,
+                filename=CU_LEDGER_REL,
+                repo_type="dataset",
+                local_dir=str(work_dir / "hf_cache"),
+            )
+        )
+        remote_ledger_data = json.loads(dl_ledger.read_text(encoding="utf-8"))
+
+    cu_tracker = GlobalDistillCUBudgetTracker(
+        total_budget_cu=cu_budget_guard,
+        cu_per_hour=effective_cu_per_hour,
+        teacher_plan=[(tid, slug, 0) for tid, _, _, slug in teacher_specs],
+        ledger_path=ledger_local,
+        backup_ledger_path=cu_ledger_backup_path,
+        remote_ledger_data=remote_ledger_data,
+        project_total_ceiling_cu=project_cu_ceiling,
+    )
+    cu_tracker.check_budget()
+
+    shutdown_reserve = compute_shutdown_reserve_cu(watchdog_interval_sec, effective_cu_per_hour)
+    watchdog = WallClockCUWatchdog(
+        on_tick=lambda ph, dt: cu_tracker.charge_wall_clock(ph, dt, shutdown_reserve_cu=shutdown_reserve),
+        initial_phase="preflight_scan",
+        interval_sec=watchdog_interval_sec,
+    )
+
+    with watchdog:
+        return _run_hf_shard_distillation_monitored(
+            hf_repo=hf_repo,
+            work_dir=work_dir,
+            scores_root=scores_root,
+            distilled_dir=distilled_dir,
+            api=api,
+            repo_files=repo_files,
+            all_raw_shards=all_raw_shards,
+            teacher_models=teacher_models,
+            t1_revs=t1_revs,
+            teacher_weights=teacher_weights,
+            teacher_temps=teacher_temps,
+            tier2_teacher_models=tier2_teacher_models,
+            t2_revs=t2_revs,
+            tier2_teacher_weights=tier2_teacher_weights,
+            tier2_teacher_temps=tier2_teacher_temps,
+            teacher_specs=teacher_specs,
+            batch_size=batch_size,
+            max_seq_len=max_seq_len,
+            device=device,
+            shard_filter=shard_filter,
+            max_shards=max_shards,
+            max_rows_per_shard=max_rows_per_shard,
+            dry_run_no_upload=dry_run_no_upload,
+            b3_consensus_margin=b3_consensus_margin,
+            upload_every_shards=upload_every_shards,
+            cu_tracker=cu_tracker,
+            ledger_local=ledger_local,
+            combine_only=combine_only,
+            evict_teacher_cache=evict_teacher_cache,
+            heartbeat_sec=heartbeat_sec,
+            watchdog=watchdog,
+        )
+
+
+def _run_hf_shard_distillation_monitored(
+    *,
+    hf_repo: str,
+    work_dir: Path,
+    scores_root: Path,
+    distilled_dir: Path,
+    api: HfApi,
+    repo_files: set[str],
+    all_raw_shards: list[str],
+    teacher_models: Sequence[str],
+    t1_revs: Sequence[str],
+    teacher_weights: Sequence[float],
+    teacher_temps: Sequence[float],
+    tier2_teacher_models: Sequence[str],
+    t2_revs: Sequence[str],
+    tier2_teacher_weights: Sequence[float],
+    tier2_teacher_temps: Sequence[float],
+    teacher_specs: list[tuple[int, str, str, str]],
+    batch_size: int,
+    max_seq_len: int,
+    device: torch.device,
+    shard_filter: Sequence[str],
+    max_shards: int,
+    max_rows_per_shard: int,
+    dry_run_no_upload: bool,
+    b3_consensus_margin: float,
+    upload_every_shards: int,
+    cu_tracker: GlobalDistillCUBudgetTracker,
+    ledger_local: Path,
+    combine_only: bool,
+    evict_teacher_cache: bool,
+    heartbeat_sec: float,
+    watchdog: WallClockCUWatchdog,
+) -> list[str]:
     raw_shards = list(all_raw_shards)
     if shard_filter:
         allowed = set(shard_filter)
@@ -1267,12 +1493,6 @@ def run_hf_shard_distillation(
         b3_consensus_margin=b3_consensus_margin,
         max_seq_len=max_seq_len,
     )
-
-    work_dir.mkdir(parents=True, exist_ok=True)
-    scores_root = work_dir / "scores"
-    scores_root.mkdir(parents=True, exist_ok=True)
-    distilled_dir = work_dir / "distilled"
-    distilled_dir.mkdir(parents=True, exist_ok=True)
 
     existing_hf_manifest_shards: dict[str, dict[str, Any]] = {}
     if DISTILL_MANIFEST_REL in repo_files:
@@ -1306,6 +1526,7 @@ def run_hf_shard_distillation(
         return rows
 
     for raw_rel in raw_shards:
+        watchdog.raise_if_breached()
         shard_name = Path(raw_rel).name
         local_raw = Path(
             hf_hub_download(
@@ -1367,17 +1588,12 @@ def run_hf_shard_distillation(
         else list(all_pending_untruncated)
     )
 
-    teacher_specs: list[tuple[int, str, str, str]] = [
-        (1, m, rev, f"t1_{teacher_slug(m)}") for m, rev in zip(teacher_models, t1_revs, strict=True)
-    ] + [
-        (2, m, rev, f"t2_{teacher_slug(m)}") for m, rev in zip(tier2_teacher_models, t2_revs, strict=True)
-    ]
-
     need_by_slug: dict[str, list[tuple[str, list[int]]]] = {slug: [] for _, _, _, slug in teacher_specs}
     remaining_rows_all_by_slug: dict[str, int] = {slug: 0 for _, _, _, slug in teacher_specs}
     pending_set = set(pending)
 
     for raw_rel in all_pending_untruncated:
+        watchdog.raise_if_breached()
         shard_name = Path(raw_rel).name
         cur_sha = raw_shas[raw_rel]
         rows = _load_shard_rows(raw_rel)
@@ -1454,28 +1670,9 @@ def run_hf_shard_distillation(
                 if target_idxs:
                     remaining_rows_all_by_slug[slug] += len(target_idxs)
 
-    ledger_local = scores_root / "cu_ledger.json"
-    remote_ledger_data: dict[str, Any] | None = None
-    if CU_LEDGER_REL in repo_files:
-        dl_ledger = Path(
-            hf_hub_download(
-                repo_id=hf_repo,
-                filename=CU_LEDGER_REL,
-                repo_type="dataset",
-                local_dir=str(work_dir / "hf_cache"),
-            )
-        )
-        remote_ledger_data = json.loads(dl_ledger.read_text(encoding="utf-8"))
-
-    cu_tracker = GlobalDistillCUBudgetTracker(
-        total_budget_cu=cu_budget_guard,
-        cu_per_hour=effective_cu_per_hour,
-        teacher_plan=[(tid, slug, remaining_rows_all_by_slug[slug]) for tid, _, _, slug in teacher_specs],
-        ledger_path=ledger_local,
-        backup_ledger_path=cu_ledger_backup_path,
-        remote_ledger_data=remote_ledger_data,
-    )
-    cu_tracker.record_overhead(time.monotonic() - t_session_start)
+    cu_tracker.set_remaining_rows(remaining_rows_all_by_slug)
+    watchdog.flush()
+    cu_tracker.check_budget()
 
     def _upload_cu_ledger(msg: str) -> None:
         if dry_run_no_upload or not ledger_local.is_file():
@@ -1492,6 +1689,7 @@ def run_hf_shard_distillation(
     if pending and not combine_only:
         dtype = torch.bfloat16 if device.type in ("cuda", "mps") else get_default_dtype(device)
         for tier_id, model_id, model_rev, slug in teacher_specs:
+            watchdog.raise_if_breached()
             need_shards = need_by_slug[slug]
             if not need_shards:
                 print(
@@ -1521,6 +1719,7 @@ def run_hf_shard_distillation(
                 upload_cu_ledger=_upload_cu_ledger,
                 evict_teacher_cache=evict_teacher_cache,
                 heartbeat_sec=heartbeat_sec,
+                watchdog=watchdog,
             )
 
     # Pass 3: Fast CPU combine preserving EXACT 1-to-1 bijection + full-row fingerprints
@@ -1533,223 +1732,228 @@ def run_hf_shard_distillation(
     manifest_shards.update(verified_existing_manifest)
 
     for raw_rel in pending:
-        shard_name = Path(raw_rel).name
-        cur_sha = raw_shas[raw_rel]
-        distill_rel = f"stage2_k16_distill/{shard_name}"
-        raw_tbl = pq.read_table(local_raw_paths[raw_rel])
-        out_schema = build_distilled_output_schema(raw_tbl.schema)
-        rows = raw_tbl.to_pylist()
-        if max_rows_per_shard > 0:
-            rows = rows[:max_rows_per_shard]
-        t1_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 1]
-        t2_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 2]
+        with watchdog.phase("combine"):
+            watchdog.raise_if_breached()
+            shard_name = Path(raw_rel).name
+            cur_sha = raw_shas[raw_rel]
+            distill_rel = f"stage2_k16_distill/{shard_name}"
+            raw_tbl = pq.read_table(local_raw_paths[raw_rel])
+            out_schema = build_distilled_output_schema(raw_tbl.schema)
+            rows = raw_tbl.to_pylist()
+            if max_rows_per_shard > 0:
+                rows = rows[:max_rows_per_shard]
+            t1_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 1]
+            t2_idxs = [i for i, r in enumerate(rows) if int(r.get("distill_tier", 1)) == 2]
 
-        def _load_verified_teacher_maps(
-            specs: Sequence[tuple[str, str, str]], tier_id: int, expected_idxs: Sequence[int]
-        ) -> list[dict[int, list[float]]]:
-            maps: list[dict[int, list[float]]] = []
-            for model_id, model_rev, slug in specs:
-                fp = scores_root / slug / shard_name
-                if not fp.is_file() and f"stage2_k16_scores/{slug}/{shard_name}" in repo_files:
-                    dl = Path(
-                        hf_hub_download(
-                            repo_id=hf_repo,
-                            filename=f"stage2_k16_scores/{slug}/{shard_name}",
-                            repo_type="dataset",
-                            local_dir=str(work_dir / "hf_cache"),
+            def _load_verified_teacher_maps(
+                specs: Sequence[tuple[str, str, str]], tier_id: int, expected_idxs: Sequence[int]
+            ) -> list[dict[int, list[float]]]:
+                maps: list[dict[int, list[float]]] = []
+                for model_id, model_rev, slug in specs:
+                    fp = scores_root / slug / shard_name
+                    if not fp.is_file() and f"stage2_k16_scores/{slug}/{shard_name}" in repo_files:
+                        dl = Path(
+                            hf_hub_download(
+                                repo_id=hf_repo,
+                                filename=f"stage2_k16_scores/{slug}/{shard_name}",
+                                repo_type="dataset",
+                                local_dir=str(work_dir / "hf_cache"),
+                            )
                         )
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(dl.read_bytes())
+                    parsed, reason = validate_and_read_score_shard(
+                        fp,
+                        rows=rows,
+                        expected_target_idxs=expected_idxs,
+                        raw_shard_sha256=cur_sha,
+                        teacher_model_id=model_id,
+                        teacher_model_revision=model_rev,
+                        tier_id=tier_id,
+                        max_seq_len=max_seq_len,
                     )
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_bytes(dl.read_bytes())
-                parsed, reason = validate_and_read_score_shard(
-                    fp,
-                    rows=rows,
-                    expected_target_idxs=expected_idxs,
-                    raw_shard_sha256=cur_sha,
-                    teacher_model_id=model_id,
-                    teacher_model_revision=model_rev,
-                    tier_id=tier_id,
-                    max_seq_len=max_seq_len,
-                )
-                if parsed is None:
-                    raise RuntimeError(
-                        f"Combine failed SHA/revision/fingerprint verification for {slug}/{shard_name}: {reason}"
-                    )
-                maps.append(parsed)
-            return maps
+                    if parsed is None:
+                        raise RuntimeError(
+                            f"Combine failed SHA/revision/fingerprint verification for {slug}/{shard_name}: {reason}"
+                        )
+                    maps.append(parsed)
+                return maps
 
-        t1_maps = _load_verified_teacher_maps(t1_specs, 1, t1_idxs)
-        t2_maps = _load_verified_teacher_maps(t2_specs, 2, t2_idxs) if t2_specs else []
+            t1_maps = _load_verified_teacher_maps(t1_specs, 1, t1_idxs)
+            t2_maps = _load_verified_teacher_maps(t2_specs, 2, t2_idxs) if t2_specs else []
 
-        out_rows: list[dict[str, Any]] = []
-        b3_excluded = 0
-        kept_train = 0
-        t1_ents: list[float] = []
-        t2_ents: list[float] = []
+            out_rows: list[dict[str, Any]] = []
+            b3_excluded = 0
+            kept_train = 0
+            t1_ents: list[float] = []
+            t2_ents: list[float] = []
 
-        for i, row in enumerate(rows):
-            row_out = dict(row)
-            row_out["raw_row_idx"] = i
-            row_out["row_fp"] = row_input_fingerprint(row)
-            row_out["row_record_fp"] = row_record_fingerprint(row)
-            tier = int(row.get("distill_tier", 1))
+            for i, row in enumerate(rows):
+                row_out = dict(row)
+                row_out["raw_row_idx"] = i
+                row_out["row_fp"] = row_input_fingerprint(row)
+                row_out["row_record_fp"] = row_record_fingerprint(row)
+                tier = int(row.get("distill_tier", 1))
 
-            if tier == 1:
-                per_m = [m[i] for m in t1_maps]
-                row_out["teacher_scores_per_model"] = per_m
-                if _is_b3_rescue_row(row) and not _passes_b3_dual_consensus(
-                    per_m, int(row["label"]), min_margin=b3_consensus_margin
-                ):
-                    row_out["exclude_from_train"] = True
-                    row_out["teacher_scores"] = None
-                    b3_excluded += 1
-                else:
-                    combined = combine_ensemble_scores(per_m, teacher_weights, teacher_temps)
+                if tier == 1:
+                    per_m = [m[i] for m in t1_maps]
+                    row_out["teacher_scores_per_model"] = per_m
+                    if _is_b3_rescue_row(row) and not _passes_b3_dual_consensus(
+                        per_m, int(row["label"]), min_margin=b3_consensus_margin
+                    ):
+                        row_out["exclude_from_train"] = True
+                        row_out["teacher_scores"] = None
+                        b3_excluded += 1
+                    else:
+                        combined = combine_ensemble_scores(per_m, teacher_weights, teacher_temps)
+                        row_out["exclude_from_train"] = False
+                        row_out["teacher_scores"] = combined
+                        t1_ents.append(_normalized_entropy(combined))
+                        kept_train += 1
+                    out_rows.append(row_out)
+                elif tier == 2:
+                    if not t2_maps:
+                        raise RuntimeError(f"Tier-2 row at {shard_name}:{i} has no configured Tier-2 teachers.")
+                    per_m2 = [m[i] for m in t2_maps]
+                    combined2 = combine_ensemble_scores(per_m2, tier2_teacher_weights, tier2_teacher_temps)
                     row_out["exclude_from_train"] = False
-                    row_out["teacher_scores"] = combined
-                    t1_ents.append(_normalized_entropy(combined))
+                    row_out["teacher_scores"] = combined2
+                    row_out["teacher_scores_per_model"] = per_m2
+                    t2_ents.append(_normalized_entropy(combined2))
                     kept_train += 1
-                out_rows.append(row_out)
-            elif tier == 2:
-                if not t2_maps:
-                    raise RuntimeError(f"Tier-2 row at {shard_name}:{i} has no configured Tier-2 teachers.")
-                per_m2 = [m[i] for m in t2_maps]
-                combined2 = combine_ensemble_scores(per_m2, tier2_teacher_weights, tier2_teacher_temps)
-                row_out["exclude_from_train"] = False
-                row_out["teacher_scores"] = combined2
-                row_out["teacher_scores_per_model"] = per_m2
-                t2_ents.append(_normalized_entropy(combined2))
-                kept_train += 1
-                out_rows.append(row_out)
-            elif tier == 3:
-                row_out["exclude_from_train"] = False
-                row_out["teacher_scores"] = None
-                row_out["teacher_scores_per_model"] = None
-                kept_train += 1
-                out_rows.append(row_out)
-            else:
-                raise RuntimeError(f"Unexpected distill_tier={tier} at {shard_name}:{i}")
+                    out_rows.append(row_out)
+                elif tier == 3:
+                    row_out["exclude_from_train"] = False
+                    row_out["teacher_scores"] = None
+                    row_out["teacher_scores_per_model"] = None
+                    kept_train += 1
+                    out_rows.append(row_out)
+                else:
+                    raise RuntimeError(f"Unexpected distill_tier={tier} at {shard_name}:{i}")
 
-        t1_mean_e = sum(t1_ents) / max(1, len(t1_ents))
-        t2_mean_e = sum(t2_ents) / max(1, len(t2_ents))
-        print(
-            f"[distill-hf] {shard_name}: total={len(out_rows):,} (train_kept={kept_train:,}, b3_excluded={b3_excluded}) | "
-            f"mean_norm_entropy Tier1={t1_mean_e:.3f} Tier2={t2_mean_e:.3f}",
-            flush=True,
-        )
+            t1_mean_e = sum(t1_ents) / max(1, len(t1_ents))
+            t2_mean_e = sum(t2_ents) / max(1, len(t2_ents))
+            print(
+                f"[distill-hf] {shard_name}: total={len(out_rows):,} (train_kept={kept_train:,}, b3_excluded={b3_excluded}) | "
+                f"mean_norm_entropy Tier1={t1_mean_e:.3f} Tier2={t2_mean_e:.3f}",
+                flush=True,
+            )
 
-        tbl_out = pa.Table.from_pylist(out_rows, schema=out_schema)
-        new_meta = dict(tbl_out.schema.metadata or {})
-        new_meta.update(
-            {
-                b"raw_shard_sha256": cur_sha.encode("utf-8"),
-                b"distill_recipe_sha256": recipe_sha.encode("utf-8"),
-                b"scorer_version": SCORER_VERSION.encode("utf-8"),
-                b"expected_raw_rows": str(len(rows)).encode("utf-8"),
-                b"kept_rows": str(kept_train).encode("utf-8"),
-                b"b3_excluded_rows": str(b3_excluded).encode("utf-8"),
+            tbl_out = pa.Table.from_pylist(out_rows, schema=out_schema)
+            new_meta = dict(tbl_out.schema.metadata or {})
+            new_meta.update(
+                {
+                    b"raw_shard_sha256": cur_sha.encode("utf-8"),
+                    b"distill_recipe_sha256": recipe_sha.encode("utf-8"),
+                    b"scorer_version": SCORER_VERSION.encode("utf-8"),
+                    b"expected_raw_rows": str(len(rows)).encode("utf-8"),
+                    b"kept_rows": str(kept_train).encode("utf-8"),
+                    b"b3_excluded_rows": str(b3_excluded).encode("utf-8"),
+                }
+            )
+            tbl_out = tbl_out.replace_schema_metadata(new_meta)
+
+            local_out = distilled_dir / shard_name
+            tmp_out = local_out.with_suffix(".parquet.tmp")
+            pq.write_table(tbl_out, tmp_out, compression="zstd")
+            tmp_out.replace(local_out)
+
+            # Self-verify immediately after writing before staging for upload!
+            ok_self, reason_self, _ = validate_distilled_shard(
+                local_out,
+                raw_rows=rows,
+                raw_shard_sha256=cur_sha,
+                distill_recipe_sha256=recipe_sha,
+                teacher_weights=teacher_weights,
+                teacher_temps=teacher_temps,
+                tier2_teacher_weights=tier2_teacher_weights,
+                tier2_teacher_temps=tier2_teacher_temps,
+                b3_consensus_margin=b3_consensus_margin,
+            )
+            if not ok_self:
+                raise RuntimeError(f"Self-validation failed on newly written {local_out}: {reason_self}")
+
+            manifest_shards[shard_name] = {
+                "raw_shard_sha256": cur_sha,
+                "distilled_shard_sha256": file_sha256(local_out),
+                "raw_rows": len(rows),
+                "kept_rows": kept_train,
+                "b3_excluded_rows": b3_excluded,
             }
-        )
-        tbl_out = tbl_out.replace_schema_metadata(new_meta)
-
-        local_out = distilled_dir / shard_name
-        tmp_out = local_out.with_suffix(".parquet.tmp")
-        pq.write_table(tbl_out, tmp_out, compression="zstd")
-        tmp_out.replace(local_out)
-
-        # Self-verify immediately after writing before staging for upload!
-        ok_self, reason_self, _ = validate_distilled_shard(
-            local_out,
-            raw_rows=rows,
-            raw_shard_sha256=cur_sha,
-            distill_recipe_sha256=recipe_sha,
-            teacher_weights=teacher_weights,
-            teacher_temps=teacher_temps,
-            tier2_teacher_weights=tier2_teacher_weights,
-            tier2_teacher_temps=tier2_teacher_temps,
-            b3_consensus_margin=b3_consensus_margin,
-        )
-        if not ok_self:
-            raise RuntimeError(f"Self-validation failed on newly written {local_out}: {reason_self}")
-
-        manifest_shards[shard_name] = {
-            "raw_shard_sha256": cur_sha,
-            "distilled_shard_sha256": file_sha256(local_out),
-            "raw_rows": len(rows),
-            "kept_rows": kept_train,
-            "b3_excluded_rows": b3_excluded,
-        }
-        staged_distill.append(shard_name)
-        completed_now.append(distill_rel)
+            staged_distill.append(shard_name)
+            completed_now.append(distill_rel)
 
         if not dry_run_no_upload and len(staged_distill) >= max(1, upload_every_shards):
+            with watchdog.phase("hf_upload"):
+                _flush_batch_to_hf(
+                    api,
+                    hf_repo,
+                    distilled_dir,
+                    "stage2_k16_distill",
+                    staged_distill,
+                    f"Add v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
+                )
+                staged_distill.clear()
+
+    if not dry_run_no_upload and staged_distill:
+        with watchdog.phase("hf_upload"):
             _flush_batch_to_hf(
                 api,
                 hf_repo,
                 distilled_dir,
                 "stage2_k16_distill",
                 staged_distill,
-                f"Add v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
+                f"Add final v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
             )
             staged_distill.clear()
 
-    if not dry_run_no_upload and staged_distill:
-        _flush_batch_to_hf(
-            api,
-            hf_repo,
-            distilled_dir,
-            "stage2_k16_distill",
-            staged_distill,
-            f"Add final v4.3 1:1-bijection SHA+rev-verified distilled shards ({len(staged_distill)} shards)",
+    with watchdog.phase("hf_upload"):
+        all_raw_names = {Path(f).name for f in all_raw_shards}
+        manifest_shards = {k: v for k, v in manifest_shards.items() if k in all_raw_names}
+        complete = (
+            (max_rows_per_shard == 0)
+            and (not shard_filter)
+            and (len(pending) == len(all_pending_untruncated))
+            and (set(manifest_shards.keys()) == all_raw_names)
         )
-        staged_distill.clear()
 
-    all_raw_names = {Path(f).name for f in all_raw_shards}
-    manifest_shards = {k: v for k, v in manifest_shards.items() if k in all_raw_names}
-    complete = (
-        (max_rows_per_shard == 0)
-        and (not shard_filter)
-        and (len(pending) == len(all_pending_untruncated))
-        and (set(manifest_shards.keys()) == all_raw_names)
-    )
+        manifest_obj = {
+            "scorer_version": SCORER_VERSION,
+            "distill_recipe_sha256": recipe_sha,
+            "teacher_revisions": {m: r for m, r in zip(teacher_models, t1_revs, strict=True)},
+            "tier2_teacher_revisions": {m: r for m, r in zip(tier2_teacher_models, t2_revs, strict=True)},
+            "complete": complete,
+            "total_raw_shards": len(all_raw_names),
+            "verified_distilled_shards": len(manifest_shards),
+            "total_spent_cu": round(cu_tracker.total_spent_cu(), 3),
+            "shards": dict(sorted(manifest_shards.items())),
+        }
+        manifest_local = distilled_dir / "DISTILL_MANIFEST.json"
+        manifest_local.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    manifest_obj = {
-        "scorer_version": SCORER_VERSION,
-        "distill_recipe_sha256": recipe_sha,
-        "teacher_revisions": {m: r for m, r in zip(teacher_models, t1_revs, strict=True)},
-        "tier2_teacher_revisions": {m: r for m, r in zip(tier2_teacher_models, t2_revs, strict=True)},
-        "complete": complete,
-        "total_raw_shards": len(all_raw_names),
-        "verified_distilled_shards": len(manifest_shards),
-        "total_spent_cu": round(cu_tracker.total_spent_cu(), 3),
-        "shards": dict(sorted(manifest_shards.items())),
-    }
-    manifest_local = distilled_dir / "DISTILL_MANIFEST.json"
-    manifest_local.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    if not dry_run_no_upload:
-        if complete:
-            stale_distill = [
-                f
-                for f in repo_files
-                if _is_direct_parquet_child(f, "stage2_k16_distill")
-                and Path(f).name not in all_raw_names
-            ]
-            if stale_distill:
-                api.create_commit(
+        if not dry_run_no_upload:
+            if complete:
+                stale_distill = [
+                    f
+                    for f in repo_files
+                    if _is_direct_parquet_child(f, "stage2_k16_distill")
+                    and Path(f).name not in all_raw_names
+                ]
+                if stale_distill:
+                    api.create_commit(
+                        repo_id=hf_repo,
+                        repo_type="dataset",
+                        operations=[CommitOperationDelete(path_in_repo=p) for p in stale_distill],
+                        commit_message=f"Remove {len(stale_distill)} stale trailing distilled shards",
+                    )
+            if max_rows_per_shard == 0:
+                api.upload_file(
+                    path_or_fileobj=str(manifest_local),
+                    path_in_repo=DISTILL_MANIFEST_REL,
                     repo_id=hf_repo,
                     repo_type="dataset",
-                    operations=[CommitOperationDelete(path_in_repo=p) for p in stale_distill],
-                    commit_message=f"Remove {len(stale_distill)} stale trailing distilled shards",
+                    commit_message=f"Update DISTILL_MANIFEST.json (complete={complete}, {len(manifest_shards)}/{len(all_raw_names)} shards)",
                 )
-        if max_rows_per_shard == 0:
-            api.upload_file(
-                path_or_fileobj=str(manifest_local),
-                path_in_repo=DISTILL_MANIFEST_REL,
-                repo_id=hf_repo,
-                repo_type="dataset",
-                commit_message=f"Update DISTILL_MANIFEST.json (complete={complete}, {len(manifest_shards)}/{len(all_raw_names)} shards)",
-            )
 
     print(
         f"[distill-hf] Finished. Newly distilled={len(completed_now)}, "
@@ -1787,6 +1991,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=900.0,
         help="Global cumulative CU ceiling across ALL 4 teachers combined (0 disables; default 900 leaves 150 CU safety reserve under 2,000 CU).",
+    )
+    ap.add_argument(
+        "--project-cu-ceiling",
+        type=float,
+        default=PROJECT_TOTAL_CU_CEILING,
+        help="Hard absolute project-wide CU ceiling enforced by continuous 60s WallClockCUWatchdog (default 2000.0).",
+    )
+    ap.add_argument(
+        "--cu-watchdog-interval-sec",
+        type=float,
+        default=CU_HEARTBEAT_SEC,
+        help="Background wall-clock CU watchdog tick interval in seconds (default 60s).",
     )
     ap.add_argument(
         "--cu-per-hour",
@@ -1844,10 +2060,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         b3_consensus_margin=args.b3_consensus_margin,
         upload_every_shards=args.upload_every_shards,
         cu_budget_guard=args.cu_budget_guard,
+        project_cu_ceiling=args.project_cu_ceiling,
         cu_per_hour=args.cu_per_hour,
         cu_ledger_backup_path=args.cu_ledger_backup_path,
         combine_only=args.combine_only,
         evict_teacher_cache=not args.no_evict_teacher_cache,
+        watchdog_interval_sec=args.cu_watchdog_interval_sec,
     )
 
 

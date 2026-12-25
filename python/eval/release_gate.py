@@ -994,28 +994,48 @@ def evaluate_release_decision(
     gguf_gate: Mapping[str, Any],
     pixel_gate: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Determine staging vs production release eligibility from ALL 6 hard gates."""
+    """Determine staging vs production release eligibility from ALL 6 hard gates (strictly fail-closed)."""
     staging_blockers: list[str] = []
-    if stage1_5_gate is not None and not stage1_5_gate.get("passed", False):
+    if stage1_5_gate is None:
+        staging_blockers.append("stage1_5_gate_missing")
+    elif (
+        not isinstance(stage1_5_gate, Mapping)
+        or stage1_5_gate.get("passed") is not True
+        or bool(stage1_5_gate.get("failures"))
+    ):
         staging_blockers.append("stage1_5_gate_failed")
-    if not wise_ft_gate_passed:
+    if wise_ft_gate_passed is not True:
         staging_blockers.append("wise_ft_gate_failed")
-    if not holdout_gate.get("passed", False):
+    if (
+        not isinstance(holdout_gate, Mapping)
+        or holdout_gate.get("passed") is not True
+        or bool(holdout_gate.get("failures"))
+    ):
         staging_blockers.append("holdout_gate_failed")
-    if not official_gate.get("passed", False):
-        staging_blockers.append(f"official_benchmark_gate:{official_gate.get('status', 'FAILED')}")
+    if (
+        not isinstance(official_gate, Mapping)
+        or official_gate.get("passed") is not True
+        or bool(official_gate.get("failures"))
+    ):
+        off_status = official_gate.get("status", "FAILED") if isinstance(official_gate, Mapping) else "INVALID"
+        staging_blockers.append(f"official_benchmark_gate:{off_status}")
     # For staging, require GGUF metadata parity if GGUF was exported (do not allow broken GGUFs to stage!)
-    gguf_status = str(gguf_gate.get("status", "FAILED"))
+    gguf_status = str(gguf_gate.get("status", "FAILED")) if isinstance(gguf_gate, Mapping) else "INVALID"
     if gguf_status not in ("PASSED", "METADATA_OK_PENDING_CLI_ACCURACY"):
         staging_blockers.append(f"gguf_gate:{gguf_status}")
 
     prod_blockers = list(staging_blockers)
-    if not gguf_gate.get("passed", False):
+    if not isinstance(gguf_gate, Mapping) or gguf_gate.get("passed") is not True:
         tag = f"gguf_gate:{gguf_status}"
         if tag not in prod_blockers:
             prod_blockers.append(tag)
-    if not pixel_gate.get("passed", False):
-        prod_blockers.append(f"pixel_device_gate:{pixel_gate.get('status', 'FAILED')}")
+    if (
+        not isinstance(pixel_gate, Mapping)
+        or pixel_gate.get("passed") is not True
+        or bool(pixel_gate.get("failures"))
+    ):
+        pix_status = pixel_gate.get("status", "FAILED") if isinstance(pixel_gate, Mapping) else "INVALID"
+        prod_blockers.append(f"pixel_device_gate:{pix_status}")
 
     return {
         "staging_upload_allowed": len(staging_blockers) == 0,
@@ -1025,8 +1045,58 @@ def evaluate_release_decision(
     }
 
 
+def _load_validated_stage1_5_gate_json(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Fail-closed loader for Stage 1.5 stage1_5_gate.json (never crashes unhandled on corrupt JSON)."""
+    if path is None:
+        return None, "missing_arg"
+    if not path.is_file():
+        return {"passed": False, "failures": [f"Missing stage1_5_gate.json: {path}"]}, "missing_file"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    except Exception as exc:
+        return {"passed": False, "failures": [f"Corrupted stage1_5_gate.json ({path}): {exc}"]}, "corrupt_json"
+    if (
+        not isinstance(loaded, dict)
+        or not isinstance(loaded.get("k16"), dict)
+        or not isinstance(loaded.get("k5"), dict)
+        or not isinstance(loaded.get("evaluated_checkpoint"), str)
+        or not loaded["evaluated_checkpoint"].strip()
+    ):
+        return {
+            "passed": False,
+            "failures": [f"Incomplete stage1_5_gate.json ({path}): missing k16/k5/evaluated_checkpoint"],
+        }, "incomplete_schema"
+    return loaded, None
+
+
+def _load_validated_wise_ft_report_json(path: Path | None) -> tuple[bool, str | None]:
+    """Fail-closed loader for Stage 3 wise_ft_sweep_report.json (checks eligible_count & selected.eligible)."""
+    if path is None:
+        return False, "missing_arg"
+    if not path.is_file():
+        return False, f"missing_file:{path}"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    except Exception as exc:
+        return False, f"corrupt_json:{exc}"
+    if not isinstance(loaded, dict):
+        return False, "invalid_root"
+    elig_cnt = loaded.get("eligible_count")
+    sel = loaded.get("selected")
+    if (
+        loaded.get("gate_passed") is True
+        and isinstance(elig_cnt, int)
+        and not isinstance(elig_cnt, bool)
+        and elig_cnt >= 1
+        and isinstance(sel, dict)
+        and sel.get("eligible") is True
+    ):
+        return True, None
+    return False, "gate_not_passed_or_incomplete"
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """Standalone release promotion verifier (Holdout + Official AJIMEE/Anthy + GGUF CLI + Pixel report)."""
+    """Standalone release promotion verifier (Stage 1.5 + WiSE-FT + Holdout + Official + GGUF + Pixel)."""
     ap = argparse.ArgumentParser(description="Verify full Nazuna Semantic-K16 release gate before production promotion.")
     ap.add_argument("--tier", choices=("xsmall", "small"), required=True)
     ap.add_argument("--base-model-dir", type=Path, required=True)
@@ -1034,6 +1104,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--stage2-config", type=Path, required=True)
     ap.add_argument("--holdout-dir", type=Path, required=True)
     ap.add_argument("--official-bench-dir", type=Path, required=True)
+    ap.add_argument("--stage1-5-gate-json", type=Path, default=None, help="Saved Stage 1.5 stage1_5_gate.json report (REQUIRED for release).")
+    ap.add_argument("--wise-ft-report-json", type=Path, default=None, help="Saved Stage 3 wise_ft_sweep_report.json report (REQUIRED for release).")
     ap.add_argument("--gguf-dir", type=Path, required=True)
     ap.add_argument("--cpp-cli", type=Path, default=None)
     ap.add_argument("--pixel-bench-report", type=Path, default=None)
@@ -1041,6 +1113,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--output-json", type=Path, required=True)
     args = ap.parse_args(argv)
+
+    # Validate upstream Stage 1.5 & Stage 3 JSON reports upfront (never crash unhandled after GPU evals!)
+    s15_gate_loaded, s15_load_err = _load_validated_stage1_5_gate_json(args.stage1_5_gate_json)
+    wise_passed, wise_load_err = _load_validated_wise_ft_report_json(args.wise_ft_report_json)
+    if s15_load_err is not None:
+        print(f"[release-gate] Stage 1.5 report check: {s15_load_err}", flush=True)
+    if wise_load_err is not None:
+        print(f"[release-gate] Stage 3 WiSE-FT report check: {wise_load_err}", flush=True)
 
     s2_cfg = Stage2Config.from_yaml(
         args.stage2_config,
@@ -1104,8 +1184,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.pixel_bench_report, tier=args.tier, expected_gguf_path=target_gguf
     )
     decision = evaluate_release_decision(
-        stage1_5_gate=None,
-        wise_ft_gate_passed=True,
+        stage1_5_gate=s15_gate_loaded,
+        wise_ft_gate_passed=wise_passed,
         holdout_gate=hold_gate,
         official_gate=off_gate,
         gguf_gate=gguf_gate,
@@ -1114,6 +1194,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     out = {
         "tier": args.tier,
         "decision": decision,
+        "stage1_5_gate": s15_gate_loaded,
+        "stage1_5_load_error": s15_load_err,
+        "wise_ft_gate_passed": wise_passed,
+        "wise_ft_load_error": wise_load_err,
         "holdout_gate": hold_gate,
         "official_benchmark_gate": off_gate,
         "gguf_gate": gguf_gate,
