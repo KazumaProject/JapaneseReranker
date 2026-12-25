@@ -30,7 +30,7 @@ from typing import Any
 from huggingface_hub import HfApi, snapshot_download
 
 from python.train.train_stage1_lm import Stage1LMConfig, train_stage1_lm
-from python.train.train_stage2 import Stage2Config, load_stage2_config, train_stage2
+from python.train.train_stage2 import Stage2Config, train_stage2
 
 TIER_SPECS: dict[str, dict[str, Any]] = {
     "xsmall": {
@@ -209,7 +209,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     s2_done_marker = s2_out / "STAGE2_DONE"
     if not s2_done_marker.is_file():
         cfg_path = repo_root / spec["stage2_config"]
-        base_s2 = load_stage2_config(
+        base_s2 = Stage2Config.from_yaml(
             cfg_path,
             input_paths=(s2_dir,),
             tokenizer_dir=base_model_dir,

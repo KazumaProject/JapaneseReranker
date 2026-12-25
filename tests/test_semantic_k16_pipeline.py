@@ -209,3 +209,20 @@ def test_colab_notebooks_ast_and_safety_invariants(nb_rel: str) -> None:
     assert "unassign" in full_code, f"{nb_rel} must call runtime.unassign() in finally"
     assert "finally:" in full_code, f"{nb_rel} must guard unassign() with try/finally"
     assert "SecretNotFoundError" in full_code, f"{nb_rel} must catch Colab SecretNotFoundError"
+
+
+def test_run_semantic_k16_train_imports_and_configs() -> None:
+    from python.train.run_semantic_k16_train import TIER_SPECS, parse_args
+    from python.train.train_stage2 import Stage2Config
+
+    for tier, spec in TIER_SPECS.items():
+        args = parse_args(["--tier", tier, "--output-dir", "/tmp/out"])
+        assert args.tier == tier
+        cfg = Stage2Config.from_yaml(
+            REPO_ROOT / spec["stage2_config"],
+            input_paths=("/tmp/s2",),
+            tokenizer_dir="/tmp/tok",
+            output_dir="/tmp/out",
+        )
+        assert cfg.max_candidates == 16
+        assert cfg.mode == "prose"
