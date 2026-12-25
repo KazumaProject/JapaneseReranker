@@ -58,7 +58,8 @@ echo "[3/3] Quantizing Nazuna (${TIER}) -> Q8_0 and Q4_K_M"
 "${QUANTIZE_BIN}" "${BASE_GGUF}" "${Q8_GGUF}" Q8_0
 if [[ -n "${IMATRIX_CORPUS:-}" ]]; then
   IMATRIX_FILE="${OUTPUT_DIR}/${MODEL_NAME}.imatrix"
-  "${IMATRIX_BIN}" -m "${BASE_GGUF}" -f "${IMATRIX_CORPUS}" -o "${IMATRIX_FILE}" --chunks 64 -c 192
+  IMATRIX_CHUNKS="${IMATRIX_CHUNKS:-256}"
+  "${IMATRIX_BIN}" -m "${BASE_GGUF}" -f "${IMATRIX_CORPUS}" -o "${IMATRIX_FILE}" --chunks "${IMATRIX_CHUNKS}" -c 192
 fi
 q4_cmd=("${QUANTIZE_BIN}")
 if [[ -n "${IMATRIX_FILE:-}" ]]; then

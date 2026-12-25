@@ -170,7 +170,7 @@ def main(argv=None):
     baseline = (
         baseline_hits(rows, args.baseline_preds)
         if args.baseline_preds
-        else export_and_score(args.ft_model, output / "baseline", rows, config, args)
+        else export_and_score(args.base_model, output / "baseline", rows, config, args)
     )
     results = []
     for alpha in alphas:

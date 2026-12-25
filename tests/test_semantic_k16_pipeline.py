@@ -226,3 +226,203 @@ def test_run_semantic_k16_train_imports_and_configs() -> None:
         )
         assert cfg.max_candidates == 16
         assert cfg.mode == "prose"
+
+
+def test_chunked_stage1_kd_loss_matches_unchunked_exact() -> None:
+    from python.train.train_stage1_lm import compute_stage1_kd_loss
+
+    torch.manual_seed(7)
+    s_logits = torch.randn(4, 12, 32, requires_grad=True)
+    t_logits = torch.randn(4, 12, 32)
+    labels = torch.randint(0, 32, (4, 12))
+    labels[:, 0] = -100
+    labels[0, 8:] = -100
+
+    tot_full, ce_full, kd_full = compute_stage1_kd_loss(
+        s_logits, t_logits, labels, kd_alpha=0.25, kd_temp=1.5, chunk_tokens=100000
+    )
+    tot_chunk, ce_chunk, kd_chunk = compute_stage1_kd_loss(
+        s_logits, t_logits, labels, kd_alpha=0.25, kd_temp=1.5, chunk_tokens=7
+    )
+    assert torch.allclose(tot_full, tot_chunk, atol=1e-5)
+    assert torch.allclose(ce_full, ce_chunk, atol=1e-5)
+    assert torch.allclose(kd_full, kd_chunk, atol=1e-5)
+
+
+def test_lcp_prefix_shared_scoring_matches_full_forward_exact(tmp_path: Path) -> None:
+    from python.train.modeling import load_or_init_model
+    from python.train.precompute_teacher import (
+        score_candidates_lcp_prefix_shared,
+        score_candidates_with_teacher_model,
+    )
+
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
+    cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": 21,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "max_position_embeddings": 192,
+        "tie_word_embeddings": True,
+    }
+    cfg_path = tmp_path / "lcp_model.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    torch.manual_seed(123)
+    model = load_or_init_model(cfg_path, tokenizer=tok).eval()
+
+    records = [
+        # Long shared prefix (hits KV-cached LCP path)
+        {
+            "left": "この先生はこのライブをする。このライブをする。",
+            "right": "をする。",
+            "candidates": ["ライブ変換", "ライブ返還", "変換"],
+        },
+        # Short / empty prefix (hits fallback path)
+        {
+            "left": "",
+            "right": "",
+            "candidates": ["変換", "返還"],
+        },
+        # 1-token edge case (tests V4-M1 non-negative clamp)
+        {
+            "left": "",
+            "right": "",
+            "candidates": ["を", "。"],
+        },
+    ]
+    ref_scores = score_candidates_with_teacher_model(
+        model, tok, records, device=torch.device("cpu"), dtype=torch.float32, max_seq_len=64
+    )
+    lcp_scores = score_candidates_lcp_prefix_shared(
+        model,
+        tok,
+        records,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        max_seq_len=64,
+        min_shared_prefix=3,
+    )
+    assert len(ref_scores) == len(lcp_scores) == len(records)
+    for r_ref, r_lcp in zip(ref_scores, lcp_scores, strict=True):
+        assert len(r_ref) == len(r_lcp)
+        for a, b in zip(r_ref, r_lcp, strict=True):
+            assert abs(a - b) < 5e-3, f"LCP parity mismatch: ref={a}, lcp={b}"
+
+
+def test_pretokenized_memmap_stage1_5_and_arrow_ipc_stage2_decoupled_ref_eval(tmp_path: Path) -> None:
+    tok_dir = _make_tiny_tokenizer(tmp_path)
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
+    model_cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": 21,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "max_position_embeddings": 192,
+        "tie_word_embeddings": True,
+    }
+    cfg_path = tmp_path / "tiny_v4.json"
+    cfg_path.write_text(json.dumps(model_cfg), encoding="utf-8")
+
+    # Pre-tokenized uint16 Stage 1.5 Parquet shard (V4-C2)
+    pretok_dir = tmp_path / "stage1_5_tokens_xsmall"
+    pretok_dir.mkdir()
+    body = tok.encode("ライブ変換をする。ライブ変換をする。", add_special_tokens=False)
+    seq = [tok.bos_token_id, *body, tok.eos_token_id]
+    pq.write_table(
+        pa.table({"ids": pa.array([seq] * 16, type=pa.list_(pa.uint16()))}),
+        pretok_dir / "shard_000.parquet",
+    )
+
+    eval_steps_seen: list[int] = []
+    s15_out = tmp_path / "s15_out"
+    res15 = train_stage1_lm(
+        Stage1LMConfig(
+            input_paths=(pretok_dir,),
+            tokenizer_dir=tok_dir,
+            output_dir=s15_out,
+            model_config_path=cfg_path,
+            seq_len=32,
+            batch_size=2,
+            max_steps=4,
+            save_every_steps=2,
+            eval_every_steps=2,
+            eval_fn=lambda _m, st: eval_steps_seen.append(st),
+            memmap_cache_dir=tmp_path / "mm_cache",
+            max_lr=1e-3,
+            device="cpu",
+            seed=42,
+            single_doc_mode=True,
+        )
+    )
+    assert res15.global_step == 4
+    assert eval_steps_seen == [2, 4]
+    assert (tmp_path / "mm_cache" / "tokens.uint16.bin").is_file()
+
+    # Stage 2 Arrow IPC mmap + decoupled ref_model vs eval_baseline_model + style masking (V4-C3, V4-H1)
+    s2_dir = tmp_path / "stage2_k16_distill"
+    s2_dir.mkdir()
+    cands = ["ライブ変換", "ライブ返還"] + [f"変換{i}" for i in range(2, 16)]
+    row_normal = {
+        "left": "この",
+        "right": "をする。",
+        "reading": "らいぶへんかん",
+        "candidates": cands,
+        "viterbi_costs": [1000.0 + i * 100.0 for i in range(16)],
+        "teacher_scores": [-0.5 if i == 0 else -3.0 - 0.1 * i for i in range(16)],
+        "teacher_tier_weight": 0.75,
+        "label": 0,
+        "style": "[表記:標準]",
+        "is_noisy": False,
+        "style_alt_indices": [],
+    }
+    row_style = dict(row_normal, teacher_scores=None, style_alt_indices=[1], teacher_tier_weight=0.0)
+    pq.write_table(pa.Table.from_pylist([row_normal, row_style] * 6), s2_dir / "shard_000.parquet")
+
+    val_dir = tmp_path / "stage2_k16_val"
+    val_dir.mkdir()
+    pq.write_table(pa.Table.from_pylist([row_normal] * 4), val_dir / "val_general_k16.parquet")
+
+    s2_out = tmp_path / "s2_out"
+    res2 = train_stage2(
+        Stage2Config(
+            input_paths=(s2_dir,),
+            val_input_paths=(val_dir / "val_general_k16.parquet",),
+            tokenizer_dir=tok_dir,
+            output_dir=s2_out,
+            model_path_or_config=s15_out,
+            ref_model_path=s15_out,
+            eval_baseline_model_path=s15_out / "checkpoint-2",
+            arrow_ipc_cache_dir=tmp_path / "arrow_ipc_cache",
+            mode="prose",
+            seq_len=64,
+            max_candidates=16,
+            length_penalty_alpha=0.0,
+            use_viterbi_fusion=True,
+            use_context_adaptive_fusion=True,
+            fusion_cost_weight=0.40,
+            fusion_cost_weight_with_context=0.30,
+            teacher_kd_lambda=0.55,
+            ref_kl_lambda=0.04,
+            style_margin=1.8,
+            hard_neg_margin=0.75,
+            hard_neg_margin_lambda=0.20,
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_steps=3,
+            eval_every_steps=2,
+            device="cpu",
+            seed=42,
+        )
+    )
+    assert res2.global_step == 3
+    assert (tmp_path / "arrow_ipc_cache" / "stage2_records.arrow").is_file()
+    assert all(math.isfinite(x) for x in res2.listwise_loss_history)

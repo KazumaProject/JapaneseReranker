@@ -182,6 +182,212 @@ def score_candidates_with_teacher_model(
     return grouped
 
 
+def _select_past_key_values_batch(past_key_values: Any, batch_indices: torch.Tensor) -> Any:
+    """Version-safe batch index selection across transformers 4.x and 5.x DynamicCache / tuples."""
+    from transformers.cache_utils import DynamicCache
+
+    if isinstance(past_key_values, DynamicCache):
+        new_cache = DynamicCache()
+        # transformers 5.x stores layers in `.layers`; 4.x uses `.key_cache`/`.value_cache`.
+        if hasattr(past_key_values, "layers") and past_key_values.layers:
+            for layer_idx, layer in enumerate(past_key_values.layers):
+                k = layer.keys.index_select(0, batch_indices)
+                v = layer.values.index_select(0, batch_indices)
+                new_cache.update(k, v, layer_idx)
+            return new_cache
+        if hasattr(past_key_values, "key_cache"):
+            for layer_idx, (k_t, v_t) in enumerate(
+                zip(past_key_values.key_cache, past_key_values.value_cache, strict=True)
+            ):
+                new_cache.update(
+                    k_t.index_select(0, batch_indices),
+                    v_t.index_select(0, batch_indices),
+                    layer_idx,
+                )
+            return new_cache
+    return tuple(
+        (k.index_select(0, batch_indices), v.index_select(0, batch_indices))
+        for k, v in past_key_values
+    )
+
+
+def score_candidates_lcp_prefix_shared(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    max_seq_len: int = 192,
+    min_shared_prefix: int = 6,
+    max_suffix_batch: int = 256,
+) -> list[list[float]]:
+    """LCP-Exact Prefix-Shared Teacher Scoring (Design Final v3 / R2-H2).
+
+    1. Tokenizes every candidate jointly via ``encode_teacher_sequence`` so cross-boundary merges
+       across ``left | candidate`` are 100% preserved.
+    2. Clamps shared prefix length to ``min(len(lcp), min_first_active, min_seq_len - 2)`` so
+       zero active target tokens fall inside the prefix and every candidate has >= 2 suffix tokens.
+    3. Records with ``prefix_len < min_shared_prefix`` bypass KV caching and run batched full forward.
+    4. Records with ``prefix_len >= min_shared_prefix`` are grouped by exact ``prefix_len`` (zero
+       left-padding!) so prefixes prefill once per group and suffixes decode with explicit
+       ``position_ids`` and ``cache_position``.
+    """
+    if not records:
+        return []
+
+    base_model = getattr(model, "model", None)
+    lm_head = model.get_output_embeddings()
+    if base_model is None or lm_head is None:
+        return score_candidates_with_teacher_model(
+            model, tokenizer, records, device=device, dtype=dtype, max_seq_len=max_seq_len
+        )
+
+    anchor_id = _resolve_anchor_id(tokenizer)
+    pad_id = int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else anchor_id
+
+    n_rec = len(records)
+    results: list[list[float]] = [[] for _ in range(n_rec)]
+    fallback_indices: list[int] = []
+    # prefix_len -> list of (rec_idx, prefix_ids, suffix_seqs, suffix_active_masks)
+    by_plen: dict[int, list[tuple[int, list[int], list[list[int]], list[list[bool]]]]] = {}
+
+    for rec_idx, rec in enumerate(records):
+        left = str(rec.get("left", ""))
+        right = str(rec.get("right", ""))
+        candidates = [str(c) for c in rec.get("candidates", [])]
+        if not candidates:
+            continue
+        seqs: list[list[int]] = []
+        masks: list[list[bool]] = []
+        for cand in candidates:
+            seq, active = encode_teacher_sequence(tokenizer, left, cand, right, max_seq_len)
+            seqs.append(seq)
+            masks.append(active)
+
+        min_seq_len = min(len(s) for s in seqs)
+        min_first_active = min(m.index(True) for m in masks)
+        # Compute exact longest common prefix across all candidates (V4-M1: non-negative guard)
+        lcp_len = 0
+        lim = max(0, min(min_seq_len - 2, min_first_active))
+        while lcp_len < lim:
+            tok0 = seqs[0][lcp_len]
+            if all(s[lcp_len] == tok0 for s in seqs[1:]):
+                lcp_len += 1
+            else:
+                break
+
+        if lcp_len < min_shared_prefix or len(candidates) < 2:
+            fallback_indices.append(rec_idx)
+        else:
+            prefix_ids = seqs[0][:lcp_len]
+            suf_seqs = [s[lcp_len:] for s in seqs]
+            suf_masks = [m[lcp_len:] for m in masks]
+            by_plen.setdefault(lcp_len, []).append((rec_idx, prefix_ids, suf_seqs, suf_masks))
+
+    # 1. Fallback path for short/empty prefixes (batched full forward, zero KV overhead)
+    if fallback_indices:
+        fb_batch_recs = max(1, max_suffix_batch // 16)
+        for off in range(0, len(fallback_indices), fb_batch_recs):
+            sub_idxs = fallback_indices[off : off + fb_batch_recs]
+            sub_scores = score_candidates_with_teacher_model(
+                model,
+                tokenizer,
+                [records[i] for i in sub_idxs],
+                device=device,
+                dtype=dtype,
+                max_seq_len=max_seq_len,
+            )
+            for idx, sc in zip(sub_idxs, sub_scores, strict=True):
+                results[idx] = sc
+
+    # 2. Exact prefix-length groups (zero left-padding, batched prefix prefill + suffix decode)
+    for plen, group in by_plen.items():
+        # Chunk group so total candidate suffixes per decode <= max_suffix_batch
+        cursor = 0
+        while cursor < len(group):
+            chunk: list[tuple[int, list[int], list[list[int]], list[list[bool]]]] = []
+            tot_cands = 0
+            while cursor < len(group) and (not chunk or tot_cands + len(group[cursor][2]) <= max_suffix_batch):
+                chunk.append(group[cursor])
+                tot_cands += len(group[cursor][2])
+                cursor += 1
+
+            b_rec = len(chunk)
+            pref_ids_cpu = torch.tensor([item[1] for item in chunk], dtype=torch.long)
+            pref_ids = pref_ids_cpu.to(device, non_blocking=(device.type == "cuda"))
+            pref_attn = torch.ones((b_rec, plen), dtype=torch.long, device=device)
+            pref_pos = torch.arange(plen, dtype=torch.long, device=device).unsqueeze(0).expand(b_rec, -1)
+
+            flat_sufs: list[list[int]] = []
+            flat_masks: list[list[bool]] = []
+            rec_map: list[int] = []
+            cand_counts: list[int] = []
+            for local_r, (_, _, s_seqs, s_masks) in enumerate(chunk):
+                cand_counts.append(len(s_seqs))
+                for ss, sm in zip(s_seqs, s_masks, strict=True):
+                    flat_sufs.append(ss)
+                    flat_masks.append(sm)
+                    rec_map.append(local_r)
+
+            n_tot = len(flat_sufs)
+            max_suf = max(len(s) for s in flat_sufs)
+            suf_ids_cpu = torch.full((n_tot, max_suf), pad_id, dtype=torch.long)
+            suf_attn_cpu = torch.zeros((n_tot, max_suf), dtype=torch.long)
+            suf_active_cpu = torch.zeros((n_tot, max_suf - 1), dtype=torch.bool)
+            for row_i, (ss, sm) in enumerate(zip(flat_sufs, flat_masks, strict=True)):
+                sl = len(ss)
+                suf_ids_cpu[row_i, :sl] = torch.tensor(ss, dtype=torch.long)
+                suf_attn_cpu[row_i, :sl] = 1
+                suf_active_cpu[row_i, : sl - 1] = torch.tensor(sm, dtype=torch.bool)
+
+            suf_ids = suf_ids_cpu.to(device, non_blocking=(device.type == "cuda"))
+            suf_attn = suf_attn_cpu.to(device, non_blocking=(device.type == "cuda"))
+            suf_active = suf_active_cpu.to(device, non_blocking=(device.type == "cuda"))
+            rec_map_t = torch.tensor(rec_map, dtype=torch.long, device=device)
+
+            full_attn = torch.cat(
+                [torch.ones((n_tot, plen), dtype=torch.long, device=device), suf_attn], dim=1
+            )
+            suf_pos = torch.arange(plen, plen + max_suf, dtype=torch.long, device=device).unsqueeze(0).expand(n_tot, -1)
+            cache_pos = torch.arange(plen, plen + max_suf, dtype=torch.long, device=device)
+
+            with torch.inference_mode():
+                with autocast_context(device, dtype):
+                    pref_out = base_model(
+                        input_ids=pref_ids,
+                        attention_mask=pref_attn,
+                        position_ids=pref_pos,
+                        use_cache=True,
+                    )
+                    cand_pkv = _select_past_key_values_batch(pref_out.past_key_values, rec_map_t)
+                    del pref_out
+                    suf_hidden = base_model(
+                        input_ids=suf_ids,
+                        attention_mask=full_attn,
+                        position_ids=suf_pos,
+                        past_key_values=cand_pkv,
+                        cache_position=cache_pos,
+                        use_cache=False,
+                    ).last_hidden_state
+                    del cand_pkv
+                    active_hidden = suf_hidden[:, :-1, :][suf_active]
+                    active_logits = lm_head(active_hidden)
+
+                active_targets = suf_ids[:, 1:][suf_active]
+                active_nll = F.cross_entropy(active_logits.float(), active_targets, reduction="none")
+                tok_logp = torch.zeros((n_tot, max_suf - 1), dtype=torch.float32, device=device)
+                tok_logp[suf_active] = -active_nll
+                flat_scores = tok_logp.sum(dim=-1).tolist()
+
+            c_cur = 0
+            for (rec_idx, _, _, _), cnt in zip(chunk, cand_counts, strict=True):
+                results[rec_idx] = [float(x) for x in flat_scores[c_cur : c_cur + cnt]]
+                c_cur += cnt
+
+    return results
+
+
 def _count_existing_lines(path: Path) -> int:
     if not path.is_file():
         return 0

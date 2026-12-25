@@ -221,6 +221,7 @@ def save_hf_checkpoint(
     scheduler: LambdaLR | None = None,
     global_step: int | None = None,
     loss_history: list[float] | None = None,
+    extra_state: Mapping[str, Any] | None = None,
 ) -> Path:
     """Save HF model + tokenizer (plus optional optimizer/scheduler state for resume)."""
     out_path = Path(output_dir)
@@ -287,7 +288,7 @@ def save_hf_checkpoint(
                         if src_file.is_file() and src_file.resolve() != dst_file.resolve():
                             shutil.copy2(src_file, dst_file)
 
-    if optimizer is not None or scheduler is not None or global_step is not None:
+    if optimizer is not None or scheduler is not None or global_step is not None or extra_state is not None:
         state: dict[str, Any] = {
             "global_step": global_step if global_step is not None else 0,
             "loss_history": list(loss_history) if loss_history is not None else [],
@@ -296,6 +297,8 @@ def save_hf_checkpoint(
             state["optimizer_state_dict"] = optimizer.state_dict()
         if scheduler is not None:
             state["scheduler_state_dict"] = scheduler.state_dict()
+        if extra_state is not None:
+            state["extra_state"] = dict(extra_state)
         torch.save(state, out_path / TRAINING_STATE_FILENAME)
 
     return out_path
@@ -355,4 +358,5 @@ def load_training_state(
     return {
         "global_step": int(state.get("global_step", 0)),
         "loss_history": [float(x) for x in state.get("loss_history", [])],
+        "extra_state": dict(state.get("extra_state") or {}),
     }

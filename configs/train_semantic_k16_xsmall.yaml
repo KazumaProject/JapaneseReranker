@@ -1,6 +1,6 @@
-# Nazuna Semantic-K16 XSmall (33.4M / 6L / 16k vocab) Stage 2 config
-# Continues from Stage 1.5 semantic checkpoint (initialized from v6_xsmall)
-# Trained on K=16 real candidates with 2-teacher ensemble distillation & Android-exact right-context tokenization.
+# Nazuna Semantic-K16 v4.1 XSmall (33.4M / 6L / 16k vocab) Stage 2 config
+# Continues from 4.0B-token Stage 1.5 semantic checkpoint (initialized from v6_xsmall)
+# Trained on 4.0M unique K=16 real candidates (1.0 epoch, 100% 2-teacher native-Japanese calibrated).
 
 mode: prose
 seq_len: 192
@@ -21,7 +21,7 @@ fusion_cost_scale: 1000.0
 fusion_rank_weight: 0.0
 
 teacher_kd_lambda: 0.55
-teacher_tau: 1.2
+teacher_tau: 1.0
 stop_teacher_on_confident_mismatch: true
 teacher_mismatch_threshold: 0.20
 teacher_entropy_weighting: true
@@ -31,20 +31,20 @@ ref_kl_lambda: 0.04
 style_margin: 1.8
 style_margin_lambda: 1.0
 
-hard_neg_margin: 1.0
-hard_neg_margin_lambda: 0.25
+hard_neg_margin: 0.75
+hard_neg_margin_lambda: 0.20
 
-batch_size: 8
-gradient_accumulation_steps: 4
+batch_size: 32
+gradient_accumulation_steps: 2
 max_lr: 2.5e-5
 min_lr_ratio: 0.05
 embed_lr_scale: 0.15
 weight_decay: 0.01
-warmup_steps: 400
-max_steps: 24000
-epochs: 2
+warmup_steps: 1000
+max_steps: 62500
+epochs: 1
 max_grad_norm: 1.0
-save_every_steps: 2000
-eval_every_steps: 4000
-early_stop_patience: 4
+save_every_steps: 2500
+eval_every_steps: 2500
+early_stop_patience: 6
 seed: 606

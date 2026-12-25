@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -143,6 +143,193 @@ class PackedCausalLMDataset(Dataset[dict[str, torch.Tensor]]):
         }
 
 
+class SingleDocCausalLMDataset(Dataset[list[int]]):
+    """Memory-compact single-document dataset ([BOS] + doc + [EOS]) with zero cross-doc attention.
+
+    Stores all token IDs in a single contiguous int32 tensor + int64 offset array (~450 MB for
+    3.5M Japanese sentences instead of ~8 GB of Python lists).
+    """
+
+    def __init__(
+        self,
+        texts: Sequence[str],
+        tokenizer: PreTrainedTokenizerBase,
+        seq_len: int = 192,
+    ) -> None:
+        if seq_len < 3:
+            raise ValueError(f"seq_len must be >= 3, got {seq_len}.")
+        if not texts:
+            raise ValueError("Cannot build SingleDocCausalLMDataset from empty texts.")
+
+        import array
+
+        self.seq_len = seq_len
+        bos_id = int(tokenizer.bos_token_id) if tokenizer.bos_token_id is not None else 1
+        eos_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else 2
+        self.pad_id = int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else 0
+
+        flat = array.array("i")
+        offsets = array.array("q", [0])
+        max_body = seq_len - 2
+        batch_chunk = 8192
+        for i in range(0, len(texts), batch_chunk):
+            chunk_texts = list(texts[i : i + batch_chunk])
+            encoded = tokenizer(chunk_texts, add_special_tokens=False)["input_ids"]
+            for ids in encoded:
+                if not ids:
+                    continue
+                body = ids[:max_body]
+                flat.append(bos_id)
+                flat.extend(body)
+                flat.append(eos_id)
+                offsets.append(len(flat))
+
+        if len(offsets) <= 1:
+            raise ValueError("Tokenized corpus produced zero non-empty documents.")
+
+        self._flat = torch.frombuffer(memoryview(flat), dtype=torch.int32).clone()
+        self._offsets = torch.frombuffer(memoryview(offsets), dtype=torch.int64).clone()
+
+    def __len__(self) -> int:
+        return int(self._offsets.numel() - 1)
+
+    def __getitem__(self, index: int) -> list[int]:
+        st = int(self._offsets[index].item())
+        en = int(self._offsets[index + 1].item())
+        return self._flat[st:en].tolist()
+
+
+class SingleDocPadCollator:
+    """Right-pads single-document sequences; masks BOS and pad positions with label -100."""
+
+    def __init__(self, pad_id: int = 0) -> None:
+        self.pad_id = int(pad_id)
+
+    def __call__(self, seqs: list[list[int]]) -> dict[str, torch.Tensor]:
+        max_len = max(len(s) for s in seqs)
+        bs = len(seqs)
+        input_ids = torch.full((bs, max_len), self.pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((bs, max_len), dtype=torch.long)
+        labels = torch.full((bs, max_len), -100, dtype=torch.long)
+        for i, seq in enumerate(seqs):
+            n = len(seq)
+            t = torch.tensor(seq, dtype=torch.long)
+            input_ids[i, :n] = t
+            attention_mask[i, :n] = 1
+            # Do not predict position 0 (BOS); predict positions 1..n-1.
+            if n > 1:
+                labels[i, 1:n] = t[1:n]
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+
+
+class PreTokenizedMemmapDataset(Dataset[list[int]]):
+    """Disk-backed uint16 np.memmap dataset for pre-tokenized Stage 1.5 shards (V4-C2).
+
+    Streams pre-tokenized Parquet shards (column ``ids`` of uint16/int32 token lists, already
+    ``[BOS] + body + [EOS]``) once into ``tokens.uint16.bin`` + ``offsets.int64.npy`` under
+    ``memmap_dir``. Re-opens memmap lazily inside each DataLoader worker so 4.0B tokens
+    consume < 600 MB RAM total with zero fork hazards and zero A100 tokenization time.
+    """
+
+    def __init__(
+        self,
+        parquet_files: Sequence[Path],
+        memmap_dir: Path,
+        *,
+        pad_id: int = 0,
+        seq_len: int = 192,
+    ) -> None:
+        import numpy as np
+        import pyarrow.parquet as pq
+
+        self.pad_id = int(pad_id)
+        self.seq_len = int(seq_len)
+        memmap_dir.mkdir(parents=True, exist_ok=True)
+        self._tok_path = memmap_dir / "tokens.uint16.bin"
+        self._off_path = memmap_dir / "offsets.int64.npy"
+        done_marker = memmap_dir / "MEMMAP_READY"
+
+        if not (done_marker.is_file() and self._tok_path.is_file() and self._off_path.is_file()):
+            import array
+
+            offsets = array.array("q", [0])
+            total_toks = 0
+            tmp_tok = self._tok_path.with_suffix(".bin.tmp")
+            with tmp_tok.open("wb") as f_out:
+                for pf in parquet_files:
+                    tbl = pq.read_table(pf, columns=["ids"])
+                    col = tbl.column("ids")
+                    for chunk in col.chunks:
+                        vals = chunk.values.to_numpy(zero_copy_only=False)
+                        arr_off = chunk.offsets.to_numpy(zero_copy_only=False)
+                        if len(arr_off) <= 1:
+                            continue
+                        start_v = int(arr_off[0])
+                        end_v = int(arr_off[-1])
+                        sub_vals = np.ascontiguousarray(vals[start_v:end_v], dtype=np.uint16)
+                        f_out.write(sub_vals.tobytes())
+                        for j in range(1, len(arr_off)):
+                            seq_n = int(arr_off[j] - arr_off[j - 1])
+                            total_toks += seq_n
+                            offsets.append(total_toks)
+                    del tbl, col
+            tmp_tok.replace(self._tok_path)
+            np.save(str(self._off_path), np.frombuffer(memoryview(offsets), dtype=np.int64).copy())
+            done_marker.write_text(f"{len(offsets) - 1}\n{total_toks}\n", encoding="utf-8")
+
+        self._offsets = np.load(str(self._off_path), mmap_mode="r")
+        self._n_docs = int(len(self._offsets) - 1)
+        if self._n_docs <= 0:
+            raise ValueError(f"Pre-tokenized memmap at {memmap_dir} has zero documents.")
+        self._tok_mmap: Any = None
+
+    def _ensure_open(self) -> Any:
+        if self._tok_mmap is None:
+            import numpy as np
+
+            self._tok_mmap = np.memmap(str(self._tok_path), dtype=np.uint16, mode="r")
+        return self._tok_mmap
+
+    def __len__(self) -> int:
+        return self._n_docs
+
+    def __getitem__(self, index: int) -> list[int]:
+        mm = self._ensure_open()
+        st = int(self._offsets[index])
+        en = int(self._offsets[index + 1])
+        if en - st > self.seq_len:
+            en = st + self.seq_len
+        return mm[st:en].astype("int64").tolist()
+
+
+def _detect_pretokenized_parquet_files(input_paths: Sequence[Path]) -> list[Path]:
+    """Return sorted Parquet files if ALL resolved inputs are pre-tokenized (column 'ids')."""
+    import pyarrow.parquet as pq
+
+    files: list[Path] = []
+    for raw_path in input_paths:
+        p = Path(raw_path)
+        if p.is_dir():
+            pqs = sorted(p.glob("*.parquet"))
+            if not pqs:
+                return []
+            files.extend(pqs)
+        elif p.suffix == ".parquet":
+            files.append(p)
+        else:
+            return []
+    if not files:
+        return []
+    schema = pq.read_schema(files[0])
+    if "ids" in schema.names and "text" not in schema.names:
+        return files
+    return []
+
+
 @dataclass(frozen=True)
 class Stage1LMConfig:
     """Configuration for Step 1-A Causal LM pretraining."""
@@ -163,6 +350,9 @@ class Stage1LMConfig:
     max_grad_norm: float = 1.0
     save_every_steps: int = 0
     log_every_steps: int = 10
+    eval_every_steps: int = 0
+    eval_fn: Callable[[torch.nn.Module, int], None] | None = None
+    memmap_cache_dir: Path | None = None
     resume_from_checkpoint: Path | None = None
     device: str | None = None
     seed: int = 42
@@ -170,7 +360,9 @@ class Stage1LMConfig:
     teacher_model_path: Path | None = None
     kd_alpha: float = 0.5
     kd_temp: float = 1.5
+    kd_chunk_tokens: int = 4096
     embed_lr_scale: float = 1.0
+    single_doc_mode: bool = False
 
 
 def compute_stage1_kd_loss(
@@ -180,25 +372,38 @@ def compute_stage1_kd_loss(
     *,
     kd_alpha: float = 0.5,
     kd_temp: float = 1.5,
+    chunk_tokens: int = 4096,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute token-level Causal LM CE + KL distillation loss in float32."""
+    """Compute token-level Causal LM CE + KL distillation loss in float32 using chunked math (V4-M1)."""
     if kd_temp <= 0.0:
         raise ValueError(f"kd_temp must be > 0, got {kd_temp}.")
-    shift_s = student_logits[:, :-1, :].float()
-    shift_t = teacher_logits[:, :-1, :].float()
+    shift_s = student_logits[:, :-1, :]
+    shift_t = teacher_logits[:, :-1, :]
     shift_y = labels[:, 1:]
     valid = shift_y != -100
     s_valid = shift_s[valid]
     t_valid = shift_t[valid]
     y_valid = shift_y[valid]
-    if s_valid.numel() == 0:
+    n_valid = int(y_valid.numel())
+    if n_valid == 0:
         zero = student_logits.sum() * 0.0
         return zero, zero, zero
 
-    ce_loss = F.cross_entropy(s_valid, y_valid)
-    s_logp = F.log_softmax(s_valid / kd_temp, dim=-1)
-    t_prob = F.softmax(t_valid / kd_temp, dim=-1)
-    kd_loss = F.kl_div(s_logp, t_prob, reduction="batchmean") * (kd_temp * kd_temp)
+    step = max(1, int(chunk_tokens))
+    ce_sum = student_logits.new_zeros((), dtype=torch.float32)
+    kd_sum = student_logits.new_zeros((), dtype=torch.float32)
+    inv_temp = 1.0 / kd_temp
+    for off in range(0, n_valid, step):
+        s_c = s_valid[off : off + step].float()
+        t_c = t_valid[off : off + step].float()
+        y_c = y_valid[off : off + step]
+        ce_sum = ce_sum + F.cross_entropy(s_c, y_c, reduction="sum")
+        s_logp = F.log_softmax(s_c * inv_temp, dim=-1)
+        t_prob = F.softmax(t_c * inv_temp, dim=-1)
+        kd_sum = kd_sum + F.kl_div(s_logp, t_prob, reduction="sum")
+
+    ce_loss = ce_sum / n_valid
+    kd_loss = (kd_sum / n_valid) * (kd_temp * kd_temp)
     total = (1.0 - kd_alpha) * ce_loss + kd_alpha * kd_loss
     return total, ce_loss, kd_loss
 
@@ -215,8 +420,25 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
-    texts = _iter_raw_texts(config.input_paths)
-    dataset = PackedCausalLMDataset(texts=texts, tokenizer=tokenizer, seq_len=config.seq_len)
+    collate_fn = None
+    pretok_files = _detect_pretokenized_parquet_files(config.input_paths)
+    if pretok_files:
+        pad_id = int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else 0
+        mm_dir = config.memmap_cache_dir or (config.output_dir / "_memmap_cache")
+        dataset: Dataset[Any] = PreTokenizedMemmapDataset(
+            pretok_files, mm_dir, pad_id=pad_id, seq_len=config.seq_len
+        )
+        collate_fn = SingleDocPadCollator(pad_id=pad_id)
+    else:
+        texts = _iter_raw_texts(config.input_paths)
+        if config.single_doc_mode:
+            dataset = SingleDocCausalLMDataset(
+                texts=texts, tokenizer=tokenizer, seq_len=config.seq_len
+            )
+            collate_fn = SingleDocPadCollator(pad_id=dataset.pad_id)
+        else:
+            dataset = PackedCausalLMDataset(texts=texts, tokenizer=tokenizer, seq_len=config.seq_len)
+        del texts
 
     init_source: Path = (
         config.resume_from_checkpoint
@@ -280,6 +502,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
 
     global_step = 0
     loss_history: list[float] = []
+    consumed_samples = 0
     if config.resume_from_checkpoint is not None:
         restored = load_training_state(
             config.resume_from_checkpoint,
@@ -289,19 +512,31 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         )
         global_step = restored["global_step"]
         loss_history = restored["loss_history"]
+        consumed_samples = int(restored.get("extra_state", {}).get("consumed_samples", 0))
 
     use_grad_scaler = device.type == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
-    generator = torch.Generator()
-    generator.manual_seed(config.seed)
-    dataloader = DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        drop_last=False,
-        generator=generator,
-    )
+    n_items = len(dataset)
+    epoch_idx = consumed_samples // max(1, n_items)
+    offset_in_epoch = consumed_samples % max(1, n_items)
+
+    def _make_loader(ep: int, start_offset: int) -> DataLoader[Any]:
+        g = torch.Generator()
+        g.manual_seed(config.seed + ep)
+        perm = torch.randperm(n_items, generator=g).tolist()
+        indices = perm[start_offset:]
+        sub = torch.utils.data.Subset(dataset, indices)
+        nw = 2 if device.type == "cuda" else 0
+        return DataLoader(
+            sub,
+            batch_size=config.batch_size,
+            shuffle=False,
+            drop_last=False,
+            collate_fn=collate_fn,
+            num_workers=nw,
+            pin_memory=(device.type == "cuda"),
+        )
 
     optimizer.zero_grad(set_to_none=True)
     micro_step = 0
@@ -309,16 +544,20 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
     t_train_start = time.monotonic()
     start_step = global_step
     print(
-        f"[stage1_lm] Start training on {device} ({dtype}) | blocks={len(dataset):,} | "
-        f"total_steps={total_steps:,} | resume_step={global_step:,}",
+        f"[stage1_lm] Start training on {device} ({dtype}) | mode={'single_doc' if config.single_doc_mode else 'packed'} | "
+        f"items={n_items:,} | total_steps={total_steps:,} | resume_step={global_step:,} | consumed={consumed_samples:,}",
         flush=True,
     )
 
     while global_step < total_steps:
+        dataloader = _make_loader(epoch_idx, offset_in_epoch)
+        epoch_idx += 1
+        offset_in_epoch = 0
         for batch in dataloader:
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            labels = batch["labels"].to(device)
+            consumed_samples += int(batch["input_ids"].shape[0])
+            input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
+            attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
+            labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
 
             if teacher_model is not None:
                 with torch.no_grad(), autocast_context(device, dtype):
@@ -339,6 +578,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                         labels,
                         kd_alpha=config.kd_alpha,
                         kd_temp=config.kd_temp,
+                        chunk_tokens=config.kd_chunk_tokens,
                     )
             else:
                 with autocast_context(device, dtype):
@@ -386,13 +626,26 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                     sps = done_now / elapsed
                     eta_min = max(0, total_steps - global_step) / max(sps, 1e-6) / 60.0
                     cur_lr = scheduler.get_last_lr()[0]
+                    max_w_abs = max(
+                        float(p.detach().abs().max().item())
+                        for p in model.parameters()
+                        if p.numel() > 0
+                    )
                     print(
                         f"[stage1_lm] step={global_step:,}/{total_steps:,} "
                         f"({global_step / max(1, total_steps) * 100:.1f}%) | "
-                        f"loss={step_loss:.4f} | lr={cur_lr:.2e} | "
+                        f"loss={step_loss:.4f} | lr={cur_lr:.2e} | max|w|={max_w_abs:.3f} | "
                         f"{sps:.2f} step/s | ETA {eta_min:.1f} min",
                         flush=True,
                     )
+
+                if (
+                    config.eval_fn is not None
+                    and config.eval_every_steps > 0
+                    and global_step % config.eval_every_steps == 0
+                ):
+                    config.eval_fn(model, global_step)
+                    model.train()
 
                 if config.save_every_steps > 0 and global_step % config.save_every_steps == 0:
                     ckpt_dir = config.output_dir / f"checkpoint-{global_step}"
@@ -405,6 +658,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
                         scheduler=scheduler,
                         global_step=global_step,
                         loss_history=loss_history,
+                        extra_state={"consumed_samples": consumed_samples},
                     )
 
                 if global_step >= total_steps:
@@ -419,6 +673,7 @@ def train_stage1_lm(config: Stage1LMConfig) -> Stage1TrainResult:
         scheduler=scheduler,
         global_step=global_step,
         loss_history=loss_history,
+        extra_state={"consumed_samples": consumed_samples},
     )
 
     return Stage1TrainResult(

@@ -117,6 +117,9 @@ class Stage2Config:
     teacher_mismatch_threshold: float = 0.2
     teacher_entropy_weighting: bool = True
     fusion_config_path: Path | None = None
+    ref_model_path: Path | None = None
+    eval_baseline_model_path: Path | None = None
+    arrow_ipc_cache_dir: Path | None = None
 
     @classmethod
     def from_yaml(
@@ -225,7 +228,10 @@ def load_stage2_records(input_paths: Sequence[str | Path]) -> list[dict[str, Any
         if path.suffix.lower() == ".parquet":
             import pyarrow.parquet as pq
 
-            table = pq.read_table(path)
+            # C5 RAM fix: skip large unused diagnostic columns such as teacher_scores_per_model.
+            pf = pq.ParquetFile(path)
+            wanted = [c for c in pf.schema_arrow.names if c != "teacher_scores_per_model"]
+            table = pq.read_table(path, columns=wanted)
             for rec in table.to_pylist():
                 if not isinstance(rec, dict):
                     raise TypeError(f"Expected dict row in parquet {path}")
@@ -261,6 +267,292 @@ def _truncate_prefix_for_candidate(
     if pre_id is not None and prefix_ids and prefix_ids[0] == pre_id:
         return [int(pre_id), *prefix_ids[-(budget - 1) :]]
     return prefix_ids[-budget:]
+
+
+def _stage2_worker_init(_worker_id: int) -> None:
+    """Prevent PyArrow thread-pool fork deadlocks inside Linux DataLoader workers (V4-C3)."""
+    try:
+        import pyarrow as pa
+
+        pa.set_cpu_count(1)
+        pa.set_io_thread_count(1)
+    except Exception:
+        pass
+
+
+def _resolve_stage2_parquet_files(input_paths: Sequence[str | Path]) -> list[Path]:
+    files: list[Path] = []
+    for raw_path in input_paths:
+        p = Path(raw_path)
+        if p.is_dir():
+            pqs = sorted(p.glob("*.parquet"))
+            if not pqs:
+                return []
+            files.extend(pqs)
+        elif p.suffix == ".parquet":
+            files.append(p)
+        else:
+            return []
+    return files
+
+
+class Stage2ArrowMmapDataset(Dataset[dict[str, Any]]):
+    """Fork-safe uncompressed Arrow IPC memory-mapped Stage 2 dataset (V4-C3).
+
+    Converts Stage 2 Parquet shards once into an uncompressed Arrow IPC (Feather v2) file on disk
+    (excluding bulky ``teacher_scores_per_model``) and stores ONLY the IPC file path + compact
+    int32 valid-row indices. Each DataLoader worker lazily opens ``pa.memory_map(path, 'r')`` so
+    4.0M K=16 rows share < 4 GB OS page cache across workers with zero fork deadlocks.
+    """
+
+    _KEEP_COLS = (
+        "left",
+        "right",
+        "reading",
+        "candidates",
+        "label",
+        "viterbi_costs",
+        "costs",
+        "viterbi_scores",
+        "teacher_scores",
+        "style",
+        "style_alt_indices",
+        "is_noisy",
+        "teacher_tier_weight",
+    )
+
+    def __init__(
+        self,
+        parquet_files: Sequence[Path],
+        ipc_cache_dir: Path,
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        mode: str = "prose",
+        seq_len: int = 192,
+        max_candidates: int = 16,
+        max_left_chars: int = DEFAULT_PROSE_MAX_LEFT_CHARS,
+        max_right_chars: int = DEFAULT_PROSE_MAX_RIGHT_CHARS,
+    ) -> None:
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.ipc as pa_ipc
+        import pyarrow.parquet as pq
+
+        if seq_len < 4:
+            raise ValueError(f"seq_len must be >= 4, got {seq_len}.")
+        if max_candidates < 2:
+            raise ValueError(f"max_candidates must be >= 2, got {max_candidates}.")
+        if mode not in ("fim", "prose"):
+            raise ValueError(f"mode must be 'fim' or 'prose', got {mode!r}.")
+
+        self._tokenizer = tokenizer
+        self._mode = mode
+        self._seq_len = seq_len
+        self._max_candidates = max_candidates
+        self._max_left_chars = max_left_chars
+        self._max_right_chars = max_right_chars
+        self._mid_id: int | None = None
+        self._pre_id: int | None = None
+        self._bos_id: int | None = None
+        if mode == "fim":
+            mid_id = tokenizer.convert_tokens_to_ids(MID_TOKEN)
+            if mid_id is None or mid_id == tokenizer.unk_token_id:
+                raise ValueError(f"Tokenizer is missing special token {MID_TOKEN!r}.")
+            pre_id = tokenizer.convert_tokens_to_ids(PRE_TOKEN)
+            self._mid_id = int(mid_id)
+            self._pre_id = int(pre_id) if pre_id is not None else None
+        else:
+            self._bos_id = resolve_prose_bos_id(tokenizer)
+
+        ipc_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._ipc_path = ipc_cache_dir / "stage2_records.arrow"
+        self._idx_path = ipc_cache_dir / "valid_row_indices.int32.npy"
+        sig_path = ipc_cache_dir / "ARROW_IPC_READY"
+        expected_sig = "|".join(f"{p.name}:{p.stat().st_size}" for p in parquet_files)
+
+        if not (
+            sig_path.is_file()
+            and self._ipc_path.is_file()
+            and self._idx_path.is_file()
+            and sig_path.read_text(encoding="utf-8").strip() == expected_sig
+        ):
+            # Determine unified column set present across first shard
+            first_schema = pq.read_schema(parquet_files[0])
+            cols = [c for c in self._KEEP_COLS if c in first_schema.names]
+            tmp_ipc = self._ipc_path.with_suffix(".arrow.tmp")
+            valid_rows: list[int] = []
+            row_base = 0
+            writer: Any = None
+            try:
+                for pf in parquet_files:
+                    pf_schema = pq.read_schema(pf)
+                    read_cols = [c for c in cols if c in pf_schema.names]
+                    tbl = pq.read_table(pf, columns=read_cols)
+                    # Add null columns if any shard lacks optional column
+                    for c in cols:
+                        if c not in tbl.column_names:
+                            tbl = tbl.append_column(c, pa.nulls(tbl.num_rows, type=first_schema.field(c).type))
+                    tbl = tbl.select(cols)
+                    if writer is None:
+                        writer = pa_ipc.new_file(str(tmp_ipc), tbl.schema)
+                    # Pre-validate gold index & candidate count cheaply
+                    cands_col = tbl.column("candidates").to_pylist()
+                    labels_col = tbl.column("label").to_pylist()
+                    for local_i, (rc, rl) in enumerate(zip(cands_col, labels_col, strict=True)):
+                        if not rc or rl is None:
+                            continue
+                        kept = [k for k, c in enumerate(rc) if c]
+                        if len(kept) < 2:
+                            continue
+                        rl_i = int(rl)
+                        if rl_i not in kept:
+                            continue
+                        new_lbl = kept.index(rl_i)
+                        if len(kept) > max_candidates and new_lbl >= max_candidates:
+                            continue
+                        valid_rows.append(row_base + local_i)
+                    writer.write_table(tbl)
+                    row_base += tbl.num_rows
+                    del tbl, cands_col, labels_col
+            finally:
+                if writer is not None:
+                    writer.close()
+            tmp_ipc.replace(self._ipc_path)
+            np.save(str(self._idx_path), np.asarray(valid_rows, dtype=np.int32))
+            sig_path.write_text(expected_sig + "\n", encoding="utf-8")
+
+        self._valid_indices = np.load(str(self._idx_path), mmap_mode="r")
+        if len(self._valid_indices) == 0:
+            raise ValueError("No valid Stage 2 Arrow IPC examples remained after filtering.")
+        # Lazily opened per worker process (NEVER opened before fork!)
+        self._table: Any = None
+        self._mmap_src: Any = None
+
+    def _ensure_open(self) -> Any:
+        if self._table is None:
+            import pyarrow as pa
+            import pyarrow.ipc as pa_ipc
+
+            self._mmap_src = pa.memory_map(str(self._ipc_path), "r")
+            reader = pa_ipc.open_file(self._mmap_src)
+            self._table = reader.read_all()
+        return self._table
+
+    def __len__(self) -> int:
+        return int(len(self._valid_indices))
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        tbl = self._ensure_open()
+        row_i = int(self._valid_indices[index])
+        cols = tbl.column_names
+
+        def _val(name: str, default: Any = None) -> Any:
+            if name not in cols:
+                return default
+            v = tbl.column(name)[row_i].as_py()
+            return default if v is None else v
+
+        raw_cands = [str(c) for c in _val("candidates", [])]
+        kept_indices = [idx for idx, c in enumerate(raw_cands) if c]
+        candidates = [raw_cands[idx] for idx in kept_indices]
+        orig_to_new_all = {orig_idx: new_idx for new_idx, orig_idx in enumerate(kept_indices)}
+        label = orig_to_new_all[int(_val("label", 0))]
+        if len(candidates) > self._max_candidates:
+            kept_indices = kept_indices[: self._max_candidates]
+            candidates = candidates[: self._max_candidates]
+
+        left = str(_val("left", ""))
+        right = str(_val("right", ""))
+        style = normalize_style_prefix(_val("style", ""))
+        is_noisy = bool(_val("is_noisy", False))
+        tier_weight = float(_val("teacher_tier_weight", 1.0))
+
+        raw_vit = _val("viterbi_scores")
+        costs = _val("costs")
+        if costs is None:
+            costs = _val("viterbi_costs")
+        if costs is not None:
+            raw_vit = [-float(cost) for cost in costs]
+        vit_tuple: tuple[float, ...] | None = None
+        if isinstance(raw_vit, Sequence) and len(raw_vit) >= len(raw_cands):
+            vit_tuple = tuple(float(raw_vit[idx]) for idx in kept_indices)
+
+        raw_tch = _val("teacher_scores")
+        tch_tuple: tuple[float, ...] | None = None
+        if isinstance(raw_tch, Sequence) and len(raw_tch) >= len(raw_cands):
+            tch_tuple = tuple(float(raw_tch[idx]) for idx in kept_indices)
+
+        raw_alts = _val("style_alt_indices")
+        alt_tuple: tuple[int, ...] | None = None
+        if isinstance(raw_alts, Sequence):
+            orig_to_new = {orig_idx: new_idx for new_idx, orig_idx in enumerate(kept_indices)}
+            mapped_alts = [
+                orig_to_new[int(a)]
+                for a in raw_alts
+                if int(a) in orig_to_new and orig_to_new[int(a)] != label
+            ]
+            if mapped_alts:
+                alt_tuple = tuple(sorted(set(mapped_alts)))
+
+        cand_sequences: list[list[int]] = []
+        cand_prefix_lens: list[int] = []
+        if self._mode == "prose":
+            assert self._bos_id is not None
+            style_ids = build_prose_style_prefix_ids(self._tokenizer, style)
+            prefix_ids, has_left = build_prose_prefix_ids(
+                self._tokenizer, left, max_left_chars=self._max_left_chars, style=style
+            )
+            pinned = 1 + len(style_ids)
+            max_suffix_len = max(1, self._seq_len - pinned)
+            for cand in candidates:
+                cand_ids = build_prose_candidate_ids(
+                    self._tokenizer, cand, right, has_left=has_left, max_right_chars=self._max_right_chars
+                )
+                if len(cand_ids) > max_suffix_len:
+                    cand_ids = cand_ids[:max_suffix_len]
+                truncated_prefix = truncate_prose_prefix_for_candidate(
+                    prefix_ids,
+                    cand_len=len(cand_ids),
+                    seq_len=self._seq_len,
+                    bos_id=self._bos_id,
+                    pinned_prefix_len=pinned,
+                )
+                cand_sequences.append(truncated_prefix + cand_ids)
+                cand_prefix_lens.append(len(truncated_prefix))
+        else:
+            assert self._mid_id is not None
+            prefix_ids = build_fim_prefix_ids(self._tokenizer, left, right, str(_val("reading", "")))
+            for cand in candidates:
+                cand_ids = self._tokenizer.encode(cand, add_special_tokens=False)
+                if not cand_ids:
+                    cand_ids = [self._tokenizer.unk_token_id or 0]
+                if len(cand_ids) > self._seq_len - 2:
+                    cand_ids = cand_ids[: self._seq_len - 2]
+                truncated_prefix = truncate_prefix_for_candidate(
+                    prefix_ids,
+                    cand_len=len(cand_ids),
+                    seq_len=self._seq_len,
+                    pre_id=self._pre_id,
+                    mid_id=self._mid_id,
+                )
+                cand_sequences.append(truncated_prefix + cand_ids)
+                cand_prefix_lens.append(len(truncated_prefix))
+
+        item: dict[str, Any] = {
+            "sequences": cand_sequences,
+            "prefix_lens": cand_prefix_lens,
+            "label": label,
+            "has_context": bool(left or right),
+            "is_noisy": is_noisy,
+            "teacher_tier_weight": tier_weight,
+        }
+        if vit_tuple is not None:
+            item["viterbi_scores"] = vit_tuple
+        if tch_tuple is not None:
+            item["teacher_scores"] = tch_tuple
+        if alt_tuple is not None:
+            item["style_alt_indices"] = alt_tuple
+        return item
 
 
 class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
@@ -315,15 +607,18 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                 str,
                 tuple[int, ...] | None,
                 bool,
+                float,
             ]
         ] = []
         for rec in records:
             raw_cands = [str(c) for c in rec.get("candidates", [])]
             kept_indices = [idx for idx, c in enumerate(raw_cands) if c]
             candidates = [raw_cands[idx] for idx in kept_indices]
-            label = int(rec.get("label", -1))
-            if not candidates or not (0 <= label < len(candidates)):
+            raw_label = int(rec.get("label", -1))
+            orig_to_new_all = {orig_idx: new_idx for new_idx, orig_idx in enumerate(kept_indices)}
+            if raw_label not in orig_to_new_all:
                 continue
+            label = orig_to_new_all[raw_label]
 
             # Ensure gold candidate is preserved if slicing to max_candidates.
             if len(candidates) > max_candidates:
@@ -369,6 +664,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
 
             style_prefix = normalize_style_prefix(rec.get("style"))
             is_noisy = bool(rec.get("is_noisy", False))
+            tier_weight = float(rec.get("teacher_tier_weight", 1.0))
             self._records.append(
                 (
                     str(rec.get("left", "")),
@@ -381,6 +677,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
                     style_prefix,
                     alt_tuple,
                     is_noisy,
+                    tier_weight,
                 )
             )
 
@@ -402,6 +699,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             style,
             alt_tuple,
             is_noisy,
+            tier_weight,
         ) = self._records[index]
         cand_sequences: list[list[int]] = []
         cand_prefix_lens: list[int] = []
@@ -460,6 +758,7 @@ class Stage2ListwiseDataset(Dataset[dict[str, Any]]):
             "label": label,
             "has_context": bool(left or right),
             "is_noisy": is_noisy,
+            "teacher_tier_weight": tier_weight,
         }
         if vit_tuple is not None:
             item["viterbi_scores"] = list(vit_tuple)
@@ -570,6 +869,10 @@ class Stage2ListwiseCollator:
         batch_dict["is_noisy"] = torch.tensor(
             [bool(feat.get("is_noisy", False)) for feat in features],
             dtype=torch.bool,
+        )
+        batch_dict["teacher_tier_weight"] = torch.tensor(
+            [float(feat.get("teacher_tier_weight", 1.0)) for feat in features],
+            dtype=torch.float32,
         )
 
         return batch_dict
@@ -728,6 +1031,7 @@ def compute_stage2_loss_from_active_logits(
     fusion_cost_weight_noisy: float | None = None,
     teacher_scores: torch.Tensor | None = None,
     teacher_mask: torch.Tensor | None = None,
+    teacher_tier_weight: torch.Tensor | None = None,
     teacher_kd_lambda: float = 0.0,
     teacher_tau: float = 1.0,
     stop_teacher_on_confident_mismatch: bool = True,
@@ -825,16 +1129,31 @@ def compute_stage2_loss_from_active_logits(
     total_loss = listwise_loss + lm_lambda * lm_loss
 
     if hard_neg_margin > 0.0 and hard_neg_margin_lambda > 0.0:
-        margin_loss = _compute_hard_negative_margin_loss(
-            fused_scores,
-            valid_slots,
-            labels,
-            style_alt_mask=style_alt_mask if use_capped_style else None,
-            hard_neg_margin=hard_neg_margin,
-            pad_mask_value=pad_mask_value,
-        )
-        if margin_loss is not None:
-            total_loss = total_loss + hard_neg_margin_lambda * margin_loss
+        # R2-M2: gate hard_neg_margin to high-confidence teacher-agreed rows when teacher is present
+        # so ambiguous zero-ctx runner-ups are not forced apart artificially.
+        hn_valid = valid_slots
+        if teacher_scores is not None and teacher_mask is not None and bool(teacher_mask.any()):
+            t_full = teacher_scores.float().masked_fill(~valid_slots, -torch.inf)
+            t_gold = t_full.gather(1, labels.unsqueeze(1)).squeeze(1)
+            t_neg = t_full.scatter(1, labels.unsqueeze(1), -torch.inf).max(dim=-1).values
+            t_confident = (t_gold - t_neg) >= 0.5
+            # Allow rows without teacher (e.g. style_ortho) or with confident teacher agreement.
+            allow_hn = (~teacher_mask) | t_confident
+            if not bool(allow_hn.any()):
+                hn_valid = None
+            else:
+                hn_valid = valid_slots & allow_hn.unsqueeze(1)
+        if hn_valid is not None:
+            margin_loss = _compute_hard_negative_margin_loss(
+                fused_scores,
+                hn_valid,
+                labels,
+                style_alt_mask=style_alt_mask if use_capped_style else None,
+                hard_neg_margin=hard_neg_margin,
+                pad_mask_value=pad_mask_value,
+            )
+            if margin_loss is not None:
+                total_loss = total_loss + hard_neg_margin_lambda * margin_loss
 
     if use_capped_style:
         assert style_alt_mask is not None
@@ -847,25 +1166,33 @@ def compute_stage2_loss_from_active_logits(
         style_hinge_loss = per_row_hinge[has_alt].mean()
         total_loss = total_loss + style_margin_lambda * style_hinge_loss
 
+    # C3 fix: mask out Teacher KD on style_orthography rows (style_alt_mask active) since
+    # teachers are blind to style prefixes; Style-Bait rows have empty style_alt_mask so KD stays active.
+    effective_teacher_mask = teacher_mask
+    if effective_teacher_mask is not None and style_alt_mask is not None:
+        effective_teacher_mask = effective_teacher_mask & (~style_alt_mask.any(dim=-1))
+
     if (
         teacher_kd_lambda > 0.0
         and teacher_scores is not None
-        and teacher_mask is not None
-        and bool(teacher_mask.any())
+        and effective_teacher_mask is not None
+        and bool(effective_teacher_mask.any())
     ):
-        valid = valid_slots[teacher_mask]
-        t_sel = teacher_scores[teacher_mask].float().masked_fill(~valid, -torch.inf)
-        s_sel = score_matrix[teacher_mask]
+        valid = valid_slots[effective_teacher_mask]
+        t_sel = teacher_scores[effective_teacher_mask].float().masked_fill(~valid, -torch.inf)
+        s_sel = score_matrix[effective_teacher_mask]
         t_probs = F.softmax(t_sel / max(float(teacher_tau), 1e-4), dim=-1)
         s_logp = F.log_softmax(s_sel / tau, dim=-1)
         weights = teacher_weights(
             t_probs,
-            labels[teacher_mask],
+            labels[effective_teacher_mask],
             valid,
             stop_on_mismatch=stop_teacher_on_confident_mismatch,
             threshold=teacher_mismatch_threshold,
             entropy_weighting=teacher_entropy_weighting,
         )
+        if teacher_tier_weight is not None:
+            weights = weights * teacher_tier_weight[effective_teacher_mask].float()
         per_row_kl = F.kl_div(s_logp, t_probs, reduction="none").sum(-1)
         kd_loss = (weights * per_row_kl).mean()
         total_loss = total_loss + teacher_kd_lambda * kd_loss
@@ -898,6 +1225,7 @@ def compute_stage2_loss(
     fusion_rank_weight: float = 0.0,
     teacher_scores: torch.Tensor | None = None,
     teacher_mask: torch.Tensor | None = None,
+    teacher_tier_weight: torch.Tensor | None = None,
     teacher_kd_lambda: float = 0.0,
     teacher_tau: float = 1.0,
     stop_teacher_on_confident_mismatch: bool = True,
@@ -949,63 +1277,174 @@ def compute_stage2_loss(
 
 
 @torch.inference_mode()
-def validation_hits(model, tokenizer, rows: list[Row], config, fusion_config, device, dtype):
-    """Score the original pool, including singletons and gold missing from the pool."""
+def validation_hits_batched(
+    model,
+    tokenizer,
+    rows: list[Row],
+    config,
+    fusion_config,
+    device,
+    dtype,
+    *,
+    eval_batch_size: int = 32,
+) -> tuple[list[bool], list[bool]]:
+    """H1 fix: Batched GPU validation (<15s for 10.5k rows) returning (fused_hits, pure_lm_hits)."""
     was_training = model.training
-    hits = []
+    model.eval()
+    n_rows = len(rows)
+    fused_hits = [False] * n_rows
+    pure_hits = [False] * n_rows
+    t_val = time.perf_counter()
     try:
-        scorer = PyTorchFimScorer(
-            model,
-            tokenizer,
-            device=device,
-            mode=config.mode,
-            seq_len=config.seq_len,
-            max_left_chars=config.max_left_chars,
-            max_prose_right_chars=config.max_right_chars,
-            max_right_chars=config.max_right_chars,
-            alpha=0.0 if fusion_config else config.length_penalty_alpha,
+        if fusion_config is not None or config.mode != "prose":
+            # Fallback to PyTorchFimScorer when custom FusionConfig or FIM mode is requested.
+            scorer = PyTorchFimScorer(
+                model,
+                tokenizer,
+                device=device,
+                mode=config.mode,
+                seq_len=config.seq_len,
+                max_left_chars=config.max_left_chars,
+                max_prose_right_chars=config.max_right_chars,
+                max_right_chars=config.max_right_chars,
+                alpha=0.0 if fusion_config else config.length_penalty_alpha,
+            )
+            with autocast_context(device, dtype):
+                for idx, row in enumerate(rows):
+                    if row.gold_idx < 0:
+                        continue
+                    if fusion_config:
+                        raw_s, fused_s = scorer.score_with_fusion(
+                            row.costs, fusion_config, is_noisy=row.noisy, **row.inputs()
+                        )
+                        pure_hits[idx] = top1(raw_s) == row.gold_idx
+                        fused_hits[idx] = top1(fused_s) == row.gold_idx
+                    else:
+                        scores = scorer.score_candidates(**row.inputs())
+                        pure_hits[idx] = top1(scores) == row.gold_idx
+                        fused_hits[idx] = pure_hits[idx]
+            return fused_hits, pure_hits
+
+        bos_id = resolve_prose_bos_id(tokenizer)
+        pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+        alpha = float(config.length_penalty_alpha)
+
+        valid_indices = [i for i, r in enumerate(rows) if r.gold_idx >= 0 and len(r.candidates) >= 1]
+        for b_start in range(0, len(valid_indices), eval_batch_size):
+            b_idxs = valid_indices[b_start : b_start + eval_batch_size]
+            flat_seqs: list[list[int]] = []
+            flat_pref: list[int] = []
+            samp_ids: list[int] = []
+            cand_ids: list[int] = []
+            k_max = 0
+            for local_s, orig_i in enumerate(b_idxs):
+                row = rows[orig_i]
+                style_ids = build_prose_style_prefix_ids(tokenizer, row.style)
+                prefix_ids, has_left = build_prose_prefix_ids(
+                    tokenizer, row.left, max_left_chars=config.max_left_chars, style=row.style
+                )
+                pinned = 1 + len(style_ids)
+                max_suf = max(1, config.seq_len - pinned)
+                k_max = max(k_max, len(row.candidates))
+                for c_idx, cand in enumerate(row.candidates):
+                    suf = build_prose_candidate_ids(
+                        tokenizer, cand, row.right, has_left=has_left, max_right_chars=config.max_right_chars
+                    )
+                    if len(suf) > max_suf:
+                        suf = suf[:max_suf]
+                    pref = truncate_prose_prefix_for_candidate(
+                        prefix_ids, cand_len=len(suf), seq_len=config.seq_len, bos_id=bos_id, pinned_prefix_len=pinned
+                    )
+                    flat_seqs.append(pref + suf)
+                    flat_pref.append(len(pref))
+                    samp_ids.append(local_s)
+                    cand_ids.append(c_idx)
+
+            n_tot = len(flat_seqs)
+            max_len = max(len(s) for s in flat_seqs)
+            inp = torch.full((n_tot, max_len), pad_id, dtype=torch.long)
+            attn = torch.zeros((n_tot, max_len), dtype=torch.long)
+            cmask = torch.zeros((n_tot, max_len - 1), dtype=torch.float32)
+            for r_i, (seq, p_len) in enumerate(zip(flat_seqs, flat_pref, strict=True)):
+                sl = len(seq)
+                inp[r_i, :sl] = torch.tensor(seq, dtype=torch.long)
+                attn[r_i, :sl] = 1
+                if sl - 1 > p_len - 1:
+                    cmask[r_i, p_len - 1 : sl - 1] = 1.0
+
+            inp_d = inp.to(device)
+            attn_d = attn.to(device)
+            cmask_d = cmask.to(device)
+            active = cmask_d > 0.5
+            with autocast_context(device, dtype):
+                hidden = model.model(
+                    input_ids=inp_d, attention_mask=attn_d, use_cache=False
+                ).last_hidden_state[:, :-1, :]
+                act_logits = model.lm_head(hidden[active]).float()
+
+            act_targets = inp_d[:, 1:][active]
+            neg_lp = F.cross_entropy(act_logits, act_targets, reduction="none")
+            tok_lp = torch.zeros_like(cmask_d, dtype=torch.float32)
+            tok_lp[active] = -neg_lp
+            cand_sum = tok_lp.sum(dim=-1)
+            cand_len = cmask_d.sum(dim=-1).clamp(min=1.0)
+            cand_score = cand_sum / (cand_len.pow(alpha) if alpha != 0.0 else 1.0)
+
+            bs = len(b_idxs)
+            s_mat = torch.full((bs, k_max), PAD_SCORE_MASK, dtype=torch.float32, device=device)
+            v_slots = torch.zeros((bs, k_max), dtype=torch.bool, device=device)
+            s_idx_t = torch.tensor(samp_ids, dtype=torch.long, device=device)
+            c_idx_t = torch.tensor(cand_ids, dtype=torch.long, device=device)
+            s_mat[s_idx_t, c_idx_t] = cand_score
+            v_slots[s_idx_t, c_idx_t] = True
+
+            pure_preds = s_mat.argmax(dim=-1).cpu().tolist()
+            if config.use_viterbi_fusion:
+                vit_mat = torch.zeros((bs, k_max), dtype=torch.float32)
+                has_ctx = torch.tensor([rows[i].context for i in b_idxs], dtype=torch.bool)
+                is_n = torch.tensor([rows[i].noisy for i in b_idxs], dtype=torch.bool)
+                for local_s, orig_i in enumerate(b_idxs):
+                    cs = rows[orig_i].costs
+                    vit_mat[local_s, : len(cs)] = torch.tensor([-c for c in cs], dtype=torch.float32)
+                prior = _compute_viterbi_prior(
+                    s_mat,
+                    v_slots,
+                    viterbi_scores=vit_mat.to(device),
+                    viterbi_mask=None,
+                    fusion_cost_weight=config.fusion_cost_weight,
+                    fusion_cost_scale=config.fusion_cost_scale,
+                    fusion_rank_weight=config.fusion_rank_weight,
+                    use_context_adaptive_fusion=config.use_context_adaptive_fusion,
+                    has_context=has_ctx.to(device),
+                    is_noisy=is_n.to(device),
+                    fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
+                    fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
+                )
+                fused_preds = torch.where(v_slots, s_mat + prior, PAD_SCORE_MASK).argmax(dim=-1).cpu().tolist()
+            else:
+                fused_preds = pure_preds
+
+            for local_s, orig_i in enumerate(b_idxs):
+                g = rows[orig_i].gold_idx
+                pure_hits[orig_i] = pure_preds[local_s] == g
+                fused_hits[orig_i] = fused_preds[local_s] == g
+
+        elapsed = max(time.perf_counter() - t_val, 1e-6)
+        print(
+            f"[val-batched] {n_rows:,} rows in {elapsed:.1f}s ({n_rows / elapsed:.1f} rows/s) | "
+            f"pure={sum(pure_hits) / max(1, n_rows) * 100:.2f}% | fused={sum(fused_hits) / max(1, n_rows) * 100:.2f}%",
+            flush=True,
         )
-        t_val = time.perf_counter()
-        n_rows = len(rows)
-        with autocast_context(device, dtype):
-            for idx, row in enumerate(rows, 1):
-                if row.gold_idx < 0:
-                    hits.append(False)
-                    continue
-                if fusion_config:
-                    _, scores = scorer.score_with_fusion(
-                        row.costs, fusion_config, is_noisy=row.noisy, **row.inputs()
-                    )
-                else:
-                    scores = scorer.score_candidates(**row.inputs())
-                if not fusion_config and config.use_viterbi_fusion:
-                    matrix = torch.tensor([scores])
-                    prior = _compute_viterbi_prior(
-                        matrix,
-                        torch.ones_like(matrix, dtype=torch.bool),
-                        viterbi_scores=-torch.tensor([row.costs]),
-                        viterbi_mask=None,
-                        fusion_cost_weight=config.fusion_cost_weight,
-                        fusion_cost_scale=config.fusion_cost_scale,
-                        fusion_rank_weight=config.fusion_rank_weight,
-                        use_context_adaptive_fusion=config.use_context_adaptive_fusion,
-                        has_context=torch.tensor([row.context]),
-                        is_noisy=torch.tensor([row.noisy]),
-                        fusion_cost_weight_with_context=config.fusion_cost_weight_with_context,
-                        fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
-                    )
-                    scores = (matrix + prior)[0].tolist()
-                hits.append(top1(scores) == row.gold_idx)
-                if idx % 2000 == 0 or idx == n_rows:
-                    elapsed = max(time.perf_counter() - t_val, 1e-6)
-                    print(
-                        f"[val] {idx:,}/{n_rows:,} ({idx / n_rows * 100:.1f}%) | "
-                        f"{idx / elapsed:.1f} rows/s | acc={sum(hits) / idx * 100:.2f}%",
-                        flush=True,
-                    )
     finally:
         model.train(was_training)
-    return hits
+    return fused_hits, pure_hits
+
+
+@torch.inference_mode()
+def validation_hits(model, tokenizer, rows: list[Row], config, fusion_config, device, dtype):
+    """Backward-compatible wrapper returning fused hits via batched GPU validation."""
+    fused_hits, _ = validation_hits_batched(model, tokenizer, rows, config, fusion_config, device, dtype)
+    return fused_hits
 
 
 def validation_metrics(rows, hits, reference):
@@ -1030,22 +1469,43 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     fusion = (
         FusionConfig.from_yaml(config.fusion_config_path) if config.fusion_config_path else None
     )
-    val_rows = [row for path in config.val_input_paths for row in load_rows(path)]
+    val_slices: list[tuple[str, int, int]] = []
+    val_rows: list[Row] = []
+    for path in config.val_input_paths:
+        start_i = len(val_rows)
+        loaded = load_rows(path)
+        val_rows.extend(loaded)
+        val_slices.append((path.stem, start_i, len(val_rows)))
     set_seed(config.seed)
     device = select_device(config.device)
     dtype = torch.bfloat16 if device.type == "mps" else get_default_dtype(device)
 
     tokenizer = load_tokenizer(config.tokenizer_dir)
-    records = load_stage2_records(config.input_paths)
-    dataset = Stage2ListwiseDataset(
-        records=records,
-        tokenizer=tokenizer,
-        mode=config.mode,
-        seq_len=config.seq_len,
-        max_candidates=config.max_candidates,
-        max_left_chars=config.max_left_chars,
-        max_right_chars=config.max_right_chars,
-    )
+    pq_files = _resolve_stage2_parquet_files(config.input_paths)
+    if pq_files:
+        ipc_dir = config.arrow_ipc_cache_dir or (config.output_dir / "_stage2_arrow_ipc")
+        dataset: Dataset[dict[str, Any]] = Stage2ArrowMmapDataset(
+            parquet_files=pq_files,
+            ipc_cache_dir=ipc_dir,
+            tokenizer=tokenizer,
+            mode=config.mode,
+            seq_len=config.seq_len,
+            max_candidates=config.max_candidates,
+            max_left_chars=config.max_left_chars,
+            max_right_chars=config.max_right_chars,
+        )
+    else:
+        records = load_stage2_records(config.input_paths)
+        dataset = Stage2ListwiseDataset(
+            records=records,
+            tokenizer=tokenizer,
+            mode=config.mode,
+            seq_len=config.seq_len,
+            max_candidates=config.max_candidates,
+            max_left_chars=config.max_left_chars,
+            max_right_chars=config.max_right_chars,
+        )
+        del records
     collator = Stage2ListwiseCollator(tokenizer=tokenizer, seq_len=config.seq_len)
 
     init_source = (
@@ -1065,24 +1525,49 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     num_params = count_parameters(model)
 
     ref_model: LlamaForCausalLM | None = None
-    if config.ref_kl_lambda > 0.0 or val_rows:
-        ref_model = (
-            copy.deepcopy(model)
-            if not config.resume_from_checkpoint
-            else load_or_init_model(
-                config.model_path_or_config,
+    if config.ref_kl_lambda > 0.0 or (val_rows and config.eval_baseline_model_path is None):
+        if config.ref_model_path is not None:
+            ref_model = load_or_init_model(
+                config.ref_model_path,
                 tokenizer=tokenizer,
                 overrides=config.model_overrides,
             )
-        )
+        else:
+            ref_model = (
+                copy.deepcopy(model)
+                if not config.resume_from_checkpoint
+                else load_or_init_model(
+                    config.model_path_or_config,
+                    tokenizer=tokenizer,
+                    overrides=config.model_overrides,
+                )
+            )
         ref_model.to(device=device, dtype=dtype)
         ref_model.eval()
         for param in ref_model.parameters():
             param.requires_grad_(False)
 
-    ref_hits = []
+    ref_hits: list[bool] = []
+    ref_pure_hits: list[bool] = []
     if val_rows:
-        ref_hits = validation_hits(ref_model, tokenizer, val_rows, config, fusion, device, dtype)
+        # V4-H1: Allow decoupling --ref-model (e.g. Stage 1.5 for Ref-KL) from
+        # --eval-baseline-model (e.g. Base V6 for true W/L/Harm tracking).
+        if config.eval_baseline_model_path is not None:
+            eval_base = load_or_init_model(
+                config.eval_baseline_model_path,
+                tokenizer=tokenizer,
+                overrides=config.model_overrides,
+            ).to(device=device, dtype=dtype).eval()
+            ref_hits, ref_pure_hits = validation_hits_batched(
+                eval_base, tokenizer, val_rows, config, fusion, device, dtype
+            )
+            del eval_base
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        else:
+            ref_hits, ref_pure_hits = validation_hits_batched(
+                ref_model, tokenizer, val_rows, config, fusion, device, dtype
+            )
         if config.ref_kl_lambda <= 0:
             ref_model = None
 
@@ -1115,6 +1600,10 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     loss_history: list[float] = []
     listwise_history: list[float] = []
     lm_history: list[float] = []
+    consumed_samples = 0
+    best_step = None
+    best_score = -1.0
+    stale = 0
 
     if config.resume_from_checkpoint is not None:
         restored = load_training_state(
@@ -1125,20 +1614,38 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         )
         global_step = restored["global_step"]
         loss_history = restored["loss_history"]
+        extra = restored.get("extra_state") or {}
+        consumed_samples = int(extra.get("consumed_samples", 0))
+        best_score = float(extra.get("best_score", -1.0))
+        best_step = extra.get("best_step", None)
+        stale = int(extra.get("stale", 0))
 
     use_grad_scaler = device.type == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
-    generator = torch.Generator()
-    generator.manual_seed(config.seed)
-    dataloader = DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        drop_last=False,
-        collate_fn=collator,
-        generator=generator,
-    )
+    n_items = len(dataset)
+    epoch_idx = consumed_samples // max(1, n_items)
+    offset_in_epoch = consumed_samples % max(1, n_items)
+
+    def _make_stage2_loader(ep: int, start_offset: int) -> DataLoader[Any]:
+        g = torch.Generator()
+        g.manual_seed(config.seed + ep)
+        perm = torch.randperm(n_items, generator=g).tolist()
+        indices = perm[start_offset:]
+        sub = torch.utils.data.Subset(dataset, indices)
+        nw = 2 if device.type == "cuda" else 0
+        dl_kwargs: dict[str, Any] = {
+            "batch_size": config.batch_size,
+            "shuffle": False,
+            "drop_last": False,
+            "collate_fn": collator,
+            "num_workers": nw,
+            "pin_memory": (device.type == "cuda"),
+        }
+        if nw > 0:
+            dl_kwargs["worker_init_fn"] = _stage2_worker_init
+            dl_kwargs["persistent_workers"] = False
+        return DataLoader(sub, **dl_kwargs)
 
     optimizer.zero_grad(set_to_none=True)
     micro_step = 0
@@ -1149,25 +1656,26 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
     start_step = global_step
     print(
         f"[stage2] starting ({config.mode}) on {device} ({dtype}) | "
-        f"records={len(dataset):,} | params={num_params:,} | "
+        f"records={n_items:,} | params={num_params:,} | "
         f"batch={config.batch_size}x{config.gradient_accumulation_steps} | "
-        f"total_steps={total_steps:,}",
+        f"total_steps={total_steps:,} | resume_step={global_step:,} | consumed={consumed_samples:,}",
         flush=True,
     )
 
     validation_history = []
-    best_step = None
-    best_score = -1.0
-    stale = 0
     stopped = False
     while global_step < total_steps and not stopped:
+        dataloader = _make_stage2_loader(epoch_idx, offset_in_epoch)
+        epoch_idx += 1
+        offset_in_epoch = 0
         for batch in dataloader:
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            cand_mask = batch["cand_mask"].to(device)
-            sample_indices = batch["sample_indices"].to(device)
-            cand_indices = batch["cand_indices"].to(device)
-            labels = batch["labels"].to(device)
+            consumed_samples += int(batch["labels"].shape[0])
+            input_ids = batch["input_ids"].to(device, non_blocking=(device.type == "cuda"))
+            attention_mask = batch["attention_mask"].to(device, non_blocking=(device.type == "cuda"))
+            cand_mask = batch["cand_mask"].to(device, non_blocking=(device.type == "cuda"))
+            sample_indices = batch["sample_indices"].to(device, non_blocking=(device.type == "cuda"))
+            cand_indices = batch["cand_indices"].to(device, non_blocking=(device.type == "cuda"))
+            labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
             viterbi_scores = (
                 batch["viterbi_scores"].to(device) if "viterbi_scores" in batch else None
             )
@@ -1179,6 +1687,9 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
             )
             teacher_mask = (
                 batch["teacher_mask"].to(device) if "teacher_mask" in batch else None
+            )
+            teacher_tier_weight = (
+                batch["teacher_tier_weight"].to(device) if "teacher_tier_weight" in batch else None
             )
             style_alt_mask = (
                 batch["style_alt_mask"].to(device) if "style_alt_mask" in batch else None
@@ -1234,6 +1745,7 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                     fusion_cost_weight_noisy=config.fusion_cost_weight_noisy,
                     teacher_scores=teacher_scores,
                     teacher_mask=teacher_mask,
+                    teacher_tier_weight=teacher_tier_weight,
                     teacher_kd_lambda=config.teacher_kd_lambda,
                     teacher_tau=config.teacher_tau,
                     stop_teacher_on_confident_mismatch=config.stop_teacher_on_confident_mismatch,
@@ -1313,17 +1825,46 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
                         scheduler=scheduler,
                         global_step=global_step,
                         loss_history=loss_history,
+                        extra_state={
+                            "consumed_samples": consumed_samples,
+                            "best_score": best_score,
+                            "best_step": best_step,
+                            "stale": stale,
+                        },
                     )
 
                 if val_rows and (
                     global_step % config.eval_every_steps == 0 or global_step == total_steps
                 ):
-                    hits = validation_hits(
+                    hits, pure_hits = validation_hits_batched(
                         model, tokenizer, val_rows, config, fusion, device, dtype
                     )
                     metrics = validation_metrics(val_rows, hits, ref_hits)
+                    val_pure_top1 = sum(pure_hits) / max(1, len(val_rows))
+                    per_slice: dict[str, dict[str, Any]] = {}
+                    for sname, s0, s1 in val_slices:
+                        if s1 > s0:
+                            sm = paired_metrics(val_rows[s0:s1], hits[s0:s1], ref_hits[s0:s1])
+                            pm = paired_metrics(val_rows[s0:s1], pure_hits[s0:s1], ref_pure_hits[s0:s1])
+                            per_slice[sname] = {
+                                "fused": round(sm["strict"], 4),
+                                "pure": round(pm["strict"], 4),
+                                "w": sm["wins"],
+                                "l": sm["losses"],
+                                "pure_w": pm["wins"],
+                                "pure_l": pm["losses"],
+                            }
                     validation_history.append({"step": global_step, **metrics})
-                    print(f"[stage2] {json.dumps(validation_history[-1])}", flush=True)
+                    rich_entry = {
+                        "step": global_step,
+                        **metrics,
+                        "val_pure_top1": val_pure_top1,
+                        "slices": per_slice,
+                    }
+                    print(f"[stage2] {json.dumps(rich_entry, ensure_ascii=False)}", flush=True)
+                    config.output_dir.mkdir(parents=True, exist_ok=True)
+                    with (config.output_dir / "validation_slices_history.jsonl").open("a", encoding="utf-8") as sf:
+                        sf.write(json.dumps(rich_entry, ensure_ascii=False) + "\n")
                     if metrics["val_fused_top1"] > best_score:
                         best_score = metrics["val_fused_top1"]
                         stale = 0
@@ -1350,6 +1891,12 @@ def train_stage2(config: Stage2Config) -> Stage2TrainResult:
         scheduler=scheduler,
         global_step=global_step,
         loss_history=loss_history,
+        extra_state={
+            "consumed_samples": consumed_samples,
+            "best_score": best_score,
+            "best_step": best_step,
+            "stale": stale,
+        },
     )
 
     return Stage2TrainResult(
