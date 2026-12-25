@@ -425,6 +425,16 @@ def _hash64(text: str) -> int:
     return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "little")
 
 
+def _b3_reading_bucket(reading: str) -> str:
+    """Deterministic reading split ONLY for context-free B3 zero_ctx_short_k16 (85% train / 10% dev / 5% holdout)."""
+    b = _hash64("b3rd:" + reading) % 100
+    if b < 85:
+        return "train"
+    if b < 95:
+        return "dev_val"
+    return "holdout_val"
+
+
 def _extract_official_benchmark_texts() -> tuple[list[str], dict[str, int]]:
     """Load ALL official benchmark texts with hard-asserted counts (identical to v3)."""
     from python.data.build_semantic_k16_vnext import (
@@ -848,7 +858,7 @@ def run_pass0_val(
 
     max_dev_sents = max(4000, int(180_000 * scale))
     max_hold_sents = max(2500, int(100_000 * scale))
-    max_warmup = max(20_000, int(250_000 * min(scale * 4, 1.0)))
+    max_warmup = max(20_000, int(600_000 * min(scale * 2, 1.0)))
 
     def _absorb(s: str) -> None:
         dg = _hash64(s)
@@ -933,33 +943,27 @@ def run_pass0_val(
     dev_spans, _ = _run_pool(dev_sents, collect_priors=False)
     holdout_spans, _ = _run_pool(holdout_sents, collect_priors=False)
 
-    # Enforce strict Dev vs Holdout reading disjointness (clean + noisy)
-    holdout_rds: set[str] = {rd for lst in holdout_spans.values() for _, _, rd, _ in lst}
-    dev_rds: set[str] = set()
-    for k in list(dev_spans.keys()):
-        kept = []
-        for item in dev_spans[k]:
-            if item[2] not in holdout_rds:
-                kept.append(item)
-                dev_rds.add(item[2])
-        dev_spans[k] = kept
+    # Context-dependent pillars (B1/B2/B4/B5/B6/B7) are strictly DOCUMENT/SENTENCE-DISJOINT
+    # (>=15-char Aho-Corasick zero substring leak), NOT reading-banned — otherwise banning the top
+    # 907 JMdict `uk` words & common homophones from Train/Dev would starve hiragana_guard & IME vocab!
+    # Context-free B3 (zero_ctx_short_k16) enforces STRICT deterministic reading-disjointness via
+    # _b3_reading_bucket(rd) (85% train / 10% dev / 5% holdout) so zero-ctx memorization is 0%.
+    dev_spans["b3_zero"] = [x for x in dev_spans["b3_zero"] if _b3_reading_bucket(x[2]) == "dev_val"]
+    holdout_spans["b3_zero"] = [x for x in holdout_spans["b3_zero"] if _b3_reading_bucket(x[2]) == "holdout_val"]
 
-    def _noisy_jobs(src: Sequence[tuple[str, str, str, str]], forbid: set[str]) -> tuple[list[tuple[str, str, str, str, str, int, bool]], set[str]]:
+    def _noisy_jobs(src: Sequence[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str, str, int, bool]]:
         jobs = []
-        used: set[str] = set()
         for left, right, rd, gold in src:
             stripped, n_om = strip_kana_modifiers(rd)
-            if n_om >= 1 and stripped != rd and stripped not in forbid:
+            if n_om >= 1 and stripped != rd:
                 jobs.append((left, right, stripped, rd, gold, n_om, True))
-                used.add(stripped)
             typo = generate_flick_typo_reading(rd, rng, num_edits=1)
-            if typo is not None and typo[0] != rd and typo[0] not in forbid:
+            if typo is not None and typo[0] != rd:
                 jobs.append((left, right, typo[0], rd, gold, typo[1], False))
-                used.add(typo[0])
-        return jobs, used
+        return jobs
 
-    hold_noisy, hold_noisy_rds = _noisy_jobs(holdout_spans["b6_omis"], dev_rds)
-    dev_noisy, dev_noisy_rds = _noisy_jobs(dev_spans["b6_omis"], holdout_rds | hold_noisy_rds)
+    hold_noisy = _noisy_jobs(holdout_spans["b6_omis"])
+    dev_noisy = _noisy_jobs(dev_spans["b6_omis"])
 
     all_rds = set()
     for sp in (dev_spans, holdout_spans):
@@ -1196,34 +1200,36 @@ def run_pass0_val(
     val_dir.mkdir(parents=True, exist_ok=True)
     hold_dir.mkdir(parents=True, exist_ok=True)
 
-    dev_used_rds: set[str] = set()
-    hold_used_rds: set[str] = set()
+    dev_b3_rds: set[str] = set()
+    hold_b3_rds: set[str] = set()
     dev_counts: dict[str, int] = {}
     hold_counts: dict[str, int] = {}
 
     for sname, rows in dev_slices.items():
         if rows:
             pq.write_table(pa.Table.from_pylist(rows), val_dir / f"{sname}.parquet", compression="zstd")
-            for r in rows:
-                dev_used_rds.add(r["reading"])
+            if sname == "val_zero_ctx_short_k16":
+                for r in rows:
+                    dev_b3_rds.add(r["reading"])
         dev_counts[sname] = len(rows)
 
     for sname, rows in hold_slices.items():
         if rows:
             pq.write_table(pa.Table.from_pylist(rows), hold_dir / f"{sname}.parquet", compression="zstd")
-            for r in rows:
-                hold_used_rds.add(r["reading"])
+            if sname == "val_zero_ctx_short_k16":
+                for r in rows:
+                    hold_b3_rds.add(r["reading"])
         hold_counts[sname] = len(rows)
 
-    assert dev_used_rds.isdisjoint(hold_used_rds), "Dev and Holdout readings overlapped!"
+    assert dev_b3_rds.isdisjoint(hold_b3_rds), "Dev and Holdout B3 zero-ctx readings overlapped!"
 
-    # Save frozen Pass 0 leak guard (21k selected Val source sentences + all Val readings + warm-up prior)
+    # Save frozen Pass 0 leak guard (21k selected Val source sentences + B3 zero-ctx Val readings + warm-up prior)
     guard_payload = {
         "official_benchmarks": bench_counts,
         "dev_counts": dev_counts,
         "holdout_counts": hold_counts,
         "val_source_sentences": list(dict.fromkeys(dev_srcs + hold_srcs)),
-        "val_readings": sorted(dev_used_rds | hold_used_rds),
+        "val_b3_readings": sorted(dev_b3_rds | hold_b3_rds),
         "warmup_prior": {rd: dict(cnt) for rd, cnt in corpus_prior.items() if sum(cnt.values()) >= 4},
     }
     guard_path = output_dir / "pass0_leak_guard.json"
@@ -1250,14 +1256,14 @@ def run_pass0_val(
 
     elapsed = time.monotonic() - t0
     LOGGER.info(
-        "[pass0] COMPLETE in %.1fs | dev=%d %s | holdout=%d %s | frozen_val_sources=%d | frozen_val_rds=%d",
+        "[pass0] COMPLETE in %.1fs | dev=%d %s | holdout=%d %s | frozen_val_sources=%d | frozen_val_b3_rds=%d",
         elapsed,
         sum(dev_counts.values()),
         dev_counts,
         sum(hold_counts.values()),
         hold_counts,
         len(guard_payload["val_source_sentences"]),
-        len(guard_payload["val_readings"]),
+        len(guard_payload["val_b3_readings"]),
     )
     return guard_payload
 
@@ -1355,7 +1361,49 @@ def run_pass1_stage1_5(
     total_toks_xs = 0
     total_toks_sm = 0
     staged_upload: list[str] = []
+    staged_text_upload: list[str] = []
     keep_local = {"shard_000.parquet", "shard_001.parquet"}
+    # Upload first 5 raw text shards (1.0M docs for inspection & imatrix_calib) + ALL 175 uint16 shards
+    # for XSmall & Small! Avoids ~9.5 GB redundant text upload on home uplink while keeping 100% of 4.0B tokens.
+    max_text_upload_shards = 5 if scale >= 0.25 else 9999
+    upload_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pending_upload_fut: concurrent.futures.Future[None] | None = None
+
+    def _submit_upload_batch(tok_batch: list[str], txt_batch: list[str]) -> None:
+        nonlocal pending_upload_fut
+        if not hf_upload_repo or (not tok_batch and not txt_batch):
+            return
+        if pending_upload_fut is not None:
+            pending_upload_fut.result()
+
+        def _do_upload() -> None:
+            if txt_batch:
+                _upload_and_maybe_prune(
+                    api,
+                    hf_upload_repo,
+                    s15_txt_dir,
+                    "stage1_5_semantic",
+                    txt_batch,
+                    f"Upload v4.1 stage1_5_semantic sample/calib shards ({txt_batch[0]}..{txt_batch[-1]})",
+                    prune_after_upload=prune_after_upload,
+                    keep_local_names=keep_local,
+                )
+            for d_loc, sub in (
+                (s15_xs_dir, "stage1_5_tokens_xsmall"),
+                (s15_sm_dir, "stage1_5_tokens_small"),
+            ):
+                _upload_and_maybe_prune(
+                    api,
+                    hf_upload_repo,
+                    d_loc,
+                    sub,
+                    tok_batch,
+                    f"Upload v4.1 {sub} batch ({tok_batch[0]}..{tok_batch[-1]})",
+                    prune_after_upload=prune_after_upload,
+                    keep_local_names=keep_local,
+                )
+
+        pending_upload_fut = upload_executor.submit(_do_upload)
 
     def _flush_shard(force: bool = False) -> None:
         nonlocal shard_idx, total_docs, total_toks_xs, total_toks_sm
@@ -1363,10 +1411,13 @@ def run_pass1_stage1_5(
             return
         rng.shuffle(buf_rows)
         sname = f"shard_{shard_idx:03d}.parquet"
-        txt_path = s15_txt_dir / sname
-        tmp = txt_path.with_suffix(".parquet.tmp")
-        pq.write_table(pa.Table.from_pylist(buf_rows), tmp, compression="zstd")
-        tmp.replace(txt_path)
+        if shard_idx < max_text_upload_shards or not hf_upload_repo:
+            txt_path = s15_txt_dir / sname
+            tmp = txt_path.with_suffix(".parquet.tmp")
+            pq.write_table(pa.Table.from_pylist(buf_rows), tmp, compression="zstd")
+            tmp.replace(txt_path)
+            if shard_idx < max_text_upload_shards:
+                staged_text_upload.append(sname)
 
         texts_only = [r["text"] for r in buf_rows]
         t_xs = _batch_tokenize_to_uint16_parquet(texts_only, tok_xsmall, s15_xs_dir / sname, seq_len=192)
@@ -1387,22 +1438,9 @@ def run_pass1_stage1_5(
             dict(counts),
         )
         if hf_upload_repo and len(staged_upload) >= upload_every_shards:
-            for d_loc, sub in (
-                (s15_txt_dir, "stage1_5_semantic"),
-                (s15_xs_dir, "stage1_5_tokens_xsmall"),
-                (s15_sm_dir, "stage1_5_tokens_small"),
-            ):
-                _upload_and_maybe_prune(
-                    api,
-                    hf_upload_repo,
-                    d_loc,
-                    sub,
-                    list(staged_upload),
-                    f"Upload v4.1 {sub} batch ({staged_upload[0]}..{staged_upload[-1]})",
-                    prune_after_upload=prune_after_upload,
-                    keep_local_names=keep_local,
-                )
+            _submit_upload_batch(list(staged_upload), list(staged_text_upload))
             staged_upload.clear()
+            staged_text_upload.clear()
 
     def _add_doc(text: str, source: str) -> bool:
         if source not in ("wiktionary_semantic", "wordnet_clean") and _SPACE_LIST_CHUNK_RE.search(text):
@@ -1587,23 +1625,13 @@ def run_pass1_stage1_5(
                         break
 
     _flush_shard(force=True)
-    if hf_upload_repo and staged_upload:
-        for d_loc, sub in (
-            (s15_txt_dir, "stage1_5_semantic"),
-            (s15_xs_dir, "stage1_5_tokens_xsmall"),
-            (s15_sm_dir, "stage1_5_tokens_small"),
-        ):
-            _upload_and_maybe_prune(
-                api,
-                hf_upload_repo,
-                d_loc,
-                sub,
-                list(staged_upload),
-                f"Upload final v4.1 {sub} batch ({staged_upload[0]}..{staged_upload[-1]})",
-                prune_after_upload=prune_after_upload,
-                keep_local_names=keep_local,
-            )
+    if hf_upload_repo and (staged_upload or staged_text_upload):
+        _submit_upload_batch(list(staged_upload), list(staged_text_upload))
         staged_upload.clear()
+        staged_text_upload.clear()
+    if pending_upload_fut is not None:
+        pending_upload_fut.result()
+    upload_executor.shutdown(wait=True)
 
     summary = {
         "total_chunks": total_docs,
@@ -1648,7 +1676,7 @@ def run_pass2_stage2(
 
     bench_texts, _ = _extract_official_benchmark_texts()
     leak_filter = FastAhoLeakFilter(bench_texts + guard["val_source_sentences"])
-    val_rds_forbidden: set[str] = set(guard["val_readings"])
+    val_b3_rds_forbidden: set[str] = set(guard.get("val_b3_readings", []))
     corpus_prior: dict[str, Counter[str]] = defaultdict(Counter)
     for rd, mp in guard.get("warmup_prior", {}).items():
         corpus_prior[rd].update(mp)
@@ -1782,8 +1810,6 @@ def run_pass2_stage2(
                 right = str(rec.get("right", ""))
                 if lbl < 0 or lbl >= len(cands) or len(cands) < 2 or len(costs) < len(cands):
                     continue
-                if rd in val_rds_forbidden:
-                    continue
                 full_str = f"{left}{cands[lbl]}{right}"
                 if _SPAM_KEYWORDS_RE.search(full_str) or leak_filter.is_leaked(full_str):
                     continue
@@ -1835,19 +1861,23 @@ def run_pass2_stage2(
                 for sf, c in cnts.items():
                     corpus_prior[rd][sf] += c
 
-        # Filter out forbidden Val readings
-        for k in list(merged.keys()):
-            merged[k] = [item for item in merged[k] if item[2] not in val_rds_forbidden]
+        # Enforce strict reading disjointness ONLY on context-free B3 zero_ctx_short_k16!
+        # Context-dependent pillars use full Japanese vocabulary (all 907 uk + 42.9k homophones)
+        # with 100% document/sentence & >=15-char substring isolation from Val!
+        merged["b3_zero"] = [
+            item for item in merged["b3_zero"]
+            if _b3_reading_bucket(item[2]) == "train" and item[2] not in val_b3_rds_forbidden
+        ]
 
         # Prepare noisy jobs for B6 rescue
         noisy_jobs: list[tuple[str, str, str, str, str, int, bool]] = []
         if counts["omission_flick_rescue_k16"] < targets["omission_flick_rescue_k16"]:
             for left, right, rd, gold in merged["b6_omis"]:
                 stripped, n_om = strip_kana_modifiers(rd)
-                if n_om >= 1 and stripped != rd and stripped not in val_rds_forbidden:
+                if n_om >= 1 and stripped != rd:
                     noisy_jobs.append((left, right, stripped, rd, gold, n_om, True))
                 typo = generate_flick_typo_reading(rd, rng, num_edits=1)
-                if typo is not None and typo[0] != rd and typo[0] not in val_rds_forbidden:
+                if typo is not None and typo[0] != rd:
                     noisy_jobs.append((left, right, typo[0], rd, gold, typo[1], False))
 
         # Batch-convert only missing unique readings via native C++ Sumire K=16

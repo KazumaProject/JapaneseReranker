@@ -100,7 +100,7 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
         p_counts = Counter()
         tier_counts = Counter()
         issues = Counter()
-        readings: set[str] = set()
+        b3_readings: set[str] = set()
         full_texts: list[str] = []
         samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
@@ -112,7 +112,8 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
                 tier = int(r.get("distill_tier", -1))
                 tier_counts[tier] += 1
                 rd = str(r.get("reading", ""))
-                readings.add(rd)
+                if p == "zero_ctx_short_k16":
+                    b3_readings.add(rd)
                 cands = r.get("candidates") or []
                 costs = r.get("viterbi_costs") or []
                 lbl = int(r.get("label", -1))
@@ -177,13 +178,13 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
                 "issues": dict(issues),
                 "samples": dict(samples),
             },
-            readings,
+            b3_readings,
             full_texts,
         )
 
-    dev_res, dev_rds, dev_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_val", "dev_val")
-    hold_res, hold_rds, hold_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_holdout", "holdout_val")
-    train_res, train_rds, _ = _scan_stage2_dir(dataset_dir / "stage2_k16_raw", "train")
+    dev_res, dev_b3_rds, dev_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_val", "dev_val")
+    hold_res, hold_b3_rds, hold_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_holdout", "holdout_val")
+    train_res, train_b3_rds, train_texts = _scan_stage2_dir(dataset_dir / "stage2_k16_raw", "train")
 
     # Cross-split leak checks (FastAhoLeakFilter: exact >=15-char, ~100x faster)
     val_lf = FastAhoLeakFilter(dev_texts + hold_texts, min_match_chars=DEFAULT_MIN_LEAK_MATCH_CHARS)
@@ -192,6 +193,7 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
         for txt in pq.read_table(pf, columns=["text"]).column("text").to_pylist():
             if val_lf.is_leaked(txt):
                 s15_val_leak += 1
+    s2_val_leak = sum(1 for txt in train_texts if len(txt) >= 15 and val_lf.is_leaked(txt))
 
     # Audit pre-tokenized uint16 Stage 1.5 shards if present (V4-C2)
     pretok_report: dict[str, Any] = {}
@@ -220,15 +222,16 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
     if pretok_report:
         report["stage1_5_pretokenized"] = pretok_report
 
-    ov_td = len(train_rds & dev_rds)
-    ov_th = len(train_rds & hold_rds)
-    ov_dh = len(dev_rds & hold_rds)
+    ov_td = len(train_b3_rds & dev_b3_rds)
+    ov_th = len(train_b3_rds & hold_b3_rds)
+    ov_dh = len(dev_b3_rds & hold_b3_rds)
 
     report["cross_split"] = {
-        "train_dev_reading_overlap": ov_td,
-        "train_holdout_reading_overlap": ov_th,
-        "dev_holdout_reading_overlap": ov_dh,
+        "b3_zero_ctx_train_dev_reading_overlap": ov_td,
+        "b3_zero_ctx_train_holdout_reading_overlap": ov_th,
+        "b3_zero_ctx_dev_holdout_reading_overlap": ov_dh,
         "stage1_5_val_substring_leaks": s15_val_leak,
+        "stage2_train_val_substring_leaks": s2_val_leak,
     }
     report["stage2_train"] = {k: v for k, v in train_res.items() if k != "samples"}
     report["stage2_dev_val"] = {k: v for k, v in dev_res.items() if k != "samples"}
@@ -248,7 +251,8 @@ def audit_dataset(dataset_dir: Path, *, sample_n: int = 8, seed: int = 606) -> d
     _chk(s15_issues["wikt_meta_gloss"] == 0, f"Stage1.5 wikt_meta_gloss={s15_issues['wikt_meta_gloss']}")
     _chk(s15_issues["wn_dangling_def"] == 0, f"Stage1.5 wn_dangling_def={s15_issues['wn_dangling_def']}")
     _chk(s15_val_leak == 0, f"Stage1.5 vs Val substring leaks={s15_val_leak}")
-    _chk(ov_td == 0 and ov_th == 0 and ov_dh == 0, f"Reading overlap td={ov_td} th={ov_th} dh={ov_dh}")
+    _chk(s2_val_leak == 0, f"Stage2 Train vs Val substring leaks={s2_val_leak}")
+    _chk(ov_td == 0 and ov_th == 0 and ov_dh == 0, f"B3 zero-ctx reading overlap td={ov_td} th={ov_th} dh={ov_dh}")
     for res in (train_res, dev_res, hold_res):
         for ik, iv in res["issues"].items():
             _chk(iv == 0, f"{res['name']} issue {ik}={iv}")
